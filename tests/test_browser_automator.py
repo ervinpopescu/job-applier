@@ -374,6 +374,38 @@ def test_chromium_playwright_launch_persistent_context_mocked(tmp_path):
         automator.close()
 
 
+@pytest.mark.parametrize("browser", ["chromium", "firefox"])
+def test_nonpersistent_browser_launch_uses_configured_proxy(browser):
+    mock_playwright = MagicMock()
+    mock_browser_type = MagicMock()
+    mock_browser = MagicMock()
+    mock_context = MagicMock()
+    mock_page = MagicMock()
+    mock_context.pages = [mock_page]
+    mock_context.new_page.return_value = mock_page
+    mock_browser.new_context.return_value = mock_context
+    mock_browser_type.launch.return_value = mock_browser
+    setattr(mock_playwright, browser, mock_browser_type)
+    mock_sync_playwright = MagicMock()
+    mock_sync_playwright.return_value.start.return_value = mock_playwright
+
+    with patch.dict(
+        "sys.modules",
+        {"playwright.sync_api": MagicMock(sync_playwright=mock_sync_playwright)},
+    ):
+        automator = BrowserAutomator(
+            headless=True,
+            browser=browser,
+            proxy="http://proxy.example:8080",
+            use_persistent_profile=False,
+        )
+        automator.start()
+
+        call_kwargs = mock_browser_type.launch.call_args.kwargs
+        assert call_kwargs["proxy"] == {"server": "http://proxy.example:8080"}
+        automator.close()
+
+
 def test_oauth_popup_becomes_active_page_and_restores_original_on_close():
     """OAuth popups must be visible to the operator without losing the job page."""
     automator = BrowserAutomator(headless=True, use_persistent_profile=False)

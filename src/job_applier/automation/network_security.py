@@ -237,7 +237,10 @@ def validate_target_url(
     if not hostname:
         return False, "URL has no hostname"
 
-    port = parsed.port
+    try:
+        port = parsed.port
+    except ValueError as e:
+        return False, f"Invalid URL port: {e}"
     if port is not None and port in RESTRICTED_PORTS:
         return False, f"Access to restricted internal port {port} is denied"
 
@@ -279,7 +282,7 @@ def attach_security_routes(
     try:
         context.route("**/*", _security_route_handler)
     except Exception as e:
-        print(f"Notice: Failed to attach security route interceptor: {e}")
+        raise RuntimeError("Failed to attach security route interceptor") from e
 
 
 class OutboundSecurityProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -440,4 +443,8 @@ class OutboundSecurityProxy:
 
     @property
     def proxy_url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        if self._server is not None:
+            bound_port = int(self._server.server_address[1])
+        else:
+            bound_port = self.port
+        return f"http://{self.host}:{bound_port}"

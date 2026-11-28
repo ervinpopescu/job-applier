@@ -16,6 +16,8 @@ from job_applier.automation.queue import (
     JobState,
     cancel_job,
     claim_next_job,
+    mark_application_applied,
+    skip_application,
     create_attempt,
     enqueue_job,
     get_events,
@@ -34,6 +36,36 @@ from job_applier.automation.queue import (
 )
 from job_applier.automation.runtime_lock import RuntimeSingletonLock, WorkerLockError
 from job_applier.db import init_db, upsert_application
+
+
+def test_applied_or_removed_application_jobs_are_not_claimable(tmp_path: Path):
+    db_file = tmp_path / "terminal_application.db"
+    init_db(custom_path=db_file)
+    for app_id in ("app-applied", "app-removed"):
+        upsert_application(
+            app_id,
+            "Example Corp",
+            "Engineer",
+            f"https://example.com/{app_id}",
+            custom_path=db_file,
+        )
+        enqueue_job(app_id, custom_path=db_file)
+
+    assert mark_application_applied("app-applied", custom_path=db_file)
+    assert skip_application("app-removed", custom_path=db_file)
+    assert claim_next_job("worker", custom_path=db_file) is None
+
+    conn = get_connection(db_file)
+    try:
+        rows = conn.execute(
+            "SELECT app_id, state FROM automation_jobs ORDER BY app_id;"
+        ).fetchall()
+        assert [(row["app_id"], row["state"]) for row in rows] == [
+            ("app-applied", "applied"),
+            ("app-removed", "skipped"),
+        ]
+    finally:
+        conn.close()
 
 
 def test_transition_with_live_lease_rejects_expired_claim(tmp_path: Path):
@@ -1032,6 +1064,83 @@ def test_resolve_job_monotonic_and_ambiguous_force(tmp_path: Path):
     assert claimed2.fencing_generation == 3
 
 
+@pytest.mark.parametrize(
+    "active_state",
+    [
+        JobState.CLAIMED.value,
+        JobState.NAVIGATING.value,
+        JobState.FILLING.value,
+        JobState.VALIDATING.value,
+    ],
+)
+def test_cancel_job_cancels_active_pre_submit_state(tmp_path: Path, active_state: str):
+    db_file = tmp_path / f"test_cancel_{active_state}.db"
+    init_db(db_file)
+    upsert_application(
+        app_id="app-active-cancel",
+        company="Acme",
+        title="SE",
+        job_url="https://example.com/job",
+        status="pending",
+        custom_path=db_file,
+    )
+    job = enqueue_job("app-active-cancel", custom_path=db_file)
+    claimed = claim_next_job("cancel-worker", custom_path=db_file)
+    assert claimed is not None
+    if active_state != JobState.CLAIMED.value:
+        assert transition_job(
+            job.id,
+            "cancel-worker",
+            claimed.fencing_generation,
+            to_state=active_state,
+            custom_path=db_file,
+        )
+
+    assert cancel_job(job.id, reason="User cancelled active job", custom_path=db_file)
+
+    conn = get_connection(db_file)
+    row = conn.execute(
+        "SELECT state, is_cancelled FROM automation_jobs WHERE id = ?;", (job.id,)
+    ).fetchone()
+    conn.close()
+    assert row["state"] == JobState.CANCELLED.value
+    assert row["is_cancelled"] == 1
+
+
+@pytest.mark.parametrize(
+    "boundary", [JobState.SUBMIT_INTENT.value, JobState.VERIFYING.value]
+)
+def test_cancel_job_preserves_submission_ambiguity(tmp_path: Path, boundary: str):
+    db_file = tmp_path / f"test_cancel_{boundary}.db"
+    init_db(db_file)
+    upsert_application(
+        app_id="app-boundary-cancel",
+        company="Acme",
+        title="SE",
+        job_url="https://example.com/boundary",
+        custom_path=db_file,
+    )
+    job = enqueue_job("app-boundary-cancel", custom_path=db_file)
+    conn = get_connection(db_file)
+    with conn:
+        conn.execute(
+            "UPDATE automation_jobs SET state = ? WHERE id = ?;", (boundary, job.id)
+        )
+    conn.close()
+
+    assert cancel_job(job.id, reason="Cancelled during submission", custom_path=db_file)
+    conn = get_connection(db_file)
+    row = conn.execute(
+        "SELECT state FROM automation_jobs WHERE id = ?;", (job.id,)
+    ).fetchone()
+    app_row = conn.execute(
+        "SELECT status FROM applications WHERE id = ?;", (job.app_id,)
+    ).fetchone()
+    conn.close()
+    assert row["state"] == JobState.AMBIGUOUS_SUBMISSION.value
+    assert app_row["status"] == "ambiguous"
+
+
 def test_queue_updates_applications_status_on_cancellation(tmp_path: Path):
     db_file = tmp_path / "test_cancel.db"
     init_db(db_file)
@@ -1108,7 +1217,6 @@ def test_validate_application_artifacts_supports_custom_and_cv_pdf(tmp_path: Pat
 def test_shared_artifact_resolver(tmp_path: Path):
     from job_applier.automation.queue import validate_application_artifacts
     from job_applier.db import init_db, upsert_application
-    from job_applier.utils import get_project_root
 
     db_file = tmp_path / "test_artifact.db"
     init_db(db_file)
@@ -1122,13 +1230,14 @@ def test_shared_artifact_resolver(tmp_path: Path):
         folder_name="nonexistent_folder_xyz",
         custom_path=db_file,
     )
-    valid, err = validate_application_artifacts("app-art-missing", custom_path=db_file)
+    valid, err = validate_application_artifacts(
+        "app-art-missing", custom_path=db_file, base_dir=tmp_path
+    )
     assert valid is False
     assert "missing" in err.lower()
 
-    # Valid CV.pdf in output/applications succeeds
-    root = get_project_root()
-    test_folder = root / "output" / "applications" / "test_folder_art"
+    # Valid CV.pdf in the isolated artifact tree succeeds
+    test_folder = tmp_path / "output" / "applications" / "test_folder_art"
     test_folder.mkdir(parents=True, exist_ok=True)
     cv_file = test_folder / "CV.pdf"
     cv_file.write_bytes(b"%PDF-1.4 test")
@@ -1138,12 +1247,12 @@ def test_shared_artifact_resolver(tmp_path: Path):
             app_id="app-art-valid",
             company="ValidCo",
             title="Dev",
-            job_url="https://example.com",
+            job_url="https://example.com/valid",
             folder_name="test_folder_art",
             custom_path=db_file,
         )
         valid2, cv_path = validate_application_artifacts(
-            "app-art-valid", custom_path=db_file
+            "app-art-valid", custom_path=db_file, base_dir=tmp_path
         )
         assert valid2 is True
         assert Path(cv_path).name == "CV.pdf"
