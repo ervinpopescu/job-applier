@@ -447,6 +447,32 @@ class TestTeamDomainNormalization:
         )
         assert "https://aslan.archnet.lol" in config.allowed_origins
 
+    def test_service_mode_defaults_access_enabled(self, monkeypatch):
+        monkeypatch.setenv("JOB_APPLIER_RUNTIME_MODE", "service")
+        monkeypatch.delenv("CF_ACCESS_ENABLED", raising=False)
+        monkeypatch.setenv("CF_ACCESS_AUD", "aud-999")
+        monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", "aslan")
+        monkeypatch.setenv("CF_ACCESS_ALLOWED_IDENTITIES", "operator@aslan.net")
+
+        config = EdgeAuthConfig.from_env()
+
+        assert config.cf_access_enabled is True
+
+    def test_service_mode_missing_aud_stays_enabled_and_fails_startup(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("JOB_APPLIER_RUNTIME_MODE", "service")
+        monkeypatch.delenv("CF_ACCESS_ENABLED", raising=False)
+        monkeypatch.delenv("CF_ACCESS_AUD", raising=False)
+        monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", "aslan")
+        monkeypatch.setenv("CF_ACCESS_ALLOWED_IDENTITIES", "operator@aslan.net")
+
+        config = EdgeAuthConfig.from_env()
+
+        assert config.cf_access_enabled is True
+        with pytest.raises(RuntimeError, match="CF_ACCESS_AUD is not set"):
+            validate_edge_auth_startup(config)
+
 
 # ---------------------------------------------------------------------------
 # Fail-Closed Startup Tests

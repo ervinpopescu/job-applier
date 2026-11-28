@@ -177,10 +177,12 @@ class EdgeAuthConfig:
         )
         runtime_mode = os.getenv("JOB_APPLIER_RUNTIME_MODE", "").strip().lower()
 
-        # In production service mode, default to true unless explicitly disabled
+        # In production service mode, default to true unless explicitly disabled.
+        # Do not make this depend on the AUD being present: missing credentials must
+        # reach startup validation rather than silently disabling authentication.
         if enabled_str:
             cf_access_enabled = enabled_str in ("true", "1", "yes", "on")
-        elif runtime_mode == "service" and get_secret("CF_ACCESS_AUD"):
+        elif runtime_mode == "service":
             cf_access_enabled = True
         else:
             cf_access_enabled = False
