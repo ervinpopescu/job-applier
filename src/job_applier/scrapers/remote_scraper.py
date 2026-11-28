@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlparse
 
-import pandas as pd
+import pandas as pd  # type: ignore[import-not-found]
 import requests
 
 from job_applier.scrapers.region_config import (  # type: ignore[import-not-found]
@@ -26,6 +27,15 @@ def scrape_remote_jobs(
         get_default_region_scope() if emea_only else RegionScope(region="GLOBAL")
     )
     matched_jobs: list[dict[str, Any]] = []
+
+    def is_http_url(value: object) -> bool:
+        if not isinstance(value, str):
+            return False
+        parsed = urlparse(value.strip())
+        return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+    if count <= 0:
+        return pd.DataFrame(matched_jobs)
     term_lower = (search_term or "").strip().lower()
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -51,14 +61,16 @@ def scrape_remote_jobs(
                     if not item.get("id") or not item.get("company"):
                         continue
 
-                    title = item.get("position", "")
+                    title = str(item.get("position") or "")
                     title_lower = title.lower()
-                    company = item.get("company", "Unknown")
-                    location = item.get("location", "Remote") or "Remote"
-                    desc = item.get("description", "")
+                    company = str(item.get("company") or "Unknown")
+                    location = str(item.get("location") or "Remote")
+                    desc = str(item.get("description") or "")
                     clean_desc = re.sub(r"<[^>]+>", " ", desc).strip()
                     tags = [
-                        t.lower() for t in item.get("tags", []) if isinstance(t, str)
+                        t.lower()
+                        for t in (item.get("tags") or [])
+                        if isinstance(t, str)
                     ]
 
                     # Validate regional scope (EMEA/location)
@@ -79,7 +91,7 @@ def scrape_remote_jobs(
 
                     # Direct apply URL from RemoteOK
                     job_url = item.get("apply_url") or item.get("url") or ""
-                    if not job_url:
+                    if not is_http_url(job_url):
                         continue
 
                     matched_jobs.append(
