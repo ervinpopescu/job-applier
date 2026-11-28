@@ -1,3 +1,5 @@
+# pyright: reportMissingImports=false
+
 from __future__ import annotations
 
 import hmac
@@ -6,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -54,6 +57,7 @@ from job_applier.db import (
     get_connection,
     get_db_stats,
     init_db,
+    normalize_job_url,
 )
 
 from job_applier.automation.autofill_script import (  # type: ignore[import-not-found]
@@ -309,7 +313,7 @@ class ApplyRequest(BaseModel):
 
 class BatchApplyRequest(BaseModel):
     app_ids: list[str] | None = None
-    count: int = 5
+    count: int = Field(default=5, ge=1, le=100)
     mode: str = "assisted"
     headless: bool | None = None
     browser: str | None = None
@@ -388,15 +392,11 @@ class AuthLoginRequest(BaseModel):
     browser: str | None = None
 
 
-def get_safe_app_folder(app_id: str) -> Path:
-    """Safely resolve an application's persisted artifact folder.
-
-    Application IDs and folder names can differ when a generated package receives a
-    collision suffix. The database folder mapping is authoritative; falling back to
-    the ID preserves support for legacy folder-only applications.
-    """
-    safe_name = Path(app_id).name
-    folder_name = safe_name
+def _resolve_persisted_app_folder(app_id: str) -> Path:
+    """Resolve the mapped package folder without requiring it to exist yet."""
+    if not app_id or app_id in {".", ".."} or Path(app_id).name != app_id:
+        raise HTTPException(status_code=404, detail="Application not found")
+    folder_name = app_id
     conn = get_connection()
     try:
         row = conn.execute(
@@ -404,7 +404,9 @@ def get_safe_app_folder(app_id: str) -> Path:
         ).fetchone()
         if row and row["folder_name"]:
             candidate = str(row["folder_name"]).strip()
-            if Path(candidate).name == candidate:
+            if candidate:
+                if candidate in {".", ".."} or Path(candidate).name != candidate:
+                    raise HTTPException(status_code=404, detail="Application not found")
                 folder_name = candidate
     finally:
         conn.close()
@@ -415,6 +417,14 @@ def get_safe_app_folder(app_id: str) -> Path:
         folder.relative_to(base_resolved)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Application not found") from exc
+    if folder == base_resolved:
+        raise HTTPException(status_code=404, detail="Application not found")
+    return folder
+
+
+def get_safe_app_folder(app_id: str) -> Path:
+    """Safely resolve an existing application's persisted artifact folder."""
+    folder = _resolve_persisted_app_folder(app_id)
     if not folder.exists() or not folder.is_dir():
         raise HTTPException(status_code=404, detail="Application not found")
     return folder
@@ -957,6 +967,15 @@ def run_auto_apply_for_job(
     if not job_url or not job_url.startswith("http"):
         raise HTTPException(status_code=400, detail="Invalid job URL")
 
+    from job_applier.scrapers.activity_checker import is_job_active
+
+    is_active, activity_reason = is_job_active(job_url, timeout=5)
+    if is_active is not True:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Application was not queued because job activity could not be positively verified: {activity_reason}",
+        )
+
     platform = detect_platform_from_url(job_url)
     job = enqueue_job(app_id=app_id, adapter=platform.lower(), priority=10)
 
@@ -983,39 +1002,99 @@ def run_auto_apply_for_job(
 
 @app.post("/api/applications/{app_id}/mark-done")
 def mark_application_done(app_id: str) -> dict[str, str]:
-    """Moves application folder to applied and records status in tracker."""
+    """Moves an application package and commits its applied state with compensation."""
+    from job_applier.automation.queue import mark_application_applied
+
     app_folder = get_safe_app_folder(app_id)
     info = parse_app_folder_info(app_folder)
-    target_dir = output_applied_dir / app_folder.name
-
+    source_dir = app_folder.resolve()
+    target_dir = (output_applied_dir / source_dir.name).resolve()
     try:
-        shutil.move(str(app_folder), str(target_dir))
+        target_dir.relative_to(output_applied_dir.resolve())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Application not found") from exc
+    if target_dir.exists():
+        raise HTTPException(
+            status_code=409, detail="Application already exists in applied"
+        )
+
+    conn = get_connection()
+    try:
+        original_row = conn.execute(
+            "SELECT id, status FROM applications WHERE id = ? OR folder_name = ? "
+            "ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1;",
+            (app_id, source_dir.name, app_id),
+        ).fetchone()
+    finally:
+        conn.close()
+    original_status = str(original_row["status"]) if original_row else "pending"
+    moved = False
+    try:
+        output_applied_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source_dir), str(target_dir))
+        moved = True
+        resolved_id = str(original_row["id"]) if original_row else app_id
         record_application(
             company=info["company"],
             title=info["title"],
             job_url=info["job_url"],
             status="applied",
             submission_type="web_dashboard",
-            cv_path=info["cv_path"],
+            cv_path=str(target_dir / Path(info["cv_path"]).name)
+            if info["cv_path"]
+            else "",
             notes="Marked as done from Web Dashboard",
+            app_id=resolved_id,
         )
+        if original_row:
+            conn = get_connection()
+            try:
+                applied_row = conn.execute(
+                    "SELECT status FROM applications WHERE id = ?;",
+                    (original_row["id"],),
+                ).fetchone()
+            finally:
+                conn.close()
+            if not applied_row or applied_row["status"] != "applied":
+                raise RuntimeError("Tracker state was not updated")
+        if not mark_application_applied(resolved_id):
+            raise RuntimeError("Application queue state was not updated")
         return {"status": "success", "message": f"Moved to applied: {target_dir.name}"}
     except Exception as e:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to move application: {e}"
-        ) from e
+        compensation_error: Exception | None = None
+        if moved and target_dir.exists() and not source_dir.exists():
+            try:
+                shutil.move(str(target_dir), str(source_dir))
+            except Exception as restore_error:
+                compensation_error = restore_error
+        if original_row and compensation_error is None:
+            conn = get_connection()
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE applications SET status = ?, updated_at = ? WHERE id = ?;",
+                        (
+                            original_status,
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            original_row["id"],
+                        ),
+                    )
+            finally:
+                conn.close()
+        detail = f"Failed to mark application done: {e}"
+        if compensation_error is not None:
+            detail += f"; package restoration failed: {compensation_error}"
+        raise HTTPException(status_code=500, detail=detail) from e
 
 
 @app.delete("/api/applications/{app_id}")
 def delete_application(app_id: str) -> dict[str, str]:
     """Persists an explicit queue dismissal and removes its generated folder when present."""
+    app_folder = _resolve_persisted_app_folder(app_id)
     if not dismiss_application_db(app_id):
         raise HTTPException(status_code=404, detail="Application not found")
 
-    safe_name = Path(app_id).name
-    app_folder = (output_apps_dir / safe_name).resolve()
-    base_resolved = output_apps_dir.resolve()
-    if str(app_folder).startswith(str(base_resolved)) and app_folder.is_dir():
+    if app_folder.is_dir():
         try:
             shutil.rmtree(str(app_folder))
         except OSError as e:
@@ -1033,6 +1112,8 @@ def delete_application(app_id: str) -> dict[str, str]:
 @app.post("/api/applications/cleanup")
 def cleanup_applications(body: CleanupRequest) -> dict[str, Any]:
     """Archives and cleans up old pending applications from output/applications/."""
+    from job_applier.automation.queue import skip_application
+
     if not output_apps_dir.exists():
         return {"status": "success", "removed_count": 0, "remaining_count": 0}
 
@@ -1061,6 +1142,7 @@ def cleanup_applications(body: CleanupRequest) -> dict[str, Any]:
     removed_count = 0
     for folder in folders_to_delete:
         try:
+            skip_application(folder.name, reason="Application package cleaned up")
             shutil.rmtree(str(folder))
             removed_count += 1
         except Exception as e:
@@ -1172,6 +1254,7 @@ def clear_failed_applications() -> dict[str, Any]:
 @app.post("/api/applications/prune-inactive")
 def prune_inactive_applications() -> dict[str, Any]:
     """Scans all queued applications, verifies live active status, and removes expired/closed jobs."""
+    from job_applier.automation.queue import skip_application
     from job_applier.scrapers.activity_checker import is_job_active
 
     if not output_apps_dir.exists():
@@ -1191,7 +1274,8 @@ def prune_inactive_applications() -> dict[str, Any]:
                 continue
 
             is_active, reason = is_job_active(job_url, timeout=5)
-            if not is_active:
+            if is_active is False:
+                skip_application(folder.name, reason=f"Pruned inactive job: {reason}")
                 resolved_folder = folder.resolve()
                 if str(resolved_folder).startswith(str(output_apps_dir.resolve())):
                     shutil.rmtree(str(resolved_folder))
@@ -1221,6 +1305,7 @@ def prune_inactive_applications() -> dict[str, Any]:
 @app.post("/api/applications/prune-by-region")
 def prune_by_region(body: PruneRegionRequest) -> dict[str, Any]:
     """Prunes queued applications that do not match the specified region or country scope."""
+    from job_applier.automation.queue import skip_application
     from job_applier.scrapers.region_config import RegionScope
 
     if not output_apps_dir.exists():
@@ -1274,6 +1359,10 @@ def prune_by_region(body: PruneRegionRequest) -> dict[str, Any]:
 
         is_compat, reason = scope.is_compatible(job_loc, desc_text)
         if not is_compat:
+            skip_application(
+                folder.name,
+                reason=f"Pruned non-matching region ({scope.region}): {reason}",
+            )
             resolved_folder = folder.resolve()
             if str(resolved_folder).startswith(str(output_apps_dir.resolve())):
                 try:
@@ -2378,14 +2467,24 @@ def batch_apply(body: BatchApplyRequest, response: Response) -> dict[str, Any]:
     finally:
         conn.close()
 
-    enqueued_jobs = []
-    for r in rows:
-        if r["job_url"] and r["job_url"].startswith("http"):
-            platform = detect_platform_from_url(r["job_url"])
-            j = enqueue_job(app_id=r["id"], adapter=platform.lower(), priority=5)
-            enqueued_jobs.append(j)
+    from job_applier.scrapers.activity_checker import is_job_active
 
-    if not enqueued_jobs and not body.app_ids:
+    enqueued_jobs = []
+    skipped_packages: list[dict[str, str]] = []
+    for r in rows:
+        job_url = r["job_url"]
+        if not job_url or not job_url.startswith("http"):
+            skipped_packages.append({"app_id": r["id"], "reason": "Invalid job URL"})
+            continue
+        is_active, activity_reason = is_job_active(job_url, timeout=5)
+        if is_active is not True:
+            skipped_packages.append({"app_id": r["id"], "reason": activity_reason})
+            continue
+        platform = detect_platform_from_url(job_url)
+        j = enqueue_job(app_id=r["id"], adapter=platform.lower(), priority=5)
+        enqueued_jobs.append(j)
+
+    if not rows and not body.app_ids:
         # Fallback to output_apps_dir if DB had 0 records
         if output_apps_dir.exists():
             folders = sorted([d for d in output_apps_dir.iterdir() if d.is_dir()])[
@@ -2393,17 +2492,32 @@ def batch_apply(body: BatchApplyRequest, response: Response) -> dict[str, Any]:
             ]
             for f in folders:
                 info = parse_app_folder_info(f)
-                if info["job_url"].startswith("http"):
-                    j = enqueue_job(
-                        app_id=f.name,
-                        adapter=detect_platform_from_url(info["job_url"]).lower(),
-                        priority=5,
+                job_url = info["job_url"]
+                if not job_url.startswith("http"):
+                    skipped_packages.append(
+                        {"app_id": f.name, "reason": "Invalid job URL"}
                     )
-                    enqueued_jobs.append(j)
+                    continue
+                is_active, activity_reason = is_job_active(job_url, timeout=5)
+                if is_active is not True:
+                    skipped_packages.append(
+                        {"app_id": f.name, "reason": activity_reason}
+                    )
+                    continue
+                j = enqueue_job(
+                    app_id=f.name,
+                    adapter=detect_platform_from_url(job_url).lower(),
+                    priority=5,
+                )
+                enqueued_jobs.append(j)
 
     if not enqueued_jobs:
         raise HTTPException(
-            status_code=400, detail="No valid applications found for batch apply"
+            status_code=409,
+            detail={
+                "message": "No applications were queued because job activity could not be positively verified",
+                "skipped": skipped_packages,
+            },
         )
 
     response.status_code = 202
@@ -2411,6 +2525,7 @@ def batch_apply(body: BatchApplyRequest, response: Response) -> dict[str, Any]:
         "status": "queued",
         "queued_count": len(enqueued_jobs),
         "job_ids": [j.id for j in enqueued_jobs],
+        "skipped": skipped_packages,
         "message": f"Successfully queued {len(enqueued_jobs)} applications for processing.",
     }
 
@@ -2430,15 +2545,18 @@ def get_tracker_data(status: str | None = Query(None)) -> dict[str, Any]:
         ]
 
     # Map existing applied folders to records
-    applied_urls = {r.get("job_url", "").strip() for r in records if r.get("job_url")}
+    applied_urls = {
+        normalize_job_url(r.get("job_url", "")) for r in records if r.get("job_url")
+    }
     if output_applied_dir.exists():
         for folder in output_applied_dir.iterdir():
             if not folder.is_dir():
                 continue
             info = parse_app_folder_info(folder)
             job_url = info["job_url"].strip()
+            canonical_url = normalize_job_url(job_url)
             # If not tracked yet in CSV, add synthetic record
-            if job_url and job_url not in applied_urls:
+            if canonical_url and canonical_url not in applied_urls:
                 records.append(
                     {
                         "timestamp": datetime.fromtimestamp(
@@ -2456,12 +2574,12 @@ def get_tracker_data(status: str | None = Query(None)) -> dict[str, Any]:
                         "folder_name": folder.name,
                     }
                 )
-                applied_urls.add(job_url)
+                applied_urls.add(canonical_url)
 
     # Attach folder_name to records where missing
     for r in records:
         if not r.get("folder_name"):
-            url = r.get("job_url", "").strip()
+            url = normalize_job_url(r.get("job_url", "").strip())
             for f in output_applied_dir.iterdir():
                 if not f.is_dir():
                     continue
@@ -2469,7 +2587,7 @@ def get_tracker_data(status: str | None = Query(None)) -> dict[str, Any]:
                 if app_file.exists():
                     try:
                         with open(app_file, encoding="utf-8") as af:
-                            if af.read().strip() == url:
+                            if normalize_job_url(af.read().strip()) == url:
                                 r["folder_name"] = f.name
                                 break
                     except OSError:
@@ -2524,7 +2642,7 @@ def export_applications_bundle() -> FileResponse:
 
 
 @app.post("/api/import")
-def import_applications_bundle(file: UploadFile = File(...)) -> dict[str, Any]:
+def import_applications_bundle(file: UploadFile = File(...)) -> Any:
     """Uploads and merges a portable backup .zip bundle from another machine."""
     if not file.filename or not file.filename.endswith(".zip"):
         raise HTTPException(
@@ -2533,23 +2651,42 @@ def import_applications_bundle(file: UploadFile = File(...)) -> dict[str, Any]:
 
     export_temp_dir = project_root / "output" / "exports"
     export_temp_dir.mkdir(parents=True, exist_ok=True)
-    temp_zip = (
-        export_temp_dir / f"_temp_import_{datetime.now().strftime('%Y%m%d%H%M%S')}.zip"
-    )
+    temp_zip: Path | None = None
     try:
-        with open(temp_zip, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix="_temp_import_",
+            suffix=".zip",
+            dir=export_temp_dir,
+            delete=False,
+        ) as temp_file:
+            temp_zip = Path(temp_file.name)
+            shutil.copyfileobj(file.file, temp_file)
 
         res = import_bundle(temp_zip)
+        if res.get("status") not in {"success", "committed_with_warning"}:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "status": "failed",
+                    "message": res.get("error", "Import failed"),
+                    "report": res,
+                },
+            )
+        warning = res.get("warning")
+        message = f"Successfully imported {res['imported_applications']} applications and merged {res['merged_db_records']} records."
+        if warning:
+            message += f" Warning: {warning}"
         return {
-            "status": "success",
-            "message": f"Successfully imported {res['imported_applications']} applications and merged {res['merged_db_records']} records.",
+            "status": res["status"],
+            "message": message,
+            "warning": warning,
             "report": res,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Import failed: {e}") from e
     finally:
-        if temp_zip.exists():
+        if temp_zip is not None:
             temp_zip.unlink(missing_ok=True)
 
 

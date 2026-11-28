@@ -27,6 +27,47 @@ def client():
     return TestClient(app)
 
 
+def test_import_api_reflects_failed_bundle_report(client, tmp_path, monkeypatch):
+    import importlib
+
+    app_module = importlib.import_module("job_applier.web.app")
+    monkeypatch.setattr(app_module, "project_root", tmp_path)
+    monkeypatch.setattr(
+        app_module,
+        "import_bundle",
+        lambda path: {"status": "failed", "error": "critical import failure"},
+    )
+    response = client.post(
+        "/api/import",
+        files={"file": ("bundle.zip", b"not a real bundle", "application/zip")},
+    )
+    assert response.status_code == 500
+    assert response.json()["status"] == "failed"
+    assert response.json()["report"]["status"] == "failed"
+
+
+def test_import_api_reports_success_bundle(client, tmp_path, monkeypatch):
+    import importlib
+
+    app_module = importlib.import_module("job_applier.web.app")
+    monkeypatch.setattr(app_module, "project_root", tmp_path)
+    monkeypatch.setattr(
+        app_module,
+        "import_bundle",
+        lambda path: {
+            "status": "success",
+            "imported_applications": 1,
+            "merged_db_records": 1,
+        },
+    )
+    response = client.post(
+        "/api/import",
+        files={"file": ("bundle.zip", b"valid enough", "application/zip")},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"
+
+
 def test_dashboard_html_is_not_cached(client):
     for path in ("/", "/index.html"):
         response = client.get(path)
@@ -710,6 +751,40 @@ def test_get_db_stats_active_jobs():
     assert stats["queue"]["active_jobs"] >= 2
 
 
+def test_cleanup_endpoint_cancels_deleted_application_job(
+    client, tmp_path, monkeypatch
+):
+    import importlib
+
+    web_app = importlib.import_module("job_applier.web.app")
+    apps_dir = tmp_path / "applications"
+    apps_dir.mkdir()
+    (apps_dir / "cleanup-app").mkdir()
+    monkeypatch.setattr(web_app, "output_apps_dir", apps_dir)
+
+    from job_applier.automation.queue import claim_next_job, enqueue_job
+    from job_applier.db import init_db, upsert_application
+
+    db_file = tmp_path / "cleanup.db"
+    monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(db_file))
+    init_db(db_file)
+    upsert_application(
+        "cleanup-app",
+        "Cleanup Corp",
+        "Engineer",
+        "https://example.com/cleanup",
+        custom_path=db_file,
+    )
+    enqueue_job("cleanup-app", custom_path=db_file)
+
+    response = client.post(
+        "/api/applications/cleanup", json={"older_than_days": 0, "archive": False}
+    )
+    assert response.status_code == 200
+    assert not (apps_dir / "cleanup-app").exists()
+    assert claim_next_job("worker", custom_path=db_file) is None
+
+
 def test_cleanup_endpoint(client):
     response = client.post(
         "/api/applications/cleanup", json={"older_than_days": 30, "archive": False}
@@ -790,19 +865,31 @@ def test_auth_sync_chrome_endpoint(client):
         assert res.json()["cookies_merged"] == 5
 
 
-def test_apply_returns_202_and_enqueues_job(client, tmp_path):
-    from job_applier.db import upsert_application
+def test_apply_returns_202_and_enqueues_job(client, tmp_path, monkeypatch):
+    from job_applier.db import init_db, upsert_application
 
+    db_file = tmp_path / "web_apply.db"
+    monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(db_file))
+    init_db(db_file)
     upsert_application(
         app_id="web-app-apply-1",
         company="FastCorp",
         title="Python Engineer",
         job_url="https://boards.greenhouse.io/fastcorp/jobs/123",
+        custom_path=db_file,
     )
 
-    res = client.post(
-        "/api/applications/web-app-apply-1/apply",
-        json={"mode": "autonomous"},
+    with patch(
+        "job_applier.scrapers.activity_checker.is_job_active",
+        return_value=(True, "Active"),
+    ) as activity_check:
+        res = client.post(
+            "/api/applications/web-app-apply-1/apply",
+            json={"mode": "autonomous"},
+        )
+
+    activity_check.assert_called_once_with(
+        "https://boards.greenhouse.io/fastcorp/jobs/123", timeout=5
     )
     assert res.status_code == 202
     data = res.json()
@@ -812,26 +899,43 @@ def test_apply_returns_202_and_enqueues_job(client, tmp_path):
     assert data["state"] == "ready"
 
 
-def test_batch_apply_returns_202_accepted(client, tmp_path):
-    from job_applier.db import upsert_application
+def test_batch_apply_rejects_invalid_count(client):
+    for count in (0, -1, 101, 10_000):
+        response = client.post("/api/batch-apply", json={"count": count})
+        assert response.status_code == 422
 
+
+def test_batch_apply_returns_202_accepted(client, tmp_path, monkeypatch):
+    from job_applier.db import init_db, upsert_application
+
+    db_file = tmp_path / "web_batch.db"
+    monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(db_file))
+    init_db(db_file)
     upsert_application(
         app_id="web-batch-1",
         company="BatchCo 1",
         title="Engineer 1",
         job_url="https://jobs.lever.co/batchco1/abc",
+        custom_path=db_file,
     )
     upsert_application(
         app_id="web-batch-2",
         company="BatchCo 2",
         title="Engineer 2",
         job_url="https://jobs.lever.co/batchco2/def",
+        custom_path=db_file,
     )
 
-    res = client.post(
-        "/api/batch-apply",
-        json={"app_ids": ["web-batch-1", "web-batch-2"], "mode": "autonomous"},
-    )
+    with patch(
+        "job_applier.scrapers.activity_checker.is_job_active",
+        return_value=(True, "Active"),
+    ) as activity_check:
+        res = client.post(
+            "/api/batch-apply",
+            json={"app_ids": ["web-batch-1", "web-batch-2"], "mode": "autonomous"},
+        )
+
+    assert activity_check.call_count == 2
     assert res.status_code == 202
     data = res.json()
     assert data["status"] == "queued"
@@ -1031,7 +1135,7 @@ def test_get_automation_status_dynamic_hud_states(tmp_path: Path):
         transition_job,
     )
     from job_applier.db import upsert_application
-    from job_applier.web.app import get_automation_status
+    from job_applier.web.app import get_automation_status, set_automation_hud
 
     db_file = tmp_path / "hud_test.db"
     init_db(db_file)
@@ -1045,13 +1149,24 @@ def test_get_automation_status_dynamic_hud_states(tmp_path: Path):
     )
 
     with patch.dict(os.environ, {"JOB_APPLIER_DB_PATH": str(db_file)}):
+        # A ready job is queued but not yet owned by a worker.
+        set_automation_hud(
+            is_active=False,
+            app_id="",
+            company="",
+            title="",
+            step="idle",
+            message="",
+            progress_pct=0,
+        )
+
         # 1. Enqueued state
         job = enqueue_job("app_hud_1", custom_path=db_file)
         status = get_automation_status()
         assert status["progress_pct"] == 10
         assert status["step"] == "enqueued"
         assert "Acme Corp" in status["message"]
-        assert status["is_active"] is True
+        assert status["is_active"] is False
 
         # 2. Claimed state
         claimed = claim_next_job("worker_test", custom_path=db_file)
@@ -1059,6 +1174,7 @@ def test_get_automation_status_dynamic_hud_states(tmp_path: Path):
         status = get_automation_status()
         assert status["progress_pct"] == 20
         assert status["step"] == "claimed"
+        assert status["is_active"] is True
 
         # 3. Navigating state
         transition_job(
