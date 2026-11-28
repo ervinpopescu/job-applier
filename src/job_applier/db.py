@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
 import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -12,9 +16,16 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import pandas as pd  # type: ignore[import-untyped]
 
+from job_applier.config import get_platforms_config
 from job_applier.utils import get_project_root
 
+TRACKING_QUERY_PARAMS = {
+    str(param).lower()
+    for param in get_platforms_config().get("tracking_query_params", [])
+}
+
 _DB_LOCK = threading.Lock()
+_CURRENT_EXCLUSIVE = threading.local()
 CURRENT_SCHEMA_VERSION = 7
 # Submit fencing intentionally holds a SQLite write transaction across the final
 # browser click. Every process must wait for that bounded operation instead of
@@ -38,6 +49,78 @@ def get_db_path(custom_path: Path | None = None) -> Path:
     return db_file
 
 
+class StorageCoordinationError(RuntimeError):
+    """Raised when a live database cannot be exclusively quiesced safely."""
+
+
+class _CoordinatedConnection(sqlite3.Connection):
+    _operation_lock_file: Any = None
+
+    def close(self) -> None:
+        lock_file = self._operation_lock_file
+        try:
+            super().close()
+        finally:
+            if lock_file is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                lock_file.close()
+                self._operation_lock_file = None
+
+
+def _operation_lock_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.operation.lock")
+
+
+def _exclusive_path_owned(path: Path) -> bool:
+    return path in getattr(_CURRENT_EXCLUSIVE, "paths", set())
+
+
+def _acquire_lock(file_obj: Any, mode: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(file_obj.fileno(), mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise StorageCoordinationError(
+                    "Cannot safely coordinate database operation: active database "
+                    "connections did not drain before the timeout."
+                )
+            time.sleep(0.05)
+
+
+@contextlib.contextmanager
+def exclusive_db_operation(
+    custom_path: Path | None = None,
+    *,
+    timeout: float = 5.0,
+):
+    """Fence all participating DB connections while a pathname is replaced.
+
+    Every project connection obtains a shared lock for its lifetime. Raw SQLite
+    clients outside this protocol are intentionally unsupported for live DB
+    replacement; a pathname lock cannot fence those clients.
+    """
+    path = get_db_path(custom_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = _operation_lock_path(path).open("a+b")
+    try:
+        _acquire_lock(lock_file, fcntl.LOCK_EX, timeout)
+        owned = set(getattr(_CURRENT_EXCLUSIVE, "paths", set()))
+        owned.add(path)
+        _CURRENT_EXCLUSIVE.paths = owned
+        try:
+            yield
+        finally:
+            owned = set(getattr(_CURRENT_EXCLUSIVE, "paths", set()))
+            owned.discard(path)
+            _CURRENT_EXCLUSIVE.paths = owned
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
+
 def get_connection(
     custom_path: Path | None = None,
     *,
@@ -51,13 +134,37 @@ def get_connection(
     upper bound. Callers still fail closed when the bound is exceeded.
     """
     path = get_db_path(custom_path)
-    conn = sqlite3.connect(str(path), timeout=timeout, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute(f"PRAGMA busy_timeout = {max(0, int(timeout * 1000))};")
-    return conn
+    lock_file = None
+    if not _exclusive_path_owned(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = _operation_lock_path(path).open("a+b")
+        try:
+            _acquire_lock(lock_file, fcntl.LOCK_SH, timeout)
+        except Exception:
+            lock_file.close()
+            raise
+    try:
+        conn = sqlite3.connect(
+            str(path),
+            timeout=timeout,
+            check_same_thread=False,
+            factory=_CoordinatedConnection,
+        )
+    except Exception:
+        if lock_file is not None:
+            lock_file.close()
+        raise
+    conn._operation_lock_file = lock_file
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute(f"PRAGMA busy_timeout = {max(0, int(timeout * 1000))};")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def backup_db(target_path: Path, custom_path: Path | None = None) -> Path:
@@ -689,16 +796,57 @@ def upsert_application(
     notes: str = "",
     has_artifacts: bool = True,
     custom_path: Path | None = None,
-) -> None:
-    """Inserts or updates an application record atomically."""
+) -> str:
+    """Insert or update an application, atomically resolving canonical URL identity.
+
+    The returned ID is authoritative when a caller proposed an ID that collides with
+    an existing canonical URL or with a different meaningful URL.
+    """
     init_db(custom_path)
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    f_name = folder_name or app_id
+    requested_id = app_id
+    resolved_id = app_id
+    existing_folder_name = ""
+    canonical_url = normalize_job_url(job_url) if job_url.strip() else ""
 
     with _DB_LOCK:
         conn = get_connection(custom_path)
         try:
-            with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                matching_row = None
+                if canonical_url:
+                    for candidate in conn.execute(
+                        "SELECT id, job_url, folder_name FROM applications WHERE job_url != '';"
+                    ).fetchall():
+                        if normalize_job_url(candidate["job_url"]) == canonical_url:
+                            matching_row = candidate
+                            break
+
+                if matching_row is not None:
+                    resolved_id = str(matching_row["id"])
+                    existing_folder_name = str(matching_row["folder_name"] or "")
+                elif canonical_url:
+                    collision = conn.execute(
+                        "SELECT id, job_url FROM applications WHERE id = ? LIMIT 1;",
+                        (resolved_id,),
+                    ).fetchone()
+                    if collision:
+                        collision_url = normalize_job_url(collision["job_url"] or "")
+                        if collision_url and collision_url != canonical_url:
+                            suffix = hashlib.sha256(
+                                canonical_url.encode("utf-8")
+                            ).hexdigest()[:12]
+                            resolved_id = f"{requested_id}_{suffix}"
+                            counter = 2
+                            while conn.execute(
+                                "SELECT 1 FROM applications WHERE id = ? LIMIT 1;",
+                                (resolved_id,),
+                            ).fetchone():
+                                resolved_id = f"{requested_id}_{suffix}_{counter}"
+                                counter += 1
+
+                f_name = existing_folder_name or folder_name or resolved_id
                 conn.execute(
                     """
                     INSERT INTO applications (
@@ -713,7 +861,7 @@ def upsert_application(
                         platform = CASE WHEN excluded.platform != 'Generic' THEN excluded.platform ELSE applications.platform END,
                         status = excluded.status,
                         submission_type = excluded.submission_type,
-                        folder_name = excluded.folder_name,
+                        folder_name = CASE WHEN applications.folder_name != '' THEN applications.folder_name ELSE excluded.folder_name END,
                         cv_filename = CASE WHEN excluded.cv_filename != '' THEN excluded.cv_filename ELSE applications.cv_filename END,
                         has_cover_letter = excluded.has_cover_letter,
                         proof_screenshot = CASE WHEN excluded.proof_screenshot != '' THEN excluded.proof_screenshot ELSE applications.proof_screenshot END,
@@ -722,7 +870,7 @@ def upsert_application(
                         updated_at = excluded.updated_at;
                     """,
                     (
-                        app_id,
+                        resolved_id,
                         company.strip(),
                         title.strip(),
                         job_url.strip(),
@@ -745,10 +893,15 @@ def upsert_application(
                         INSERT OR IGNORE INTO processed_jobs (job_url, app_id, processed_at)
                         VALUES (?, ?, ?);
                         """,
-                        (job_url.strip(), app_id, now),
+                        (job_url.strip(), resolved_id, now),
                     )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         finally:
             conn.close()
+    return resolved_id
 
 
 def mark_job_processed(
@@ -943,29 +1096,40 @@ def update_status_by_url(
     notes: str = "",
     custom_path: Path | None = None,
 ) -> bool:
-    """Updates status of an application matched by job_url."""
+    """Updates status of an application matched by canonical job URL."""
     init_db(custom_path)
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    canonical_url = normalize_job_url(job_url)
 
     with _DB_LOCK:
         conn = get_connection(custom_path)
         try:
             with conn:
-                cursor = conn.execute(
-                    """
-                    UPDATE applications
-                    SET status = ?, notes = CASE WHEN ? != '' THEN ? ELSE notes END, updated_at = ?
-                    WHERE job_url = ?;
-                    """,
-                    (
-                        status.strip(),
-                        notes.strip(),
-                        notes.strip(),
-                        now,
-                        job_url.strip(),
-                    ),
-                )
-                return cursor.rowcount > 0
+                matching_rows = [
+                    candidate
+                    for candidate in conn.execute(
+                        "SELECT id, job_url FROM applications WHERE job_url != '';"
+                    ).fetchall()
+                    if normalize_job_url(candidate["job_url"]) == canonical_url
+                ]
+                updated = 0
+                for row in matching_rows:
+                    cursor = conn.execute(
+                        """
+                        UPDATE applications
+                        SET status = ?, notes = CASE WHEN ? != '' THEN ? ELSE notes END, updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (
+                            status.strip(),
+                            notes.strip(),
+                            notes.strip(),
+                            now,
+                            row["id"],
+                        ),
+                    )
+                    updated += cursor.rowcount
+                return updated > 0
         finally:
             conn.close()
 
@@ -1100,7 +1264,8 @@ def normalize_job_url(url: str) -> str:
             k: v
             for k, v in qs.items()
             if not k.lower().startswith("utm_")
-            and k.lower() not in {"gclid", "fbclid", "refid", "trackingid", "trk"}
+            and k.lower() not in TRACKING_QUERY_PARAMS
+            and k.lower() not in {"gclid", "fbclid"}
         }
         clean_query = urlencode(filtered_qs, doseq=True)
         # Strip trailing slash from path if length > 1
@@ -1317,7 +1482,20 @@ def reconcile_storage(custom_path: Path | None = None) -> dict[str, Any]:
                 )
             imported_count += 1
 
-    # 4. Merge any remaining records from CSV tracker not yet covered by folders
+    # 4. Merge any remaining records from CSV tracker not yet covered by folders.
+    # These records do not include enough filesystem information to determine
+    # whether existing artifacts remain, so preserve the reconciled DB state.
+    conn = get_connection(custom_path)
+    try:
+        existing_artifacts = {
+            row["id"]: bool(row["has_artifacts"])
+            for row in conn.execute(
+                "SELECT id, has_artifacts FROM applications;"
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+
     for app_id, rec in csv_records.items():
         scanned_count += 1
         # If record is in applied_urls, ensure status is applied
@@ -1344,6 +1522,7 @@ def reconcile_storage(custom_path: Path | None = None) -> dict[str, Any]:
             cv_filename=rec["cv_filename"],
             proof_screenshot=rec["proof_screenshot"],
             notes=rec["notes"],
+            has_artifacts=existing_artifacts.get(rec["app_id"], True),
             custom_path=custom_path,
         )
         imported_count += 1

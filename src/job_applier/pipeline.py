@@ -179,7 +179,7 @@ def run_application_pipeline(
 
                 # Predict and verify if the job posting is active and accepting applications
                 is_active, active_reason = is_job_active(job_url)
-                if not is_active:
+                if is_active is False:
                     log_event(
                         f"Skipping inactive/expired job: {company} - {job_title} ({active_reason})",
                         level="WARN",
@@ -268,46 +268,56 @@ def run_application_pipeline(
                     cv_path=str(pdf_output.resolve()),
                 )
 
-                # Mark as processed in tracker
-                record_application(
-                    company=company,
-                    title=job_title,
-                    job_url=job_url,
-                    platform=detected_platform,
-                    status="auto_filled",
-                    submission_type="pipeline_generated",
-                    cv_path=str(pdf_output),
-                )
-
-                # Persist to relational DB and enqueue into automation queue
-                norm_adapter = detected_platform.lower()
-                if norm_adapter not in {"greenhouse", "lever", "ashby"}:
-                    norm_adapter = "generic"
-
+                # Persist one application row for the generated package. The explicit
+                # app_id keeps the tracker update and queue record on the same row.
                 try:
-                    upsert_application(
+                    app_id = upsert_application(
                         app_id=app_id,
                         company=company,
                         title=job_title,
                         job_url=job_url,
                         platform=detected_platform,
-                        status="pending",
+                        status="auto_filled",
                         submission_type="pipeline_generated",
                         folder_name=app_id,
                         cv_filename=pdf_output.name,
                     )
-                    enqueue_job(
+                    record_application(
+                        company=company,
+                        title=job_title,
+                        job_url=job_url,
+                        platform=detected_platform,
+                        status="auto_filled",
+                        submission_type="pipeline_generated",
+                        cv_path=str(pdf_output),
                         app_id=app_id,
-                        adapter=norm_adapter,
-                        priority=5,
-                        verify_artifacts=True,
                     )
-                except Exception as eq_err:
+                except Exception as record_err:
                     log_event(
-                        f"Notice: Could not enqueue {app_id} into queue: {eq_err}",
+                        f"Notice: Could not record {app_id}: {record_err}",
                         level="WARN",
                         category="Pipeline",
                     )
+
+                # Only positively verified listings may enter the browser automation queue.
+                # Unknown activity is retained as a generated package for review.
+                if auto_apply and is_active is True:
+                    norm_adapter = detected_platform.lower()
+                    if norm_adapter not in {"greenhouse", "lever", "ashby"}:
+                        norm_adapter = "generic"
+                    try:
+                        enqueue_job(
+                            app_id=app_id,
+                            adapter=norm_adapter,
+                            priority=5,
+                            verify_artifacts=True,
+                        )
+                    except Exception as eq_err:
+                        log_event(
+                            f"Notice: Could not enqueue {app_id} into queue: {eq_err}",
+                            level="WARN",
+                            category="Pipeline",
+                        )
 
                 # Index for runtime deduplication within the same batch
                 norm_u = normalize_job_url(job_url)

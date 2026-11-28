@@ -1,60 +1,23 @@
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
-
-from job_applier.config import (  # type: ignore[import-not-found]
-    get_platforms_config,
-)
+from job_applier.automation.queue import skip_application
+from job_applier.db import normalize_job_url as _normalize_db_job_url
 from job_applier.logger import log_event  # type: ignore[import-not-found]
 from job_applier.tracker import (  # type: ignore[import-not-found]
+    load_tracker,
     record_application,
 )
 from job_applier.utils import get_project_root, sanitize_name
 
-TRACKING_QUERY_PARAMS: set[str] = set(
-    get_platforms_config().get("tracking_query_params", [])
-)
-
 
 def normalize_job_url(url: str) -> str:
-    """
-    Normalizes a job URL to its canonical form by stripping analytics/tracking parameters
-    (UTM tags, refId, lever-source, feedId) and trailing slashes.
-    """
+    """Apply the database canonical URL rules to valid HTTP job URLs."""
     clean_url = (url or "").strip()
-    if not clean_url or not clean_url.startswith("http"):
-        return ""
-
-    try:
-        parsed = urlparse(clean_url)
-        query_dict = parse_qs(parsed.query)
-
-        # Filter out tracking query parameters
-        clean_params = {
-            k: v
-            for k, v in query_dict.items()
-            if k.lower() not in TRACKING_QUERY_PARAMS
-        }
-        clean_query = urlencode(clean_params, doseq=True)
-
-        # Strip trailing slash from path
-        clean_path = parsed.path.rstrip("/")
-
-        return urlunparse(
-            (
-                parsed.scheme.lower(),
-                parsed.netloc.lower(),
-                clean_path,
-                "",
-                clean_query,
-                "",
-            )
-        )
-    except Exception:
-        return clean_url
+    return _normalize_db_job_url(clean_url) if clean_url.startswith("http") else ""
 
 
 def get_role_signature(company: str, title: str) -> str:
@@ -62,6 +25,38 @@ def get_role_signature(company: str, title: str) -> str:
     clean_company = sanitize_name(company).lower().strip("_")
     clean_title = sanitize_name(title).lower().strip("_")
     return f"{clean_company}__{clean_title}"
+
+
+def _folder_role_parts(folder: Path) -> tuple[str, str]:
+    """Fallback extraction for legacy folder names without persisted metadata."""
+    parts = folder.name.rsplit("_", 1)
+    folder_prefix = parts[0] if len(parts) > 1 else folder.name
+    name_parts = folder_prefix.split("_", 1)
+    return name_parts[0], name_parts[1] if len(name_parts) > 1 else "role"
+
+
+def _load_persisted_folder_roles(project_root: Path) -> dict[str, tuple[str, str]]:
+    """Load authoritative company/title values stored with application records."""
+    db_path = Path(
+        os.environ.get("JOB_APPLIER_DB_PATH", project_root / "data" / "job_applier.db")
+    )
+    if not db_path.exists():
+        return {}
+
+    try:
+        tracker = load_tracker(custom_path=db_path)
+        if tracker.empty or "folder_name" not in tracker.columns:
+            return {}
+        roles: dict[str, tuple[str, str]] = {}
+        for _, row in tracker.iterrows():
+            folder_name = str(row.get("folder_name") or "").strip()
+            company = str(row.get("company") or "").strip()
+            title = str(row.get("title") or "").strip()
+            if folder_name and company and title:
+                roles[folder_name] = (company, title)
+        return roles
+    except Exception:
+        return {}
 
 
 def get_existing_applications_index(
@@ -77,6 +72,7 @@ def get_existing_applications_index(
 
     url_to_folder: dict[str, str] = {}
     role_to_folder: dict[str, str] = {}
+    persisted_roles = _load_persisted_folder_roles(root)
 
     for base_dir in [applied_base, apps_base]:
         if not base_dir.exists():
@@ -98,12 +94,8 @@ def get_existing_applications_index(
                 except OSError:
                     pass
 
-            # 2. Extract Company + Title signature
-            parts = folder.name.rsplit("_", 1)
-            folder_prefix = parts[0] if len(parts) > 1 else folder.name
-            name_parts = folder_prefix.split("_", 1)
-            comp = name_parts[0]
-            title = name_parts[1] if len(name_parts) > 1 else "role"
+            # 2. Prefer persisted company/title; fall back for legacy folders.
+            comp, title = persisted_roles.get(folder.name, _folder_role_parts(folder))
             sig = get_role_signature(comp, title)
             if sig and sig not in role_to_folder:
                 role_to_folder[sig] = folder.name
@@ -162,6 +154,7 @@ def prune_duplicate_applications(
     # First index all already applied folders (never duplicate an applied job)
     applied_urls: set[str] = set()
     applied_roles: set[str] = set()
+    persisted_roles = _load_persisted_folder_roles(root)
 
     if applied_base.exists():
         for folder in applied_base.iterdir():
@@ -177,11 +170,7 @@ def prune_duplicate_applications(
                 except OSError:
                     pass
 
-            parts = folder.name.rsplit("_", 1)
-            folder_prefix = parts[0] if len(parts) > 1 else folder.name
-            name_parts = folder_prefix.split("_", 1)
-            comp = name_parts[0]
-            title = name_parts[1] if len(name_parts) > 1 else "role"
+            comp, title = persisted_roles.get(folder.name, _folder_role_parts(folder))
             applied_roles.add(get_role_signature(comp, title))
 
     seen_urls: dict[str, Path] = {}
@@ -206,11 +195,7 @@ def prune_duplicate_applications(
 
         norm_url = normalize_job_url(raw_url)
 
-        parts = folder.name.rsplit("_", 1)
-        folder_prefix = parts[0] if len(parts) > 1 else folder.name
-        name_parts = folder_prefix.split("_", 1)
-        comp = name_parts[0]
-        title = name_parts[1] if len(name_parts) > 1 else "role"
+        comp, title = persisted_roles.get(folder.name, _folder_role_parts(folder))
         role_sig = get_role_signature(comp, title)
 
         is_dup = False
@@ -234,12 +219,18 @@ def prune_duplicate_applications(
             reason = f"Duplicate role ({comp} - {title}) of '{primary}'"
 
         if is_dup:
+            skip_application(folder.name, reason=f"Pruned duplicate package: {reason}")
             resolved_folder = folder.resolve()
+            deleted = False
             if str(resolved_folder).startswith(str(apps_base.resolve())):
                 try:
                     shutil.rmtree(str(resolved_folder))
+                    deleted = not resolved_folder.exists()
                 except OSError as err:
                     print(f"Notice deleting duplicate folder {folder.name}: {err}")
+
+            if not deleted:
+                continue
 
             pruned.append(
                 {
