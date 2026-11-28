@@ -1,6 +1,12 @@
+# pyright: reportMissingImports=false
+
 from job_applier.ops.backup import AgeEncryptionError
+from job_applier.ops.backup import BackupOperationError
+from job_applier.ops.backup import _publish_restore_transaction
 from job_applier.ops.backup import create_backup
+from job_applier.ops.backup import restore_backup
 from job_applier.sync import import_bundle
+import hashlib
 import json
 import os
 
@@ -10,12 +16,13 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
+import pytest  # type: ignore[import-not-found]
 
 from job_applier.db import (
     backup_db,
     get_connection,
     init_db,
+    reconcile_storage,
     upsert_application,
 )
 from job_applier.sync import export_bundle
@@ -370,7 +377,7 @@ def test_sync_import_no_limit_and_processed_jobs_merge(tmp_path: Path):
                 json.dumps({"version": "1.0.0", "applications_count": 1050}),
             )
 
-        report = import_bundle(zip_path)
+        report = import_bundle(zip_path, custom_db_path=live_db)
         assert report["merged_db_records"] == 1050
 
         # Verify all 1050 records are present in live DB
@@ -434,7 +441,7 @@ def test_sync_import_conservative_status_merge(tmp_path: Path):
         with zipfile.ZipFile(zip_path, "w") as zf:
             zf.write(source_db_path, arcname="data/job_applier.db")
 
-        import_bundle(zip_path)
+        import_bundle(zip_path, custom_db_path=live_db)
 
         # Verify statuses were NOT downgraded to pending
         conn = sqlite3.connect(str(live_db))
@@ -449,6 +456,330 @@ def test_sync_import_conservative_status_merge(tmp_path: Path):
 
         assert r1["status"] == "applied"
         assert r2["status"] == "ambiguous"
+
+
+def test_sync_import_uses_configured_db_and_preserves_artifact_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    with patch("job_applier.sync.get_project_root", return_value=tmp_path):
+        source_db = tmp_path / "source.db"
+        init_db(custom_path=source_db)
+        upsert_application(
+            app_id="artifact-app",
+            company="Acme",
+            title="Engineer",
+            job_url="https://example.com/artifact",
+            has_artifacts=False,
+            custom_path=source_db,
+        )
+
+        bundle = tmp_path / "bundle.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.write(source_db, arcname="data/job_applier.db")
+
+        configured_db = tmp_path / "configured" / "job_applier.db"
+        monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(configured_db))
+        report = import_bundle(bundle)
+
+        assert report["status"] == "success"
+        conn = sqlite3.connect(str(configured_db))
+        row = conn.execute(
+            "SELECT has_artifacts FROM applications WHERE id = 'artifact-app';"
+        ).fetchone()
+        conn.close()
+        assert row[0] == 0
+        assert not (tmp_path / "data" / "job_applier.db").exists()
+
+
+def test_sync_import_reports_malformed_database_failure(tmp_path: Path):
+    bundle = tmp_path / "malformed_bundle.zip"
+    with zipfile.ZipFile(bundle, "w") as zf:
+        zf.writestr("data/job_applier.db", b"not a sqlite database")
+
+    report = import_bundle(bundle)
+
+    assert report["status"] == "failed"
+    assert "Database merge from backup bundle failed" in report["error"]
+
+
+def test_sync_import_failure_rolls_back_database_and_files(tmp_path: Path):
+    with patch("job_applier.sync.get_project_root", return_value=tmp_path):
+        data_dir = tmp_path / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        live_db = data_dir / "job_applier.db"
+        init_db(custom_path=live_db)
+        upsert_application(
+            app_id="existing",
+            company="Existing",
+            title="Engineer",
+            job_url="https://example.com/existing",
+            custom_path=live_db,
+        )
+        source_db = tmp_path / "source.db"
+        init_db(custom_path=source_db)
+        upsert_application(
+            app_id="incoming",
+            company="Incoming",
+            title="Engineer",
+            job_url="https://example.com/incoming",
+            custom_path=source_db,
+        )
+        bundle = tmp_path / "incoming.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.write(source_db, arcname="data/job_applier.db")
+            zf.writestr(
+                "output/applications/incoming/APPLY_HERE.txt",
+                "https://example.com/incoming",
+            )
+
+        original_db = live_db.read_bytes()
+        calls = 0
+        real_replace = os.replace
+
+        def fail_second_replace(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("injected import publish failure")
+            return real_replace(src, dst)
+
+        with patch("job_applier.sync.os.replace", side_effect=fail_second_replace):
+            report = import_bundle(bundle, custom_db_path=live_db)
+
+        assert report["status"] == "failed"
+        assert live_db.read_bytes() == original_db
+        assert not (
+            tmp_path / "output" / "applications" / "incoming" / "APPLY_HERE.txt"
+        ).exists()
+        conn = sqlite3.connect(live_db)
+        assert conn.execute("SELECT id FROM applications;").fetchall() == [
+            ("existing",)
+        ]
+        conn.close()
+
+
+def test_reconcile_storage_preserves_csv_only_artifact_state(tmp_path: Path):
+    with patch("job_applier.db.get_project_root", return_value=tmp_path):
+        data_dir = tmp_path / "data"
+        data_dir.mkdir(parents=True)
+        db_file = data_dir / "job_applier.db"
+        init_db(custom_path=db_file)
+        upsert_application(
+            app_id="Acme_Engineer",
+            company="Acme",
+            title="Engineer",
+            job_url="https://example.com/job",
+            has_artifacts=False,
+            custom_path=db_file,
+        )
+        (data_dir / "applications_tracker.csv").write_text(
+            "company,title,job_url,status\n"
+            "Acme,Engineer,https://example.com/job,applied\n",
+            encoding="utf-8",
+        )
+
+        reconcile_storage(custom_path=db_file)
+
+        conn = sqlite3.connect(str(db_file))
+        row = conn.execute(
+            "SELECT status, has_artifacts FROM applications WHERE id = 'Acme_Engineer';"
+        ).fetchone()
+        conn.close()
+        assert row[0] == "applied"
+        assert row[1] == 0
+
+
+@pytest.mark.parametrize("db_name", ["target.db", "target.sqlite", "target-custom"])
+def test_restore_clears_stale_sidecars_for_any_database_name(
+    tmp_path: Path, db_name: str
+):
+    source_root = tmp_path / "source"
+    source_db = source_root / "data" / "source-custom"
+    source_db.parent.mkdir(parents=True)
+    init_db(custom_path=source_db)
+    (source_root / "data" / "applications_tracker.csv").write_text(
+        "source", encoding="utf-8"
+    )
+    with patch("job_applier.ops.backup.get_project_root", return_value=source_root):
+        backup_file = create_backup(
+            output_dir=tmp_path / "backups",
+            include_profile=False,
+            allow_unencrypted=True,
+            quiesce_worker=False,
+            custom_db_path=source_db,
+        )
+
+    target_root = tmp_path / "target"
+    target_db = target_root / "data" / db_name
+    target_db.parent.mkdir(parents=True)
+    init_db(custom_path=target_db)
+    for suffix in ("-wal", "-shm"):
+        Path(f"{target_db}{suffix}").write_bytes(b"stale")
+
+    report = restore_backup(
+        backup_file, target_dir=target_root, custom_db_path=target_db
+    )
+
+    assert report["status"] == "success"
+    assert not Path(f"{target_db}-wal").exists()
+    assert not Path(f"{target_db}-shm").exists()
+
+
+def test_restore_failure_restores_custom_database_and_sidecars(tmp_path: Path):
+    source_db = tmp_path / "source-custom"
+    init_db(custom_path=source_db)
+    staged_tracker = tmp_path / "staged-tracker.csv"
+    staged_tracker.write_text("source", encoding="utf-8")
+
+    target_root = tmp_path / "target"
+    target_db = target_root / "target-custom.sqlite"
+    target_root.mkdir(parents=True)
+    init_db(custom_path=target_db)
+    target_tracker = target_root / "tracker.csv"
+    target_tracker.write_text("target", encoding="utf-8")
+    original_db = target_db.read_bytes()
+    original_sidecars = {}
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{target_db}{suffix}")
+        sidecar.write_bytes(f"old{suffix}".encode())
+        original_sidecars[sidecar] = sidecar.read_bytes()
+
+    real_replace = os.replace
+    calls = 0
+
+    def fail_second(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("injected restore publication failure")
+        return real_replace(src, dst)
+
+    with patch("job_applier.ops.backup.os.replace", side_effect=fail_second):
+        with pytest.raises(OSError, match="injected restore publication failure"):
+            _publish_restore_transaction(
+                [(source_db, target_db), (staged_tracker, target_tracker)],
+                target_root / "recovery",
+            )
+
+    assert target_db.read_bytes() == original_db
+    assert {path: path.read_bytes() for path in original_sidecars} == original_sidecars
+
+
+def test_restore_requires_database_member_and_checksum_without_mutation(tmp_path: Path):
+    archive = tmp_path / "missing-db.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"schema_version": 7}))
+    target = tmp_path / "target"
+    target.mkdir()
+    with pytest.raises(BackupOperationError, match="database or checksum"):
+        restore_backup(archive, target_dir=target, custom_db_path=target / "db.sqlite")
+    assert not (target / "db.sqlite").exists()
+
+
+def test_restore_validates_later_archive_member_before_publish(tmp_path: Path):
+    from job_applier.ops.backup import restore_backup
+
+    source_db = tmp_path / "source.db"
+    init_db(custom_path=source_db)
+    manifest = {
+        "schema_version": 7,
+        "db_sha256": hashlib.sha256(source_db.read_bytes()).hexdigest(),
+    }
+    archive = tmp_path / "corrupt-later.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+        zf.write(source_db, "data/job_applier.db")
+        zf.writestr("output/applications/late/file.txt", "payload")
+    target = tmp_path / "target"
+    target.mkdir()
+    original = target / "output" / "applications" / "late" / "file.txt"
+    original.parent.mkdir(parents=True)
+    original.write_text("original", encoding="utf-8")
+    real_copyfileobj = __import__("shutil").copyfileobj
+    reads = 0
+
+    def fail_later(source, destination, length=0):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise OSError("late archive I/O")
+        return real_copyfileobj(source, destination, length)
+
+    with patch("job_applier.ops.backup.shutil.copyfileobj", side_effect=fail_later):
+        with pytest.raises(OSError, match="late archive I/O"):
+            restore_backup(
+                archive, target_dir=target, custom_db_path=target / "db.sqlite"
+            )
+    assert original.read_text(encoding="utf-8") == "original"
+    assert not (target / "db.sqlite").exists()
+
+
+def test_import_target_initialization_failure_preserves_live_state(tmp_path: Path):
+    with patch("job_applier.sync.get_project_root", return_value=tmp_path):
+        live_db = tmp_path / "data" / "job_applier.db"
+        live_db.parent.mkdir()
+        init_db(custom_path=live_db)
+        upsert_application(
+            "existing", "Existing", "Engineer", "https://existing", custom_path=live_db
+        )
+        source_db = tmp_path / "source.db"
+        init_db(custom_path=source_db)
+        upsert_application(
+            "incoming",
+            "Incoming",
+            "Engineer",
+            "https://incoming",
+            custom_path=source_db,
+        )
+        archive = tmp_path / "import.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.write(source_db, "data/job_applier.db")
+        original = live_db.read_bytes()
+        with patch(
+            "job_applier.sync.init_db", side_effect=OSError("target init failed")
+        ):
+            report = import_bundle(archive, custom_db_path=live_db)
+        assert report["status"] == "failed"
+        assert "target init failed" in report["error"]
+        assert live_db.read_bytes() == original
+
+
+def test_import_rollback_failure_retains_recovery_material(tmp_path: Path):
+    with patch("job_applier.sync.get_project_root", return_value=tmp_path):
+        live_db = tmp_path / "data" / "job_applier.db"
+        live_db.parent.mkdir()
+        init_db(custom_path=live_db)
+        source_db = tmp_path / "source.db"
+        init_db(custom_path=source_db)
+        upsert_application(
+            "incoming",
+            "Incoming",
+            "Engineer",
+            "https://incoming",
+            custom_path=source_db,
+        )
+        archive = tmp_path / "import.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.write(source_db, "data/job_applier.db")
+            zf.writestr("output/applications/incoming/file.txt", "payload")
+        real_replace = os.replace
+        calls = 0
+
+        def fail_publish_and_rollback(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                raise OSError("rollback unavailable")
+            return real_replace(src, dst)
+
+        with patch(
+            "job_applier.sync.os.replace", side_effect=fail_publish_and_rollback
+        ):
+            report = import_bundle(archive, custom_db_path=live_db)
+        assert report["status"] == "failed"
+        assert "CRITICAL" in report["error"]
+        assert "recovery material retained" in report["error"]
+        assert list(tmp_path.glob(".job_applier-recovery-*"))
 
 
 def test_backup_omits_pii_when_include_profile_false(tmp_path: Path):

@@ -70,6 +70,14 @@ def main() -> None:
             zip_path=in_path,
             overwrite_profile=args.overwrite_profile,
         )
+        if res.get("status") not in {"success", "committed_with_warning"}:
+            print(f"\n❌ Import failed: {res.get('error', 'unknown error')}\n")
+            sys.exit(1)
+        if res.get("status") == "committed_with_warning":
+            print(
+                f"\n⚠️ Import committed with warning: {res.get('warning', 'cleanup warning')}\n",
+                file=sys.stderr,
+            )
         print(
             f"\n✅ Import complete! Merged {res['merged_db_records']} applications into local SQLite database.\n"
         )

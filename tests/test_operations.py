@@ -1,20 +1,22 @@
-from job_applier.automation.queue import get_pending_notifications
+from job_applier.automation.queue import get_pending_notifications  # type: ignore[import-not-found]
 
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import time
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
-from pyrage import x25519
+import pytest  # type: ignore[import-not-found]
+from pyrage import x25519  # type: ignore[import-not-found]
 
-from job_applier.automation.browser_automator import BrowserAutomator
-from job_applier.automation.profile_lock import ProfileOwnershipLock
-from job_applier.automation.queue import (
+from job_applier.automation.browser_automator import BrowserAutomator  # type: ignore[import-not-found]
+from job_applier.automation.profile_lock import ProfileOwnershipLock  # type: ignore[import-not-found]
+from job_applier.automation.queue import (  # type: ignore[import-not-found]
     JobState,
     claim_next_job,
     create_attempt,
@@ -23,15 +25,16 @@ from job_applier.automation.queue import (
     record_submit_intent,
     set_runtime_pause,
 )
-from job_applier.automation.safety_guard import SubmissionSafetyGuard
-from job_applier.db import (
+from job_applier.automation.safety_guard import SubmissionSafetyGuard  # type: ignore[import-not-found]
+from job_applier.db import (  # type: ignore[import-not-found]
     CURRENT_SCHEMA_VERSION,
     get_connection,
     init_db,
     run_migrations,
     upsert_application,
 )
-from job_applier.ops.backup import (
+from job_applier.ops.backup import (  # type: ignore[import-not-found]
+    BackupOperationError,
     DowngradeRefusalError,
     ProfileConsistencyError,
     apply_retention_policy,
@@ -41,13 +44,13 @@ from job_applier.ops.backup import (
     restore_backup,
     sanitize_profile_copy,
 )
-from job_applier.ops.disk_guard import (
+from job_applier.ops.disk_guard import (  # type: ignore[import-not-found]
     DiskPressureError,
     check_disk_pressure,
     cleanup_expired_debug_artifacts,
     enforce_disk_pressure_guard,
 )
-from job_applier.ops.emergency_stop import (
+from job_applier.ops.emergency_stop import (  # type: ignore[import-not-found]
     clear_emergency_stop,
     emergency_stop,
 )
@@ -353,6 +356,176 @@ def test_full_restore_drill_with_age(tmp_path: Path, age_keypair):
     ).exists()
 
 
+def test_backup_redacts_resume_snapshots_and_hashes_final_database(tmp_path: Path):
+    db_file = tmp_path / "sensitive.db"
+    init_db(custom_path=db_file)
+    upsert_application(
+        app_id="sensitive-app",
+        company="Sensitive Corp",
+        title="Engineer",
+        job_url="https://example.com/sensitive",
+        custom_path=db_file,
+    )
+    job = enqueue_job(app_id="sensitive-app", custom_path=db_file)
+    create_attempt(
+        job_id=job.id,
+        app_id="sensitive-app",
+        profile_snapshot={"name": "Secret Person"},
+        resume_snapshot="Secret resume contents",
+        custom_path=db_file,
+    )
+
+    project_root = tmp_path / "project"
+    with patch("job_applier.ops.backup.get_project_root", return_value=project_root):
+        backup_file = create_backup(
+            output_dir=tmp_path / "backups",
+            include_profile=False,
+            allow_unencrypted=True,
+            quiesce_worker=False,
+            custom_db_path=db_file,
+        )
+
+    with zipfile.ZipFile(backup_file) as archive:
+        db_bytes = archive.read("data/job_applier.db")
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["db_sha256"] == hashlib.sha256(db_bytes).hexdigest()
+        extracted_db = tmp_path / "redacted.db"
+        extracted_db.write_bytes(db_bytes)
+
+    conn = sqlite3.connect(extracted_db)
+    snapshots = conn.execute(
+        "SELECT profile_snapshot, resume_snapshot FROM application_attempts"
+    ).fetchone()
+    conn.close()
+    assert snapshots == ("{}", "")
+
+
+def test_restore_uses_target_database_and_verifies_checksum(tmp_path: Path):
+    source_root = tmp_path / "source"
+    source_db = source_root / "data" / "job_applier.db"
+    source_db.parent.mkdir(parents=True)
+    init_db(custom_path=source_db)
+    with patch("job_applier.ops.backup.get_project_root", return_value=source_root):
+        backup_file = create_backup(
+            output_dir=tmp_path / "backups",
+            include_profile=False,
+            allow_unencrypted=True,
+            quiesce_worker=False,
+            custom_db_path=source_db,
+        )
+
+    source_db_before_restore = source_db.read_bytes()
+    target_root = tmp_path / "restore"
+    with patch("job_applier.ops.backup.get_project_root", return_value=source_root):
+        restore_backup(backup_file, target_dir=target_root)
+    assert (target_root / "data" / "job_applier.db").exists()
+    assert source_db.read_bytes() == source_db_before_restore
+
+    tampered = tmp_path / "tampered.zip"
+    with (
+        zipfile.ZipFile(backup_file) as source,
+        zipfile.ZipFile(tampered, "w") as destination,
+    ):
+        for info in source.infolist():
+            payload = source.read(info.filename)
+            if info.filename == "data/job_applier.db":
+                payload += b"tampered"
+            destination.writestr(info, payload)
+
+    with pytest.raises(BackupOperationError, match="checksum"):
+        restore_backup(tampered, target_dir=tmp_path / "tampered-restore")
+
+
+def test_restore_failure_rolls_back_database_and_files(tmp_path: Path):
+    source_root = tmp_path / "source"
+    source_db = source_root / "data" / "job_applier.db"
+    source_db.parent.mkdir(parents=True)
+    init_db(custom_path=source_db)
+    upsert_application(
+        app_id="incoming",
+        company="Incoming",
+        title="Engineer",
+        job_url="https://example.com/incoming",
+        custom_path=source_db,
+    )
+    (source_root / "data" / "applications_tracker.csv").write_text(
+        "incoming", encoding="utf-8"
+    )
+    with patch("job_applier.ops.backup.get_project_root", return_value=source_root):
+        backup_file = create_backup(
+            output_dir=tmp_path / "backups",
+            include_profile=False,
+            allow_unencrypted=True,
+            quiesce_worker=False,
+            custom_db_path=source_db,
+        )
+
+    target_root = tmp_path / "target"
+    target_db = target_root / "data" / "job_applier.db"
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    init_db(custom_path=target_db)
+    upsert_application(
+        app_id="existing",
+        company="Existing",
+        title="Engineer",
+        job_url="https://example.com/existing",
+        custom_path=target_db,
+    )
+    tracker = target_root / "data" / "applications_tracker.csv"
+    tracker.parent.mkdir(parents=True, exist_ok=True)
+    tracker.write_text("existing", encoding="utf-8")
+    original_db = target_db.read_bytes()
+    original_tracker = tracker.read_bytes()
+
+    calls = 0
+    real_replace = os.replace
+
+    def fail_second_replace(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("injected restore publish failure")
+        return real_replace(src, dst)
+
+    with patch("job_applier.ops.backup.os.replace", side_effect=fail_second_replace):
+        with pytest.raises(OSError, match="injected restore publish failure"):
+            restore_backup(backup_file, target_dir=target_root)
+
+    assert target_db.read_bytes() == original_db
+    assert tracker.read_bytes() == original_tracker
+    conn = sqlite3.connect(target_db)
+    assert conn.execute("SELECT id FROM applications;").fetchall() == [("existing",)]
+    conn.close()
+
+
+def test_restore_rejects_profile_path_traversal(tmp_path: Path):
+    db_file = tmp_path / "source.db"
+    init_db(custom_path=db_file)
+    with patch("job_applier.ops.backup.get_project_root", return_value=tmp_path):
+        backup_file = create_backup(
+            output_dir=tmp_path / "backups",
+            include_profile=False,
+            allow_unencrypted=True,
+            quiesce_worker=False,
+            custom_db_path=db_file,
+        )
+
+    malicious = tmp_path / "malicious.zip"
+    with (
+        zipfile.ZipFile(backup_file) as source,
+        zipfile.ZipFile(malicious, "w") as destination,
+    ):
+        for info in source.infolist():
+            destination.writestr(info, source.read(info.filename))
+        destination.writestr("profile/../../outside.txt", b"must not escape")
+
+    target_root = tmp_path / "profile-restore"
+    with pytest.raises(BackupOperationError, match="Unsafe archive member path"):
+        restore_backup(malicious, target_dir=target_root)
+    assert not (tmp_path / "outside.txt").exists()
+    assert not (target_root / "data" / "job_applier.db").exists()
+
+
 def test_schema_downgrade_refusal_at_runtime_and_restore(tmp_path: Path, age_keypair):
     """
     Verifies that both the migration runner and restore_backup strictly refuse
@@ -381,6 +554,7 @@ def test_schema_downgrade_refusal_at_runtime_and_restore(tmp_path: Path, age_key
         "version": "1.0.0",
         "schema_version": 999,
         "exported_at": "2025-01-01 00:00:00",
+        "db_sha256": hashlib.sha256(db_file.read_bytes()).hexdigest(),
     }
     with zipfile.ZipFile(str(backup_file), "w") as zf:
         zf.writestr("manifest.json", json.dumps(manifest))
