@@ -4,9 +4,17 @@ import os
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
+import pandas as pd  # type: ignore[import-untyped]
 
 from job_applier.utils import get_project_root
+
+
+def _canonical_job_url(url: str) -> str:
+    """Returns the shared canonical form used for tracker identity matching."""
+    from job_applier.db import normalize_job_url
+
+    return normalize_job_url(url)
+
 
 TRACKER_COLUMNS = [
     "timestamp",
@@ -150,9 +158,10 @@ def record_application(
     proof_path: str = "",
     notes: str = "",
     custom_path: Path | None = None,
+    app_id: str | None = None,
 ) -> pd.DataFrame:
     """Records or updates an application entry in SQLite applications table."""
-    from job_applier.db import get_connection, init_db, upsert_application
+    from job_applier.db import upsert_application
 
     db_path = _resolve_db_path(custom_path)
 
@@ -161,41 +170,24 @@ def record_application(
     if effective_platform == "Generic" and job_url.strip():
         effective_platform = detect_platform_from_url(job_url)
 
-    app_id = (
+    resolved_app_id = app_id or (
         f"{company}_{title}".replace(" ", "_")
         if company
         else (Path(cv_path).parent.name if cv_path else f"job_{abs(hash(job_url))}")
     )
-    if not app_id or app_id == ".":
-        app_id = f"job_{abs(hash(job_url))}"
-
-    # If already in SQLite by job_url, reuse existing app_id
-    if job_url.strip():
-        try:
-            init_db(db_path)
-            conn = get_connection(db_path)
-            try:
-                row = conn.execute(
-                    "SELECT id FROM applications WHERE job_url = ? LIMIT 1;",
-                    (job_url.strip(),),
-                ).fetchone()
-                if row:
-                    app_id = row[0]
-            finally:
-                conn.close()
-        except Exception:
-            pass
+    if not resolved_app_id or resolved_app_id == ".":
+        resolved_app_id = f"job_{abs(hash(job_url))}"
 
     cv_filename = Path(cv_path).name if cv_path else ""
     folder_name = (
         Path(cv_path).parent.name
         if cv_path and Path(cv_path).parent.name != "."
-        else app_id
+        else resolved_app_id
     )
 
     try:
-        upsert_application(
-            app_id=app_id,
+        resolved_app_id = upsert_application(
+            app_id=resolved_app_id,
             company=company.strip(),
             title=title.strip(),
             job_url=job_url.strip(),
@@ -233,21 +225,16 @@ def update_status(
 
 
 def remove_from_tracker(job_url: str, custom_path: Path | None = None) -> pd.DataFrame:
-    """Resets application status in SQLite applications table."""
-    from job_applier.db import get_connection, init_db
+    """Resets application status matched by canonical job URL."""
+    from job_applier.db import update_status_by_url
 
     db_path = _resolve_db_path(custom_path)
     try:
-        init_db(db_path)
-        conn = get_connection(db_path)
-        try:
-            with conn:
-                conn.execute(
-                    "UPDATE applications SET status = 'pending', updated_at = datetime('now') WHERE job_url = ?;",
-                    (job_url.strip(),),
-                )
-        finally:
-            conn.close()
+        update_status_by_url(
+            job_url=job_url,
+            status="pending",
+            custom_path=db_path,
+        )
     except Exception as e:
         print(f"Notice updating status on remove_from_tracker: {e}")
 
