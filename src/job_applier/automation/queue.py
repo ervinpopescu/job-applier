@@ -475,6 +475,109 @@ def enqueue_job(
             conn.close()
 
 
+def mark_application_applied(
+    app_id: str,
+    custom_path: Path | None = None,
+) -> bool:
+    """Mark an application applied and retire any pre-submit queue jobs."""
+    init_db(custom_path)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _QUEUE_LOCK:
+        conn = get_connection(custom_path)
+        try:
+            with conn:
+                app_row = conn.execute(
+                    """
+                    SELECT id FROM applications
+                    WHERE id = ? OR folder_name = ?
+                    ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+                    LIMIT 1;
+                    """,
+                    (app_id, app_id, app_id),
+                ).fetchone()
+                if not app_row:
+                    return False
+                resolved_app_id = app_row["id"]
+                conn.execute(
+                    "UPDATE applications SET status = 'applied', updated_at = ? WHERE id = ?;",
+                    (now, resolved_app_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE automation_jobs
+                    SET state = 'applied', is_cancelled = 0,
+                        lease_owner = NULL, lease_expires_at = NULL,
+                        fencing_generation = fencing_generation + 1,
+                        error_code = NULL, error_message = NULL, updated_at = ?
+                    WHERE app_id = ?
+                      AND state IN (
+                        'ready', 'retry_wait', 'claimed', 'navigating', 'filling',
+                        'validating', 'auth_required', 'mfa_required',
+                        'captcha_required', 'unknown_question', 'site_changed'
+                      );
+                    """,
+                    (now, resolved_app_id),
+                )
+                return True
+        finally:
+            conn.close()
+
+
+def skip_application(
+    app_id: str,
+    reason: str = "Application package removed",
+    custom_path: Path | None = None,
+) -> bool:
+    """Skip an application and prevent its pre-submit jobs from being claimed."""
+    init_db(custom_path)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _QUEUE_LOCK:
+        conn = get_connection(custom_path)
+        try:
+            with conn:
+                app_row = conn.execute(
+                    """
+                    SELECT id FROM applications
+                    WHERE id = ? OR folder_name = ?
+                    ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+                    LIMIT 1;
+                    """,
+                    (app_id, app_id, app_id),
+                ).fetchone()
+                if not app_row:
+                    return False
+                resolved_app_id = app_row["id"]
+                conn.execute(
+                    """
+                    UPDATE applications
+                    SET status = 'skipped',
+                        notes = CASE WHEN ? != '' THEN ? ELSE notes END,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (reason, reason, now, resolved_app_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE automation_jobs
+                    SET state = 'skipped', is_cancelled = 1,
+                        lease_owner = NULL, lease_expires_at = NULL,
+                        fencing_generation = fencing_generation + 1,
+                        error_message = ?, updated_at = ?
+                    WHERE app_id = ?
+                      AND state IN (
+                        'ready', 'retry_wait', 'claimed', 'navigating', 'filling',
+                        'validating', 'auth_required', 'mfa_required',
+                        'captcha_required', 'unknown_question', 'site_changed'
+                      );
+                    """,
+                    (reason, now, resolved_app_id),
+                )
+                return True
+        finally:
+            conn.close()
+
+
 def claim_next_job(
     worker_id: str,
     lease_seconds: int = 60,
@@ -513,7 +616,7 @@ def claim_next_job(
                     SELECT j.* FROM automation_jobs j
                     JOIN applications a ON a.id = j.app_id
                     WHERE j.is_cancelled = 0
-                      AND LOWER(a.status) != 'dismissed'
+                      AND LOWER(a.status) NOT IN ('dismissed', 'applied', 'skipped')
                       AND (
                         j.state = 'ready'
                         OR (j.state = 'retry_wait' AND (j.next_retry_at IS NULL OR j.next_retry_at <= ?))
@@ -1656,12 +1759,35 @@ def cancel_job(job_id: str, reason: str = "", custom_path: Path | None = None) -
                 if row:
                     actual_job_id = row["id"]
                     app_id = row["app_id"]
+                    state_row = conn.execute(
+                        "SELECT state FROM automation_jobs WHERE id = ?;",
+                        (actual_job_id,),
+                    ).fetchone()
+                    if state_row and state_row["state"] in (
+                        JobState.SUBMIT_INTENT.value,
+                        JobState.VERIFYING.value,
+                    ):
+                        return _mark_job_ambiguous_on_conn(
+                            conn,
+                            actual_job_id,
+                            reason
+                            or "Job cancelled during submission; outcome requires verification.",
+                            custom_path=custom_path,
+                            checkpoint="cancel_ambiguous",
+                            error_code="CANCEL_DURING_SUBMISSION",
+                            operation_key=f"cancel_ambiguous:{actual_job_id}",
+                            event_type="job_cancel_ambiguous",
+                        )
 
                     cursor = conn.execute(
                         """
                         UPDATE automation_jobs
                         SET is_cancelled = 1,
-                            state = CASE WHEN state IN ('ready', 'retry_wait', 'unknown_question', 'auth_required', 'mfa_required', 'captcha_required') THEN 'cancelled' ELSE state END,
+                            state = CASE WHEN state IN (
+                                'ready', 'claimed', 'navigating', 'filling', 'validating',
+                                'retry_wait', 'unknown_question', 'auth_required', 'mfa_required',
+                                'captcha_required'
+                            ) THEN 'cancelled' ELSE state END,
                             error_message = CASE WHEN ? != '' THEN ? ELSE error_message END,
                             updated_at = ?
                         WHERE id = ?;

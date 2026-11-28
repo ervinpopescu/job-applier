@@ -191,11 +191,7 @@ def safe_resume_revalidate(
         exp_netloc = exp_parsed.netloc.lower()
         cur_netloc = cur_parsed.netloc.lower()
 
-        same_host = (
-            exp_netloc == cur_netloc
-            or cur_netloc.endswith(f".{exp_netloc}")
-            or exp_netloc.endswith(f".{cur_netloc}")
-        )
+        same_host = exp_netloc == cur_netloc or cur_netloc.endswith(f".{exp_netloc}")
 
         if not same_host:
             return {
@@ -296,7 +292,8 @@ def safe_resume_revalidate(
                     WHERE id = ?
                       AND state IN (
                         'auth_required', 'mfa_required', 'captcha_required', 'unknown_question',
-                        'claimed', 'navigating', 'filling', 'validating', 'retry_wait'
+                        'claimed', 'navigating', 'filling', 'validating', 'submit_intent',
+                        'verifying', 'retry_wait'
                       )
                       AND fencing_generation = ?
                       AND lease_owner = ?

@@ -1109,7 +1109,6 @@ def test_global_pacing_across_adapters(tmp_path: Path):
 def test_shared_artifact_resolver(tmp_path: Path):
     from job_applier.automation.queue import validate_application_artifacts
     from job_applier.db import init_db, upsert_application
-    from job_applier.utils import get_project_root
 
     db_file = tmp_path / "test_artifact.db"
     init_db(db_file)
@@ -1123,13 +1122,14 @@ def test_shared_artifact_resolver(tmp_path: Path):
         folder_name="nonexistent_folder_xyz",
         custom_path=db_file,
     )
-    valid, err = validate_application_artifacts("app-art-missing", custom_path=db_file)
+    valid, err = validate_application_artifacts(
+        "app-art-missing", custom_path=db_file, base_dir=tmp_path
+    )
     assert valid is False
     assert "missing" in err.lower()
 
-    # Valid CV.pdf in output/applications succeeds
-    root = get_project_root()
-    test_folder = root / "output" / "applications" / "test_folder_art"
+    # Valid CV.pdf in the isolated artifact tree succeeds
+    test_folder = tmp_path / "output" / "applications" / "test_folder_art"
     test_folder.mkdir(parents=True, exist_ok=True)
     cv_file = test_folder / "CV.pdf"
     cv_file.write_bytes(b"%PDF-1.4 test")
@@ -1139,12 +1139,12 @@ def test_shared_artifact_resolver(tmp_path: Path):
             app_id="app-art-valid",
             company="ValidCo",
             title="Dev",
-            job_url="https://example.com",
+            job_url="https://example.com/valid",
             folder_name="test_folder_art",
             custom_path=db_file,
         )
         valid2, cv_path = validate_application_artifacts(
-            "app-art-valid", custom_path=db_file
+            "app-art-valid", custom_path=db_file, base_dir=tmp_path
         )
         assert valid2 is True
         assert Path(cv_path).name == "CV.pdf"

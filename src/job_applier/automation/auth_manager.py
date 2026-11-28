@@ -17,7 +17,10 @@ from job_applier.automation.browser_runtime import (
     resolve_browser_engine,
     validate_browser_engine,
 )
-from job_applier.automation.network_security import attach_security_routes
+from job_applier.automation.network_security import (
+    OutboundSecurityProxy,
+    attach_security_routes,
+)
 from job_applier.automation.candidate_profile import (  # type: ignore[import-not-found]
     load_candidate_profile,
 )
@@ -271,6 +274,20 @@ def sync_system_chrome_cookies(profile_dir: Path) -> dict[str, Any]:
     }
 
 
+_AUTH_PROXY: OutboundSecurityProxy | None = None
+
+
+def _auth_proxy_server() -> str:
+    global _AUTH_PROXY
+    configured = os.environ.get("JOB_APPLIER_OUTBOUND_PROXY", "").strip()
+    if configured:
+        return configured
+    if _AUTH_PROXY is None:
+        _AUTH_PROXY = OutboundSecurityProxy(port=0)
+        _AUTH_PROXY.start()
+    return _AUTH_PROXY.proxy_url
+
+
 class AuthManager:
     """Manages persistent platform logins (LinkedIn, BestJobs, eJobs, Google) and cookie synchronization."""
 
@@ -404,7 +421,7 @@ class AuthManager:
                 )
 
                 playwright = sync_playwright().start()
-                proxy_server = os.environ.get("JOB_APPLIER_OUTBOUND_PROXY")
+                proxy_server = _auth_proxy_server()
                 launch_kwargs: dict[str, Any] = {
                     "user_data_dir": str(target_profile_dir),
                     "headless": False,
@@ -505,7 +522,7 @@ class AuthManager:
                 "--no-default-browser-check",
                 "--start-maximized",
             ]
-            proxy_server = os.environ.get("JOB_APPLIER_OUTBOUND_PROXY")
+            proxy_server = _auth_proxy_server()
             if proxy_server:
                 cmd.append(f"--proxy-server={proxy_server}")
             cmd.append(login_url)
@@ -584,7 +601,7 @@ class AuthManager:
                     "--start-maximized",
                 ]
 
-                proxy_server = os.environ.get("JOB_APPLIER_OUTBOUND_PROXY")
+                proxy_server = _auth_proxy_server()
                 pw_launch_kwargs: dict[str, Any] = {
                     "user_data_dir": str(target_profile_dir),
                     "headless": False,

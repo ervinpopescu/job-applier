@@ -29,6 +29,7 @@ from job_applier.automation.profile_lock import (
     ProfileOwnershipLock,
 )
 from job_applier.automation.network_security import (
+    OutboundSecurityProxy,
     attach_security_routes,
     validate_target_url,
 )
@@ -123,6 +124,8 @@ class BrowserAutomator:
         self.skip_profile_lock = skip_profile_lock
         self.profile_lock: ProfileOwnershipLock | None = None
         self.proxy = proxy or os.environ.get("JOB_APPLIER_OUTBOUND_PROXY")
+        self._configured_proxy = self.proxy
+        self._owned_proxy: OutboundSecurityProxy | None = None
 
         self.raw_browser = validate_browser_engine(browser)
         self.engine, self.executable_path = resolve_browser_engine(self.raw_browser)
@@ -211,6 +214,11 @@ class BrowserAutomator:
 
             sanitized_env = get_sanitized_browser_env()
 
+            if not self.proxy:
+                self._owned_proxy = OutboundSecurityProxy(port=0)
+                self._owned_proxy.start()
+                self.proxy = self._owned_proxy.proxy_url
+
             if self.engine == "firefox":
                 browser_type = self.playwright.firefox
                 if self.use_persistent_profile:
@@ -232,9 +240,13 @@ class BrowserAutomator:
                         else self.context.new_page()
                     )
                 else:
-                    self.browser = browser_type.launch(
-                        headless=self.headless, env=sanitized_env
-                    )
+                    launch_kwargs: dict[str, Any] = {
+                        "headless": self.headless,
+                        "env": sanitized_env,
+                    }
+                    if self.proxy:
+                        launch_kwargs["proxy"] = {"server": self.proxy}
+                    self.browser = browser_type.launch(**launch_kwargs)
                     self.context = self.browser.new_context(
                         viewport={"width": 1280, "height": 900}
                         if not self.headless
@@ -289,6 +301,8 @@ class BrowserAutomator:
                         "args": launch_args,
                         "env": sanitized_env,
                     }
+                    if self.proxy:
+                        kwargs["proxy"] = {"server": self.proxy}
                     if self.executable_path and Path(self.executable_path).exists():
                         kwargs["executable_path"] = self.executable_path
 
@@ -380,6 +394,10 @@ class BrowserAutomator:
         except Exception:
             pass
         finally:
+            if self._owned_proxy is not None:
+                self._owned_proxy.stop()
+                self._owned_proxy = None
+            self.proxy = self._configured_proxy
             self._close_requested.clear()
             if self.profile_lock is not None:
                 try:
@@ -414,9 +432,14 @@ class BrowserAutomator:
             return "SmartRecruiters"
         return "Generic"
 
-    def navigate_and_open_form(self, job_url: str) -> bool:
+    def navigate_and_open_form(
+        self, job_url: str, *, require_active_verification: bool = False
+    ) -> bool:
         """
         Navigates to job URL and attempts to click 'Apply' / 'Apply now' if on an overview page.
+
+        Autonomous submission requires a positive activity check; manual browser
+        workflows may still open a page whose activity cannot be determined.
         """
         if not self.page:
             self.start()
@@ -452,7 +475,7 @@ class BrowserAutomator:
             try:
                 page_html = self.page.content()
                 active_ok, active_reason = is_job_active(job_url, html=page_html)
-                if not active_ok:
+                if active_ok is False:
                     print(f"⚠️ Page indicates job is not active: {active_reason}")
                     self._notify(
                         "job_expired",
@@ -460,8 +483,22 @@ class BrowserAutomator:
                         level="WARN",
                     )
                     return False
-            except Exception:
-                pass
+                if require_active_verification and active_ok is not True:
+                    print(f"⚠️ Page activity could not be verified: {active_reason}")
+                    self._notify(
+                        "job_activity_unknown",
+                        f"Job posting activity could not be verified: {active_reason}",
+                        level="WARN",
+                    )
+                    return False
+            except Exception as activity_err:
+                if require_active_verification:
+                    self._notify(
+                        "job_activity_unknown",
+                        f"Job posting activity check failed: {activity_err}",
+                        level="WARN",
+                    )
+                    return False
 
         # If it opened a new tab/popup upon clicking an apply button
         initial_pages_count = len(self.context.pages)
@@ -1624,7 +1661,7 @@ class BrowserAutomator:
                 )
 
         check_cancelled("navigation")
-        success = self.navigate_and_open_form(job_url)
+        success = self.navigate_and_open_form(job_url, require_active_verification=True)
         check_cancelled("adapter detection")
         if not success:
             return "failed", "Could not navigate to job URL"

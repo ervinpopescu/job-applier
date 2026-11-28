@@ -39,6 +39,7 @@ from job_applier.web.app import app
 from job_applier.automation.browser_runtime import get_sanitized_browser_env
 from job_applier.automation.network_security import (
     OutboundSecurityProxy,
+    attach_security_routes,
     is_ip_denied,
     validate_host_and_dns,
     validate_target_url,
@@ -881,6 +882,20 @@ def test_validate_target_url_schemes_and_ports():
     assert validate_target_url("http://localhost:80/")[0] is False
     assert validate_target_url("http://metadata.google.internal/")[0] is False
 
+    allowed, reason = validate_target_url("http://example.com:not-a-port/")
+    assert allowed is False
+    assert "port" in reason.lower()
+
+
+def test_security_route_installation_failure_fails_closed():
+    context = MagicMock()
+    context.route.side_effect = RuntimeError("route unavailable")
+
+    with pytest.raises(
+        RuntimeError, match="Failed to attach security route interceptor"
+    ):
+        attach_security_routes(context)
+
 
 def test_outbound_security_proxy_blocks_private_targets():
     proxy = OutboundSecurityProxy(port=18899)
@@ -1109,7 +1124,10 @@ def test_safe_resume_revalidation_when_idle(tmp_path):
     assert ctrl["is_paused"] is False
 
 
-def test_safe_resume_detects_completed_takeover_submission(tmp_path):
+@pytest.mark.parametrize(
+    "submission_state", [JobState.SUBMIT_INTENT.value, JobState.VERIFYING.value]
+)
+def test_safe_resume_detects_completed_takeover_submission(tmp_path, submission_state):
     db_file = tmp_path / "test_resume_done.db"
     init_db(db_file)
 
@@ -1132,6 +1150,13 @@ def test_safe_resume_detects_completed_takeover_submission(tmp_path):
 
     claimed = claim_next_job(worker_id="test_worker", custom_path=db_file)
     assert claimed is not None
+    assert transition_job(
+        claimed.id,
+        "test_worker",
+        claimed.fencing_generation,
+        to_state=submission_state,
+        custom_path=db_file,
+    )
 
     # Mock automator page currently at thank-you confirmation URL
     mock_automator = MagicMock()
@@ -1194,6 +1219,34 @@ def test_safe_resume_rejects_mismatched_domain(tmp_path):
     )
     assert res["status"] == "rejected"
     assert res["reason"] == "domain_mismatch"
+
+
+def test_safe_resume_rejects_expected_host_parent_domain(tmp_path: Path):
+    db_file = tmp_path / "test_resume_parent_domain.db"
+    init_db(db_file)
+    upsert_application(
+        app_id="app_parent_domain",
+        company="Acme Inc",
+        title="Engineer",
+        job_url="https://apply.acme.example/jobs/123",
+        custom_path=db_file,
+    )
+    job = enqueue_job("app_parent_domain", adapter="generic", custom_path=db_file)
+    claimed = claim_next_job("test_worker", custom_path=db_file)
+    assert claimed is not None
+
+    with patch(
+        "job_applier.automation.safe_resume.validate_target_url",
+        return_value=(True, ""),
+    ):
+        result = safe_resume_revalidate(
+            job_id=job.id,
+            current_url="https://acme.example/jobs/123",
+            custom_path=db_file,
+        )
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "domain_mismatch"
 
 
 @pytest.fixture
