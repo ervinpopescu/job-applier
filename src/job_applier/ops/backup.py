@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import platform
@@ -24,7 +25,7 @@ import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from job_applier.automation.browser_runtime import get_default_profile_dir
@@ -40,9 +41,10 @@ from job_applier.automation.queue import (
 from job_applier.db import (
     CURRENT_SCHEMA_VERSION,
     backup_db,
-    get_db_path,
+    exclusive_db_operation,
     get_schema_version,
     init_db,
+    StorageCoordinationError,
 )
 from job_applier.utils import get_project_root, get_secret
 
@@ -69,6 +71,10 @@ class AgeEncryptionError(BackupOperationError):
     """Raised when age encryption or decryption fails."""
 
     pass
+
+
+class RestoreRecoveryError(BackupOperationError):
+    """Raised when restore publication fails and rollback cannot complete."""
 
 
 @dataclass(frozen=True)
@@ -121,6 +127,22 @@ def _compute_sha256(path: Path) -> str:
         while chunk := f.read(65536):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _safe_archive_member_path(root: Path, member: str, prefix: str) -> Path:
+    """Resolves an archive member below ``root`` or rejects path traversal."""
+    if member.startswith(("/", "\\")) or "\\" in member:
+        raise BackupOperationError(f"Unsafe archive member path: {member}")
+    relative_name = member[len(prefix) :]
+    relative_path = PurePosixPath(relative_name)
+    if not relative_name or relative_path.is_absolute() or ".." in relative_path.parts:
+        raise BackupOperationError(f"Unsafe archive member path: {member}")
+
+    root_resolved = root.resolve()
+    destination = (root_resolved / Path(*relative_path.parts)).resolve()
+    if destination != root_resolved and root_resolved not in destination.parents:
+        raise BackupOperationError(f"Unsafe archive member path: {member}")
+    return destination
 
 
 # Ephemeral locks, sockets, and cache artifacts to exclude when backing up browser profiles
@@ -187,8 +209,8 @@ def encrypt_with_age(
     try:
         # Try pyrage first
         try:
-            import pyrage
-            from pyrage import ssh, x25519
+            import pyrage  # type: ignore[import-not-found]
+            from pyrage import ssh, x25519  # type: ignore[import-not-found]
 
             parsed_recipient: Any = None
             if recipient_clean.startswith("age1"):
@@ -202,7 +224,9 @@ def encrypt_with_age(
             with open(plaintext_path, "rb") as f_in:
                 data = f_in.read()
 
-            encrypted_bytes = pyrage.encrypt(data, [parsed_recipient])
+            encrypted_bytes = pyrage.encrypt(  # type: ignore[attr-defined]
+                data, [parsed_recipient]
+            )
 
             with open(tmp_out, "wb") as f_out:
                 f_out.write(encrypted_bytes)
@@ -276,8 +300,8 @@ def decrypt_with_age(
     try:
         # Try pyrage first
         try:
-            import pyrage
-            from pyrage import ssh, x25519
+            import pyrage  # type: ignore[import-not-found]
+            from pyrage import ssh, x25519  # type: ignore[import-not-found]
 
             parsed_identity: Any = None
             # Extract non-comment lines
@@ -300,7 +324,9 @@ def decrypt_with_age(
             with open(ciphertext_path, "rb") as f_in:
                 cipher_data = f_in.read()
 
-            decrypted_bytes = pyrage.decrypt(cipher_data, [parsed_identity])
+            decrypted_bytes = pyrage.decrypt(  # type: ignore[attr-defined]
+                cipher_data, [parsed_identity]
+            )
 
             with open(tmp_out, "wb") as f_out:
                 f_out.write(decrypted_bytes)
@@ -444,7 +470,6 @@ def create_backup(
             # a. SQLite online backup snapshot
             staged_db = staging / "job_applier.db"
             backup_db(staged_db, custom_path=custom_db_path)
-            db_hash = _compute_sha256(staged_db)
             schema_ver = get_schema_version(custom_path=staged_db)
 
             files_to_pack: list[tuple[Path, str]] = [
@@ -469,14 +494,31 @@ def create_backup(
                     if fpath.exists():
                         files_to_pack.append((fpath, f"data/{fname}"))
             else:
-                # Sanitize candidate profile snapshots in staged database for PII-free backup
+                # Sanitize all candidate and resume snapshots in the staged database.
+                s_conn: sqlite3.Connection | None = None
                 try:
-                    with sqlite3.connect(str(staged_db)) as s_conn:
-                        s_conn.execute(
-                            "UPDATE application_attempts SET profile_snapshot = '{}';"
-                        )
-                except Exception:
-                    pass
+                    s_conn = sqlite3.connect(str(staged_db))
+                    # The staged database inherits WAL mode; use a rollback
+                    # journal so the redaction is included in the archived DB
+                    # file rather than left in an unarchived -wal sidecar.
+                    s_conn.execute("PRAGMA journal_mode=DELETE;")
+                    s_conn.execute(
+                        """
+                        UPDATE application_attempts
+                        SET profile_snapshot = '{}', resume_snapshot = '';
+                        """
+                    )
+                    s_conn.commit()
+                except Exception as err:
+                    raise BackupOperationError(
+                        "Could not redact sensitive application snapshots from backup"
+                    ) from err
+                finally:
+                    if s_conn is not None:
+                        s_conn.close()
+
+            # Hash the final staged database, after any privacy redaction.
+            db_hash = _compute_sha256(staged_db)
 
             # c. Application artifact directories
             apps_dir = project_root / "output" / "applications"
@@ -680,7 +722,83 @@ def apply_retention_policy(
     }
 
 
-def restore_backup(
+def _restore_finalize_staged_db(path: Path) -> None:
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("PRAGMA journal_mode=DELETE;")
+        conn.commit()
+    finally:
+        conn.close()
+    for sidecar in (Path(f"{path}-wal"), Path(f"{path}-shm")):
+        sidecar.unlink(missing_ok=True)
+
+
+def _publish_restore_transaction(
+    staged_files: list[tuple[Path, Path]], recovery_root: Path
+) -> str | None:
+    recovery_root.mkdir(parents=True, exist_ok=False)
+    backups: list[tuple[Path, Path | None]] = []
+    sidecar_backups: list[tuple[Path, Path | None]] = []
+    try:
+        for index, (_, destination) in enumerate(staged_files):
+            backup: Path | None = None
+            if destination.exists():
+                backup = recovery_root / f"{index}.bak"
+                shutil.copy2(destination, backup)
+            backups.append((destination, backup))
+            # The first published file is the SQLite database; its filename may be arbitrary.
+            if index == 0:
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{destination}{suffix}")
+                    sidecar_backup = None
+                    if sidecar.exists():
+                        sidecar_backup = recovery_root / f"{index}{suffix}.bak"
+                        shutil.copy2(sidecar, sidecar_backup)
+                    sidecar_backups.append((sidecar, sidecar_backup))
+        for staged, destination in staged_files:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, destination)
+        for sidecar, _ in sidecar_backups:
+            sidecar.unlink(missing_ok=True)
+        # Commit point: every destination and its obsolete WAL sidecars are live.
+    except Exception as publish_error:
+        rollback_errors: list[Exception] = []
+        for destination, backup in reversed(backups):
+            try:
+                if backup is not None and backup.exists():
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(backup, destination)
+                elif backup is None:
+                    destination.unlink(missing_ok=True)
+            except Exception as rollback_error:
+                rollback_errors.append(rollback_error)
+        for sidecar, backup in reversed(sidecar_backups):
+            try:
+                if backup is not None and backup.exists():
+                    os.replace(backup, sidecar)
+                elif backup is None:
+                    sidecar.unlink(missing_ok=True)
+            except Exception as rollback_error:
+                rollback_errors.append(rollback_error)
+        if rollback_errors:
+            raise RestoreRecoveryError(
+                "CRITICAL: restore publication failed and rollback failed; "
+                f"recovery material retained at {recovery_root}"
+            ) from publish_error
+        try:
+            shutil.rmtree(recovery_root, ignore_errors=False)
+        except OSError:
+            pass
+        raise
+    else:
+        try:
+            shutil.rmtree(recovery_root, ignore_errors=False)
+        except OSError as cleanup_error:
+            return f"Restore committed, but recovery cleanup failed: {cleanup_error}; recovery material retained at {recovery_root}"
+        return None
+
+
+def _restore_backup_locked(
     backup_path: Path,
     identity: str | None = None,
     identity_file: Path | None = None,
@@ -689,15 +807,7 @@ def restore_backup(
     overwrite_profile: bool = False,
     custom_db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """
-    Restores a system backup with strict downgrade protection.
-    Guarantees:
-    1. Age decryption using provided off-server identity.
-    2. Manifest verification.
-    3. Downgrade refusal: Refuses restore if backup schema version > code schema version.
-    4. Database integrity verification.
-    5. Clean profile restoration with stale lock removal.
-    """
+    """Validate and restore a backup without exposing partially restored state."""
     backup_file = Path(backup_path)
     if not backup_file.exists():
         raise BackupOperationError(f"Backup file not found: {backup_file}")
@@ -710,126 +820,226 @@ def restore_backup(
         "schema_version": 0,
         "profile_restored": False,
     }
-
     with tempfile.TemporaryDirectory(prefix="job_applier_restore_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         active_zip_path = tmp_dir / "archive.zip"
-
-        # 1. Decrypt if .age
         if backup_file.name.endswith(".age"):
-            decrypt_with_age(
-                ciphertext_path=backup_file,
-                output_path=active_zip_path,
-                identity=identity,
-                identity_file=identity_file,
-            )
+            decrypt_with_age(backup_file, active_zip_path, identity, identity_file)
         else:
             shutil.copy2(backup_file, active_zip_path)
 
-        # 2. Inspect manifest and schema version
         with zipfile.ZipFile(str(active_zip_path), "r") as zf:
-            namelist = set(zf.namelist())
-            if "manifest.json" in namelist:
+            infos = zf.infolist()
+            names = [info.filename for info in infos]
+            if len(names) != len(set(names)):
+                raise BackupOperationError("Backup contains duplicate archive members")
+            members = {info.filename: info for info in infos}
+            if "manifest.json" not in members:
+                raise BackupOperationError("Backup manifest is missing")
+            try:
                 manifest_data = json.loads(zf.read("manifest.json").decode("utf-8"))
-                report["manifest"] = manifest_data
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise BackupOperationError("Backup manifest is invalid") from exc
+            if not isinstance(manifest_data, dict):
+                raise BackupOperationError("Backup manifest must be an object")
+            report["manifest"] = manifest_data
+            expected_db_hash = str(manifest_data.get("db_sha256", ""))
+            if "data/job_applier.db" not in members or not expected_db_hash:
+                raise BackupOperationError("Backup database or checksum is missing")
+            try:
                 backup_schema = int(manifest_data.get("schema_version", 1))
-            else:
-                backup_schema = 1
-
-            # Downgrade refusal check from manifest
+            except (TypeError, ValueError) as exc:
+                raise BackupOperationError("Backup schema version is invalid") from exc
             if backup_schema > CURRENT_SCHEMA_VERSION:
                 raise DowngradeRefusalError(
-                    f"Backup schema version ({backup_schema}) is newer than supported codebase version ({CURRENT_SCHEMA_VERSION}). "
-                    "Refusing restore to prevent database corruption."
+                    f"Backup schema version ({backup_schema}) is newer than supported codebase version ({CURRENT_SCHEMA_VERSION}). Refusing restore."
                 )
 
-            # 3. Check internal database schema version
-            if "data/job_applier.db" in namelist:
-                staged_db = tmp_dir / "extracted_check.db"
-                with (
-                    zf.open("data/job_applier.db") as src,
-                    open(staged_db, "wb") as dst,
+            profile_target = target_root / ".browser_profile"
+            allowed_exact = {
+                "manifest.json",
+                "data/job_applier.db",
+                "data/applications_tracker.csv",
+                "data/processed_jobs.txt",
+                "data/candidate_profile.json",
+                "data/master_resume.json",
+            }
+            for info in infos:
+                member = info.filename
+                if info.is_dir():
+                    continue
+                if not (
+                    member in allowed_exact
+                    or member.startswith("output/applications/")
+                    or member.startswith("output/applied/")
+                    or member.startswith("profile/")
                 ):
-                    shutil.copyfileobj(src, dst)
-
-                db_ver = get_schema_version(custom_path=staged_db)
-                report["schema_version"] = db_ver
-                if db_ver > CURRENT_SCHEMA_VERSION:
-                    raise DowngradeRefusalError(
-                        f"Database in backup has schema version {db_ver}, which is newer than supported codebase version {CURRENT_SCHEMA_VERSION}. "
-                        "Refusing restore."
+                    raise BackupOperationError(
+                        f"Unexpected backup archive member: {member}"
                     )
+                if member.startswith("output/"):
+                    _safe_archive_member_path(target_root, member, "")
+                elif member.startswith("profile/"):
+                    _safe_archive_member_path(profile_target, member, "profile/")
 
-                # Verify database integrity check
+            staged_root = tmp_dir / "staged"
+            staged_members: dict[str, Path] = {}
+            for info in infos:
+                member = info.filename
+                if info.is_dir() or member == "manifest.json":
+                    continue
+                staged = staged_root / Path(*member.split("/"))
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, staged.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                staged_members[member] = staged
+
+            staged_db = staged_members["data/job_applier.db"]
+            if not hmac.compare_digest(_compute_sha256(staged_db), expected_db_hash):
+                raise BackupOperationError(
+                    "Backup database checksum does not match its manifest"
+                )
+            try:
+                db_ver = get_schema_version(custom_path=staged_db)
                 conn = sqlite3.connect(str(staged_db))
                 try:
-                    integrity = conn.execute("PRAGMA integrity_check;").fetchall()
-                    if not integrity or integrity[0][0] != "ok":
-                        raise BackupOperationError(
-                            f"Backup database failed integrity check: {integrity}"
+                    integrity = conn.execute("PRAGMA integrity_check;").fetchone()
+                    tables = {
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table';"
                         )
+                    }
+                    if not integrity or integrity[0] != "ok":
+                        raise BackupOperationError(
+                            "Backup database failed integrity check"
+                        )
+                    if not {"applications", "processed_jobs"}.issubset(tables):
+                        raise BackupOperationError(
+                            "Backup database is missing required tables"
+                        )
+                    for row in conn.execute(
+                        "SELECT id, status, job_url FROM applications;"
+                    ):
+                        if (
+                            not isinstance(row[0], str)
+                            or not row[0].strip()
+                            or not isinstance(row[1], str)
+                            or not row[1].strip()
+                            or not isinstance(row[2], str)
+                        ):
+                            raise BackupOperationError(
+                                "Backup database contains an invalid application record"
+                            )
+                    for row in conn.execute(
+                        "SELECT job_url, app_id FROM processed_jobs;"
+                    ):
+                        if (
+                            not isinstance(row[0], str)
+                            or not row[0].strip()
+                            or (row[1] is not None and not isinstance(row[1], str))
+                        ):
+                            raise BackupOperationError(
+                                "Backup database contains an invalid processed job record"
+                            )
                 finally:
                     conn.close()
+            except sqlite3.DatabaseError as exc:
+                raise BackupOperationError("Backup database is invalid") from exc
+            if db_ver > CURRENT_SCHEMA_VERSION:
+                raise DowngradeRefusalError(
+                    f"Database in backup has schema version {db_ver} which is newer than supported codebase version ({CURRENT_SCHEMA_VERSION}). Refusing restore."
+                )
+            if db_ver != backup_schema:
+                raise BackupOperationError(
+                    f"Backup manifest schema {backup_schema} does not match database schema {db_ver}"
+                )
 
-                # Atomically replace target database
-                dest_db = get_db_path(custom_db_path)
-                dest_db.parent.mkdir(parents=True, exist_ok=True)
-                tmp_dest_db = dest_db.with_name(f".tmp_restore_{dest_db.name}")
-                shutil.copy2(staged_db, tmp_dest_db)
-                os.replace(tmp_dest_db, dest_db)
-                report["restored_files"] += 1
-
-            # 4. Restore data files
-            for member in namelist:
-                if member in [
+            staged_files: list[tuple[Path, Path]] = []
+            for member, staged in staged_members.items():
+                if member == "data/job_applier.db":
+                    continue
+                if member in {"data/candidate_profile.json", "data/master_resume.json"}:
+                    json.loads(staged.read_text(encoding="utf-8"))
+                    destination = target_root / member
+                    if destination.exists() and not overwrite_profile:
+                        continue
+                elif member in {
                     "data/applications_tracker.csv",
                     "data/processed_jobs.txt",
-                ]:
-                    t_path = target_root / member
-                    t_path.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(member) as src, open(t_path, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    report["restored_files"] += 1
-
-                elif member in [
-                    "data/candidate_profile.json",
-                    "data/master_resume.json",
-                ]:
-                    t_path = target_root / member
-                    if not t_path.exists() or overwrite_profile:
-                        t_path.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(member) as src, open(t_path, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        report["restored_files"] += 1
-
-                elif member.startswith("output/applications/") or member.startswith(
-                    "output/applied/"
-                ):
-                    # Path traversal safety
-                    if member.startswith(("/", "\\")) or ".." in member:
+                }:
+                    staged.read_text(encoding="utf-8")
+                    destination = target_root / member
+                elif member.startswith("profile/"):
+                    if not restore_profile:
                         continue
-                    t_path = target_root / member
-                    t_path.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(member) as src, open(t_path, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    report["restored_files"] += 1
+                    destination = _safe_archive_member_path(
+                        profile_target, member, "profile/"
+                    )
+                else:
+                    destination = _safe_archive_member_path(target_root, member, "")
+                staged_files.append((staged, destination))
 
-            # 5. Restore profile if requested
-            if restore_profile:
-                profile_members = [
-                    m
-                    for m in namelist
-                    if m.startswith("profile/") and not m.endswith("/")
-                ]
-                if profile_members:
-                    p_target = target_root / ".browser_profile"
-                    p_target.mkdir(parents=True, exist_ok=True)
-                    for pm in profile_members:
-                        rel = pm[len("profile/") :]
-                        f_dest = p_target / rel
-                        f_dest.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(pm) as src, open(f_dest, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                    report["profile_restored"] = True
-
+            init_db(custom_path=staged_db)
+            _restore_finalize_staged_db(staged_db)
+            dest_db = (
+                Path(custom_db_path)
+                if custom_db_path is not None
+                else target_root / "data" / "job_applier.db"
+            )
+            staged_files.insert(0, (staged_db, dest_db))
+            target_root.mkdir(parents=True, exist_ok=True)
+            recovery_root = target_root / f".job_applier-recovery-{os.urandom(8).hex()}"
+            cleanup_warning = _publish_restore_transaction(staged_files, recovery_root)
+            if cleanup_warning:
+                report["status"] = "committed_with_warning"
+                report["warning"] = cleanup_warning
+            report["restored_files"] = len(staged_files)
+            report["schema_version"] = get_schema_version(custom_path=dest_db)
+            report["profile_restored"] = any(
+                destination.is_relative_to(profile_target)
+                for _, destination in staged_files
+            )
     return report
+
+
+def restore_backup(
+    backup_path: Path,
+    identity: str | None = None,
+    identity_file: Path | None = None,
+    target_dir: Path | None = None,
+    restore_profile: bool = True,
+    overwrite_profile: bool = False,
+    custom_db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Restore only after participating live DB clients have quiesced."""
+    dest_db = (
+        Path(custom_db_path)
+        if custom_db_path is not None
+        else (target_dir or get_project_root()) / "data" / "job_applier.db"
+    )
+    try:
+        with exclusive_db_operation(custom_db_path or dest_db):
+            pause_engaged = False
+            try:
+                if dest_db.exists():
+                    control = get_runtime_control(custom_db_path or dest_db)
+                    if not control.get("is_paused", False) and control.get(
+                        "browser_active", False
+                    ):
+                        set_runtime_pause(True, custom_path=custom_db_path or dest_db)
+                        pause_engaged = True
+                return _restore_backup_locked(
+                    backup_path,
+                    identity=identity,
+                    identity_file=identity_file,
+                    target_dir=target_dir,
+                    restore_profile=restore_profile,
+                    overwrite_profile=overwrite_profile,
+                    custom_db_path=custom_db_path,
+                )
+            finally:
+                if pause_engaged:
+                    set_runtime_pause(False, custom_path=custom_db_path or dest_db)
+    except StorageCoordinationError as exc:
+        raise BackupOperationError(f"Restore refused before mutation: {exc}") from exc
