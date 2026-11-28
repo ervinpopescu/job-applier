@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
-import pandas as pd
+import pandas as pd  # type: ignore[import-not-found]
 import requests
 
 from job_applier.automation.candidate_profile import (  # type: ignore[import-not-found]
@@ -18,6 +19,13 @@ from job_applier.scrapers.region_config import (  # type: ignore[import-not-foun
 
 GREENHOUSE_COMPANIES: list[str] = get_ats_companies_config().get("greenhouse", [])
 LEVER_COMPANIES: list[str] = get_ats_companies_config().get("lever", [])
+
+
+def _is_http_url(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value.strip())
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
 
 
 def scrape_greenhouse_jobs(
@@ -49,13 +57,17 @@ def scrape_greenhouse_jobs(
                 continue
 
             data = resp.json()
-            jobs = data.get("jobs", [])
+            if not isinstance(data, dict):
+                continue
+            jobs = data.get("jobs") or []
 
             for j in jobs:
-                title = j.get("title", "")
+                if not isinstance(j, dict):
+                    continue
+                title = str(j.get("title") or "")
                 title_lower = title.lower()
-                job_loc = (
-                    j.get("location", {}).get("name", "")
+                job_loc = str(
+                    j.get("location", {}).get("name") or ""
                     if isinstance(j.get("location"), dict)
                     else ""
                 )
@@ -75,9 +87,12 @@ def scrape_greenhouse_jobs(
                 ):
                     continue
 
-                content = j.get("content", "")
+                content = str(j.get("content") or "")
                 # Clean HTML tags from description
                 clean_desc = re.sub(r"<[^>]+>", " ", content).strip()
+                job_url = j.get("absolute_url", "")
+                if not _is_http_url(job_url):
+                    continue
 
                 is_ok, _ = scope.is_compatible(job_loc or "Remote", clean_desc)
                 if not is_ok:
@@ -89,7 +104,7 @@ def scrape_greenhouse_jobs(
                         "company": company.capitalize(),
                         "title": title,
                         "location": job_loc or "Remote",
-                        "job_url": j.get("absolute_url", ""),
+                        "job_url": job_url,
                         "description": clean_desc[:4000],
                     }
                 )
@@ -133,10 +148,12 @@ def scrape_lever_jobs(
                 continue
 
             for p in postings:
-                title = p.get("text", "")
+                if not isinstance(p, dict):
+                    continue
+                title = str(p.get("text") or "")
                 title_lower = title.lower()
-                job_loc = (
-                    p.get("categories", {}).get("location", "")
+                job_loc = str(
+                    p.get("categories", {}).get("location") or ""
                     if isinstance(p.get("categories"), dict)
                     else ""
                 )
@@ -154,7 +171,10 @@ def scrape_lever_jobs(
                 ):
                     continue
 
-                desc = p.get("descriptionPlain", "") or p.get("additionalPlain", "")
+                desc = str(p.get("descriptionPlain") or p.get("additionalPlain") or "")
+                job_url = p.get("hostedUrl", "")
+                if not _is_http_url(job_url):
+                    continue
 
                 is_ok, _ = scope.is_compatible(job_loc or "Remote", desc)
                 if not is_ok:
@@ -166,7 +186,7 @@ def scrape_lever_jobs(
                         "company": company.capitalize(),
                         "title": title,
                         "location": job_loc or "Remote",
-                        "job_url": p.get("hostedUrl", ""),
+                        "job_url": job_url,
                         "description": desc[:4000],
                     }
                 )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
 from bs4 import BeautifulSoup
 
 from job_applier.scrapers.activity_checker import (
@@ -131,12 +132,59 @@ def test_romanian_portal_expired_phrases() -> None:
     assert "anunț a expirat" in reason.lower() or "closure notice" in reason.lower()
 
 
-def test_http_404_detection() -> None:
+def test_private_initial_url_is_rejected_before_request() -> None:
     with patch("requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 404
-        mock_get.return_value = mock_resp
+        ok, reason = is_job_active("http://127.0.0.1/job")
 
-        ok, reason = is_job_active("https://jobs.lever.co/company/old-job-123")
-        assert ok is False
-        assert "404" in reason
+    assert ok is None
+    assert "Unsafe URL" in reason
+    mock_get.assert_not_called()
+
+
+def test_private_redirect_is_rejected_before_second_request() -> None:
+    redirect = MagicMock(
+        status_code=302, headers={"Location": "http://127.0.0.1/internal"}
+    )
+
+    with patch("requests.get", return_value=redirect) as mock_get:
+        ok, reason = is_job_active("http://93.184.216.34/job")
+
+    assert ok is None
+    assert "Unsafe redirect target" in reason
+    mock_get.assert_called_once()
+    request = mock_get.call_args
+    assert request.args[0] == "http://93.184.216.34/job"
+    assert request.kwargs["allow_redirects"] is False
+
+
+def test_safe_redirect_preserves_closed_job_detection() -> None:
+    redirect = MagicMock(
+        status_code=302,
+        headers={"Location": "http://93.184.216.34/closed"},
+    )
+    closed = MagicMock(
+        status_code=200,
+        headers={},
+        text="This job has expired on Indeed.",
+    )
+
+    with patch("requests.get", side_effect=[redirect, closed]) as mock_get:
+        ok, reason = is_job_active("http://93.184.216.34/job")
+
+    assert ok is False
+    assert "expired" in reason.lower()
+    assert mock_get.call_count == 2
+    assert all(
+        call.kwargs["allow_redirects"] is False for call in mock_get.call_args_list
+    )
+
+
+@pytest.mark.parametrize("status_code", [403, 429, 500])
+def test_http_errors_are_unknown(status_code: int) -> None:
+    response = MagicMock(status_code=status_code, headers={})
+
+    with patch("requests.get", return_value=response):
+        ok, reason = is_job_active("http://93.184.216.34/job")
+
+    assert ok is None
+    assert str(status_code) in reason

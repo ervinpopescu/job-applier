@@ -11,6 +11,9 @@ from job_applier.scrapers.regional_scraper import (  # type: ignore[import-not-f
     scrape_jooble,
     scrape_undelucram,
 )
+from job_applier.scrapers.remote_scraper import scrape_remote_jobs
+from job_applier.scrapers.region_config import RegionScope
+from unittest.mock import MagicMock, patch
 
 
 def test_detect_country_for_indeed():
@@ -25,6 +28,36 @@ def test_greenhouse_scraper_structure():
     # Test that scraper function returns a dataframe with standard columns
     df = scrape_greenhouse_jobs(search_term="nonexistent_role_xyz_123", location="")
     assert "site" in df.columns or df.empty
+
+
+def test_zero_limit_scrapers_return_no_jobs():
+    assert scrape_ejobs(limit=0).empty
+    assert scrape_bestjobs(limit=0).empty
+    assert scrape_hipo(limit=0).empty
+    assert scrape_undelucram(limit=0).empty
+    assert scrape_jooble(limit=0).empty
+    assert scrape_remote_jobs(count=0).empty
+
+
+def test_greenhouse_scraper_handles_nullable_api_fields():
+    response = MagicMock(status_code=200)
+    response.json.return_value = {
+        "jobs": [
+            {
+                "title": None,
+                "location": None,
+                "content": None,
+                "absolute_url": None,
+            }
+        ]
+    }
+    with patch("job_applier.scrapers.ats_scraper.requests.get", return_value=response):
+        result = scrape_greenhouse_jobs(
+            search_term="",
+            companies=["acme"],
+            region_scope=RegionScope(region="GLOBAL"),
+        )
+    assert result.empty
 
 
 def test_regional_scrapers_structure():

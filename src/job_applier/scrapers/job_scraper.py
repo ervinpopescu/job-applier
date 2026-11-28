@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pandas as pd
-from jobspy import scrape_jobs
+import pandas as pd  # type: ignore[import-not-found]
+from jobspy import scrape_jobs  # type: ignore[import-not-found]
 
 from job_applier.config import (  # type: ignore[import-not-found]
     get_platforms_config,
