@@ -130,7 +130,7 @@ Key architectural points:
 
 Keep `JOB_APPLIER_BIND_ADDRESS=127.0.0.1` when using Caddy, Nginx, Traefik, Cloudflare Tunnel, or Tailscale. Terminate HTTPS and require authentication at that layer.
 
-For the Hetzner Nginx alias `aslan.archnet.lol/job-applier/`, proxy to the Docker Compose web port `127.0.0.1:8001` (not the separate development port `8000`). Preserve the `/job-applier/` prefix rewrite and forwarded-prefix header so the alias uses the same authenticated web container and database as the canonical origin.
+For the Hetzner Nginx alias `aslan.archnet.lol/job-applier/`, proxy to the Docker Compose web port `127.0.0.1:8001` (not the separate development port `8000`). Preserve the `/job-applier/` prefix rewrite and forwarded-prefix header so the alias uses the same authenticated web container and database as the canonical origin. The installed host routes are owned by `archnet-cfg`; this repository must not edit `/etc/nginx` or reload host Nginx. See the [host configuration ownership contract](host-config-ownership.md) for `/jobs`, `/health/job-applier`, handoff/rollback ordering, and the secret boundary.
 
 Do not proxy the dashboard publicly without access control. It can expose resumes, contact details, generated documents, and authenticated browser state.
 

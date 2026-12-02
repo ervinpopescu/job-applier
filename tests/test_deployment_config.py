@@ -1,7 +1,9 @@
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
+import yaml  # type: ignore[import-untyped]
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -9,6 +11,46 @@ from job_applier.web.edge_auth import EdgeAuthConfig, EdgeAuthMiddleware
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_COMPOSE_DEFAULT = re.compile(
+    r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*):-(?P<default>[^}]*)\}"
+)
+
+
+def _resolve_compose_defaults(
+    value: str, environment: dict[str, str] | None = None
+) -> str:
+    configured = environment or {}
+
+    def replace(match: re.Match[str]) -> str:
+        return configured.get(match.group("name")) or match.group("default")
+
+    return _COMPOSE_DEFAULT.sub(replace, value)
+
+
+def _published_port(
+    service: dict[str, object], environment: dict[str, str] | None = None
+) -> tuple[str, int, int]:
+    ports = service.get("ports")
+    assert isinstance(ports, list) and len(ports) == 1
+    port = _resolve_compose_defaults(str(ports[0]), environment)
+    host, host_port, container_port = port.split(":")
+    return host, int(host_port), int(container_port)
+
+
+def test_default_compose_publications_are_loopback_and_overrides_are_explicit() -> None:
+    """Check normalized Compose ports without rejecting internal service binds."""
+    with (PROJECT_ROOT / "compose.yaml").open(encoding="utf-8") as compose_file:
+        services = yaml.safe_load(compose_file)["services"]
+
+    assert _published_port(services["web"]) == ("127.0.0.1", 8001, 8000)
+    assert _published_port(services["gateway"]) == ("127.0.0.1", 8089, 80)
+
+    override = {
+        "JOB_APPLIER_BIND_ADDRESS": "192.0.2.10",
+        "GATEWAY_BIND_ADDRESS": "192.0.2.11",
+    }
+    assert _published_port(services["web"], override) == ("192.0.2.10", 8001, 8000)
+    assert _published_port(services["gateway"], override) == ("192.0.2.11", 8089, 80)
 
 
 def test_compose_web_port_matches_secondary_nginx_alias_documentation() -> None:

@@ -92,6 +92,22 @@ Agents and developers should prefer using `just` recipes:
 3. **Typing & Formatting:** Adhere to Python standard typing hints where possible. Code must be valid under `ruff` linting checks.
 4. **Resilience:** The AI tailoring process relies on external APIs (Gemini). Ensure proper retries and fallback logic are maintained in `tailor_cv.py`.
 
+## Host configuration ownership
+
+This repository owns the application, Compose topology, Caddy gateway, tunnel,
+notification service, APIs, and authentication requirements. It does **not** own
+installed host Nginx configuration. Never edit `/etc/nginx` or reload host Nginx
+from this repository. `archnet-cfg` owns the installed `/job-applier/`, `/jobs`,
+`/job-applier`, and `/health/job-applier` routes; the dashboard upstream is the
+Compose web publication on `127.0.0.1:8001`.
+
+Keep the default Compose host publications loopback-only. A non-loopback bind is
+an explicit deployment opt-in through the bind-address environment variables and
+must not be treated as the normal deployment contract. Do not copy application
+secrets into host configuration or repository documentation. See
+[`docs/host-config-ownership.md`](docs/host-config-ownership.md) for the route
+contract, handoff order, rollback order, and secret boundary.
+
 ## Common Workflows for Agents
 
 - **Adding a new scraper:** Add it to `src/job_applier/scrapers/`, make sure it outputs a `pandas` DataFrame with standard columns, and integrate it into `job_scraper.py`.
