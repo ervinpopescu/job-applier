@@ -186,6 +186,99 @@ def test_application_details_use_persisted_collision_folder_for_hipo_queue_row(
     assert stat_result is not None
 
 
+def test_applied_application_details_resolve_applied_artifacts(
+    client, tmp_path, monkeypatch
+):
+    import importlib
+
+    from job_applier import db as db_module
+
+    app_module = importlib.import_module("job_applier.web.app")
+    db_file = tmp_path / "applied.db"
+    applications_dir = tmp_path / "applications"
+    applied_dir = tmp_path / "applied"
+    applications_dir.mkdir()
+    applied_dir.mkdir()
+    monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(db_file))
+    monkeypatch.setattr(app_module, "output_apps_dir", applications_dir)
+    monkeypatch.setattr(app_module, "output_applied_dir", applied_dir)
+    for route in app_module.app.routes:
+        if getattr(route, "path", None) == "/files/applications":
+            monkeypatch.setattr(route.app, "all_directories", [str(applications_dir)])
+            monkeypatch.setattr(route.app, "directory", str(applications_dir))
+        if str(getattr(route, "path", "")).startswith("/files/applied"):
+            monkeypatch.setattr(route.app, "all_directories", [str(applied_dir)])
+            monkeypatch.setattr(route.app, "directory", str(applied_dir))
+    db_module.init_db(db_file)
+    app_id = "Applied_Corp_Engineer"
+    folder_name = "Applied_Corp_Engineer_1"
+    cv_name = "CV_Applied_Corp_Engineer.pdf"
+    db_module.upsert_application(
+        app_id,
+        "Applied Corp",
+        "Engineer",
+        "https://example.com/applied",
+        status="applied",
+        folder_name=folder_name,
+        cv_filename=cv_name,
+        custom_path=db_file,
+    )
+    app_folder = applied_dir / folder_name
+    app_folder.mkdir()
+    (app_folder / "APPLY_HERE.txt").write_text(
+        "https://example.com/applied", encoding="utf-8"
+    )
+    (app_folder / cv_name).write_bytes(b"pdf")
+    (app_folder / "submission_proof.png").write_bytes(b"png")
+
+    detail = client.get(f"/api/applications/{app_id}")
+
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["cv_pdf_url"] == f"/files/applied/{folder_name}/{cv_name}"
+    assert body["proof_screenshot_url"] == (
+        f"/files/applied/{folder_name}/submission_proof.png"
+    )
+    assert client.get(body["cv_pdf_url"]).status_code == 200
+    assert client.get(body["proof_screenshot_url"]).status_code == 200
+
+
+def test_application_list_reports_missing_artifacts_from_filesystem(
+    client, tmp_path, monkeypatch
+):
+    import importlib
+
+    from job_applier import db as db_module
+
+    app_module = importlib.import_module("job_applier.web.app")
+    db_file = tmp_path / "missing-artifacts.db"
+    applications_dir = tmp_path / "applications"
+    applied_dir = tmp_path / "applied"
+    applications_dir.mkdir()
+    applied_dir.mkdir()
+    monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(db_file))
+    monkeypatch.setattr(app_module, "output_apps_dir", applications_dir)
+    monkeypatch.setattr(app_module, "output_applied_dir", applied_dir)
+    db_module.init_db(db_file)
+    app_id = "Missing_Artifacts_Engineer"
+    db_module.upsert_application(
+        app_id,
+        "Missing",
+        "Engineer",
+        "https://example.com/missing-artifacts",
+        folder_name="missing-folder",
+        has_artifacts=True,
+        custom_path=db_file,
+    )
+
+    response = client.get("/api/applications?queue_only=false&limit=10")
+
+    assert response.status_code == 200
+    item = next(item for item in response.json()["items"] if item["id"] == app_id)
+    assert item["has_artifacts"] is False
+    assert item["pdf_url"] == ""
+
+
 def test_browser_viewer_serves_novnc_asset(client, tmp_path, monkeypatch):
     """Verify that /browser/vnc_lite.html serves noVNC static assets with correct media type."""
     import importlib
@@ -457,6 +550,25 @@ def test_get_and_update_profile(client):
     finally:
         if backup is not None:
             real_profile.write_text(backup, encoding="utf-8")
+
+
+def test_profile_update_rejects_wrong_field_types_without_saving(client):
+    import importlib
+
+    from job_applier.automation.candidate_profile import CandidateProfile
+
+    app_module = importlib.import_module("job_applier.web.app")
+    profile = CandidateProfile(email="candidate@example.test")
+    save = patch.object(app_module, "save_candidate_profile")
+    with (
+        patch.object(app_module, "load_candidate_profile", return_value=profile),
+        save as save_mock,
+    ):
+        response = client.post("/api/profile", json={"email": ["x"]})
+
+    assert response.status_code == 422
+    assert profile.email == "candidate@example.test"
+    save_mock.assert_not_called()
 
 
 def test_pipeline_status(client):
@@ -1092,8 +1204,16 @@ async def test_stream_automation_events_initial_cursor_starts_at_latest(tmp_path
     req.headers = {}
     req.state = MagicMock()
     req.is_disconnected = AsyncMock(return_value=False)
+    offloaded_calls: list[str] = []
 
-    with patch.dict(os.environ, {"JOB_APPLIER_DB_PATH": str(db_file)}):
+    async def fake_to_thread(func, *args, **kwargs):
+        offloaded_calls.append(func.__name__)
+        return func(*args, **kwargs)
+
+    with (
+        patch.dict(os.environ, {"JOB_APPLIER_DB_PATH": str(db_file)}),
+        patch("asyncio.to_thread", fake_to_thread),
+    ):
         # 1. Initial connection without cursor or replay: should send snapshot and NOT replay historical events
         resp = await stream_automation_events(req, after=None, replay=False)
         gen: Any = resp.body_iterator
@@ -1111,6 +1231,13 @@ async def test_stream_automation_events_initial_cursor_starts_at_latest(tmp_path
         event_msg = await gen_replay.__anext__()
         assert "id: 1" in event_msg
         assert "event: test_event" in event_msg
+
+    assert {
+        "get_latest_event_id",
+        "get_notification_stats",
+        "get_queue_stats",
+        "get_events",
+    }.issubset(offloaded_calls)
 
 
 def test_resume_endpoint_clears_is_stopped(tmp_path: Path):
