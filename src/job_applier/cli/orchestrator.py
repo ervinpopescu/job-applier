@@ -73,6 +73,12 @@ def main() -> None:
         action="store_true",
         help="Automatically launch browser application immediately after generating each package",
     )
+    parser.add_argument(
+        "--max-jobs",
+        type=int,
+        default=None,
+        help="Hard cap on total tailored applications generated across the run",
+    )
     args = parser.parse_args()
 
     if not args.api_key:
@@ -101,6 +107,7 @@ def main() -> None:
         region=args.region.upper(),
         countries=countries,
         auto_apply=args.auto_apply,
+        max_jobs=args.max_jobs,
     )
 
 
