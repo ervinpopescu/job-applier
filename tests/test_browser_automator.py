@@ -451,6 +451,47 @@ def test_service_headed_chromium_uses_full_display_window_without_viewport(tmp_p
     automator.close()
 
 
+def test_headed_chromium_selects_wayland_when_runtime_display_is_wayland(tmp_path):
+    mock_playwright = MagicMock()
+    mock_chromium = MagicMock()
+    mock_context = MagicMock()
+    mock_context.pages = [MagicMock()]
+    mock_chromium.launch_persistent_context.return_value = mock_context
+    mock_playwright.chromium = mock_chromium
+    mock_sync_playwright = MagicMock()
+    mock_sync_playwright.return_value.start.return_value = mock_playwright
+
+    with (
+        patch.dict(
+            "os.environ",
+            {
+                "WAYLAND_DISPLAY": "wayland-1",
+                "XDG_RUNTIME_DIR": str(tmp_path),
+                "JOB_APPLIER_DISPLAY_BACKEND": "wayland",
+                "JOB_APPLIER_RUNTIME_MODE": "service",
+            },
+        ),
+        patch.dict(
+            "sys.modules",
+            {"playwright.sync_api": MagicMock(sync_playwright=mock_sync_playwright)},
+        ),
+    ):
+        automator = BrowserAutomator(
+            headless=False,
+            browser="chromium",
+            profile_dir=tmp_path / "chrome_profile",
+        )
+        automator.start()
+        kwargs = mock_chromium.launch_persistent_context.call_args.kwargs
+        assert "--ozone-platform=wayland" in kwargs["args"]
+        assert "--window-size=1920,1080" in kwargs["args"]
+        assert "--window-position=0,0" not in kwargs["args"]
+        assert "--start-maximized" not in kwargs["args"]
+        assert kwargs["viewport"] is None
+        assert kwargs["no_viewport"] is True
+        automator.close()
+
+
 @pytest.mark.parametrize("browser", ["chromium", "firefox"])
 def test_nonpersistent_browser_launch_uses_configured_proxy(browser):
     mock_playwright = MagicMock()

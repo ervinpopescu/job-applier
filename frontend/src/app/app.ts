@@ -132,7 +132,7 @@ export class App implements OnInit, OnDestroy {
   isReleasingTakeover = signal(false);
   isResumingTakeover = signal(false);
   isReopeningAuth = signal(false);
-  vncMode = signal<'pan' | 'fit'>('pan');
+  vncMode = signal<'pan' | 'fit'>('fit');
   vncModeManuallySelected = signal(false);
   vncConnection = signal<
     'idle' | 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error'
@@ -2073,10 +2073,7 @@ export class App implements OnInit, OnDestroy {
   }
 
   private chooseDefaultVncMode() {
-    if (this.vncModeManuallySelected()) return;
-    const narrow =
-      typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches;
-    this.vncMode.set(narrow === false ? 'fit' : 'pan');
+    if (!this.vncModeManuallySelected()) this.vncMode.set('fit');
   }
 
   setVncMode(mode: 'pan' | 'fit') {
@@ -2171,7 +2168,7 @@ export class App implements OnInit, OnDestroy {
         this.vncCredentialsRequest ??= firstValueFrom(this.api.getVncCredentials());
         const credentials = await this.vncCredentialsRequest;
         this.vncCredentialsRequest = null;
-        if (!credentials?.password) throw new Error('VNC credentials were unavailable.');
+        if (!credentials) throw new Error('VNC credentials were unavailable.');
         if (this.vncIntentionalDisconnect || !this.vncModalOpen() || !this.vncTarget) return;
         this.vncCredentials = { password: credentials.password };
       }

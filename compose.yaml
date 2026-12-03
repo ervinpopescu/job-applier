@@ -47,6 +47,7 @@ services:
     environment:
       LOCAL_GATEWAY_VIEWER_TOKEN: ${LOCAL_GATEWAY_VIEWER_TOKEN:-}
       VNC_PASSWORD: ${VNC_PASSWORD:-}
+      RUNTIME_RFB_SOCKET: ${RUNTIME_RFB_SOCKET-/run/job-applier-viewer/rfb.sock}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
       JOOBLE_API_KEY: ${JOOBLE_API_KEY:-}
@@ -66,6 +67,7 @@ services:
     volumes:
       - ${DATA_DIR:-/home/ervin/prjs/job-applier/data}:/app/data
       - ${OUTPUT_DIR:-/home/ervin/prjs/job-applier/output}:/app/output
+      - job-applier-viewer:/run/job-applier-viewer
     networks:
       - internal-net
     healthcheck:
@@ -100,7 +102,10 @@ services:
       JOB_APPLIER_TRACKER_PATH: /app/data/applications_tracker.csv
       JOB_APPLIER_PROFILE_DIR: /app/.browser_profile
       JOB_APPLIER_RUNTIME_MODE: service
-      DISPLAY: ":99"
+      JOB_APPLIER_DISPLAY_BACKEND: ${JOB_APPLIER_DISPLAY_BACKEND:-wayland}
+      WAYLAND_DISPLAY: wayland-1
+      XDG_RUNTIME_DIR: /tmp/job-applier-runtime
+      RUNTIME_RFB_SOCKET: ${RUNTIME_RFB_SOCKET-/run/job-applier-viewer/rfb.sock}
       HOME: /tmp
       VNC_PORT: "5900"
       WEBSOCKIFY_PORT: "6080"
@@ -114,6 +119,7 @@ services:
       - ${DATA_DIR:-/home/ervin/prjs/job-applier/data}:/app/data
       - ${OUTPUT_DIR:-/home/ervin/prjs/job-applier/output}:/app/output
       - job-applier-browser-profile:/app/.browser_profile
+      - job-applier-viewer:/run/job-applier-viewer
     networks:
       - internal-net
     command: ["/app/.venv/bin/python", "-m", "job_applier.cli.runtime_daemon"]
@@ -166,6 +172,7 @@ services:
 
 volumes:
   job-applier-browser-profile:
+  job-applier-viewer:
   job-applier-ntfy-data:
   caddy-data:
   caddy-config:
