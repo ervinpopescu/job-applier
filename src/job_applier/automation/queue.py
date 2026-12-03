@@ -1381,84 +1381,90 @@ def complete_attempt(
     expected_job_id: str | None = None,
     expected_worker_id: str | None = None,
     expected_generation: int | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> bool:
     """Records the final audit outcome of an application attempt."""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    with _QUEUE_LOCK:
-        conn = get_connection(custom_path)
-        try:
-            with conn:
-                safe_error = (
-                    _sanitize_event_message(error_details, "attempt_error")
-                    if error_details
-                    else ""
-                )
-                attempt_where = "id = ?"
-                attempt_params: list[Any] = [attempt_id]
-                if expected_job_id is not None:
-                    attempt_where += " AND job_id = ?"
-                    attempt_params.append(expected_job_id)
-                if expected_worker_id is not None:
-                    attempt_where += " AND worker_id = ?"
-                    attempt_params.append(expected_worker_id)
-                if expected_generation is not None:
-                    attempt_where += " AND lease_generation = ?"
-                    attempt_params.append(expected_generation)
-                if expected_job_id is not None and expected_generation is not None:
-                    attempt_where += " AND EXISTS (SELECT 1 FROM automation_jobs j WHERE j.id = application_attempts.job_id AND j.id = ? AND j.fencing_generation = ? AND j.lease_owner = ? AND j.state != 'ready')"
-                    attempt_params.extend(
-                        [expected_job_id, expected_generation, expected_worker_id]
-                    )
-                cursor = conn.execute(
-                    f"""
-                    UPDATE application_attempts
-                    SET outcome = ?,
-                        confirmation_evidence = ?,
-                        error_details = ?,
-                        redacted_error_code = CASE WHEN ? != '' THEN ? ELSE redacted_error_code END,
-                        is_ambiguous = ?,
-                        completed_at = ?
-                    WHERE {attempt_where};
+    def _execute(active_conn: sqlite3.Connection) -> bool:
+        safe_error = (
+            _sanitize_event_message(error_details, "attempt_error")
+            if error_details
+            else ""
+        )
+        attempt_where = "id = ?"
+        attempt_params: list[Any] = [attempt_id]
+        if expected_job_id is not None:
+            attempt_where += " AND job_id = ?"
+            attempt_params.append(expected_job_id)
+        if expected_worker_id is not None:
+            attempt_where += " AND worker_id = ?"
+            attempt_params.append(expected_worker_id)
+        if expected_generation is not None:
+            attempt_where += " AND lease_generation = ?"
+            attempt_params.append(expected_generation)
+        if expected_job_id is not None and expected_generation is not None:
+            attempt_where += " AND EXISTS (SELECT 1 FROM automation_jobs j WHERE j.id = application_attempts.job_id AND j.id = ? AND j.fencing_generation = ? AND j.lease_owner = ? AND j.state != 'ready')"
+            attempt_params.extend(
+                [expected_job_id, expected_generation, expected_worker_id]
+            )
+        cursor = active_conn.execute(
+            f"""
+            UPDATE application_attempts
+            SET outcome = ?,
+                confirmation_evidence = ?,
+                error_details = ?,
+                redacted_error_code = CASE WHEN ? != '' THEN ? ELSE redacted_error_code END,
+                is_ambiguous = ?,
+                completed_at = ?
+            WHERE {attempt_where};
+            """,
+            (
+                outcome,
+                confirmation_evidence[:512],
+                safe_error,
+                outcome,
+                outcome,
+                1 if is_ambiguous else 0,
+                now,
+                *attempt_params,
+            ),
+        )
+        if cursor.rowcount:
+            row = active_conn.execute(
+                "SELECT job_id, app_id, attempt_number FROM application_attempts WHERE id = ?;",
+                (attempt_id,),
+            ).fetchone()
+            if row:
+                active_conn.execute(
+                    """
+                    UPDATE automation_job_status
+                    SET attempt_id = ?, attempt_number = ?, outcome = ?,
+                        completed_at = ?, updated_at = ?
+                    WHERE job_id = ?
+                      AND (attempt_id IS NULL OR attempt_id = ?);
                     """,
                     (
+                        attempt_id,
+                        row["attempt_number"],
                         outcome,
-                        confirmation_evidence[:512],
-                        safe_error,
-                        outcome,
-                        outcome,
-                        1 if is_ambiguous else 0,
                         now,
-                        *attempt_params,
+                        now,
+                        row["job_id"],
+                        attempt_id,
                     ),
                 )
-                if cursor.rowcount:
-                    row = conn.execute(
-                        "SELECT job_id, app_id, attempt_number FROM application_attempts WHERE id = ?;",
-                        (attempt_id,),
-                    ).fetchone()
-                    if row:
-                        conn.execute(
-                            """
-                            UPDATE automation_job_status
-                            SET attempt_id = ?, attempt_number = ?, outcome = ?,
-                                completed_at = ?, updated_at = ?
-                            WHERE job_id = ?
-                              AND (attempt_id IS NULL OR attempt_id = ?);
-                            """,
-                            (
-                                attempt_id,
-                                row["attempt_number"],
-                                outcome,
-                                now,
-                                now,
-                                row["job_id"],
-                                attempt_id,
-                            ),
-                        )
-                return cursor.rowcount > 0
+        return cursor.rowcount > 0
+
+    with _QUEUE_LOCK:
+        if conn is not None:
+            return _execute(conn)
+        active_conn = get_connection(custom_path)
+        try:
+            with active_conn:
+                return _execute(active_conn)
         finally:
-            conn.close()
+            active_conn.close()
 
 
 def handle_job_failure(
@@ -1783,14 +1789,14 @@ def cancel_job(job_id: str, reason: str = "", custom_path: Path | None = None) -
                         """
                         UPDATE automation_jobs
                         SET is_cancelled = 1,
-                            state = CASE WHEN state IN (
-                                'ready', 'claimed', 'navigating', 'filling', 'validating',
-                                'retry_wait', 'unknown_question', 'auth_required', 'mfa_required',
-                                'captcha_required'
-                            ) THEN 'cancelled' ELSE state END,
+                            state = 'cancelled',
                             error_message = CASE WHEN ? != '' THEN ? ELSE error_message END,
                             updated_at = ?
-                        WHERE id = ?;
+                        WHERE id = ? AND state IN (
+                            'ready', 'claimed', 'navigating', 'filling', 'validating',
+                            'retry_wait', 'unknown_question', 'auth_required', 'mfa_required',
+                            'captcha_required'
+                        );
                         """,
                         (reason, reason, now, actual_job_id),
                     )
@@ -2035,6 +2041,15 @@ def resolve_job(
     - If resolution_type == 'answer': saves approved answer to approved_answers table and resets job to ready.
     - If resolution_type == 'continue': clears exception and resets job to ready.
     """
+    if resolution_type not in {"answer", "continue"}:
+        raise ValueError("resolution_type must be 'answer' or 'continue'")
+    if resolution_type == "answer" and (
+        not question_key.strip() or not answer_value.strip()
+    ):
+        raise ValueError(
+            "answer resolution requires non-empty question_key and answer_value"
+        )
+
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     # Resolve is a takeover-mutating action in Access mode. Keep the ownership

@@ -30,7 +30,6 @@ from job_applier.db import (
     get_adapter_control,
     get_latest_submission_timestamp,
     get_submissions_in_window,
-    record_submission_timestamp,
 )
 
 logger = logging.getLogger("job_applier.safety_guard")
@@ -251,8 +250,10 @@ class SubmissionSafetyGuard:
                             f"Minimum {min_interval // 60}-minute interval between submissions not met. "
                             f"Please wait {rem}s before next attempt."
                         )
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as exc:
+                    raise SubmissionPacingViolationError(
+                        f"Malformed last submission timestamp: {last_sub!r}."
+                    ) from exc
 
             # Daily cap check across 24 hours
             daily_count = get_submissions_in_window(24, custom_path=custom_db_path)
@@ -339,8 +340,10 @@ class SubmissionSafetyGuard:
                         f"Minimum {min_interval // 60}-minute interval between submissions not met. "
                         f"Please wait {rem}s before next attempt."
                     )
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError) as exc:
+                raise SubmissionPacingViolationError(
+                    f"Malformed last submission timestamp: {last_sub!r}."
+                ) from exc
 
         max_daily = adapter_ctrl.get("max_daily_submissions", cls.DEFAULT_MAX_DAILY)
         daily_count = get_submissions_in_window(24, custom_path=custom_db_path)
@@ -434,56 +437,63 @@ class SubmissionSafetyGuard:
         evidence_dict = evidence.to_dict()
 
         if evidence.confirmed and not evidence.is_ambiguous:
-            transitioned = transition_job(
-                job_id=job_id,
-                worker_id=worker_id,
-                generation=generation,
-                to_state=JobState.APPLIED.value,
-                checkpoint="completed",
-                custom_path=custom_db_path,
-                require_live_lease=True,
-            )
-            if not transitioned:
-                # A rejected fenced transition means this worker no longer owns
-                # the job. Do not project stale submission evidence into the
-                # attempt, application, pacing, or event tables.
-                return (
-                    "lease_lost",
-                    "Submission reconciliation rejected: lease or fencing generation was lost.",
-                )
-            complete_attempt(
-                attempt_id=attempt_id,
-                outcome="applied",
-                confirmation_evidence=json.dumps(evidence_dict),
-                custom_path=custom_db_path,
-                expected_job_id=job_id,
-                expected_worker_id=worker_id,
-                expected_generation=generation,
-            )
-            # Record submission timestamp for pacing
-            record_submission_timestamp(adapter_name, custom_path=custom_db_path)
-
-            # Update application record in applications table
             conn = get_connection(custom_db_path)
             try:
                 with conn:
+                    transitioned = transition_job(
+                        job_id=job_id,
+                        worker_id=worker_id,
+                        generation=generation,
+                        to_state=JobState.APPLIED.value,
+                        checkpoint="completed",
+                        custom_path=custom_db_path,
+                        conn=conn,
+                        require_live_lease=True,
+                    )
+                    if not transitioned:
+                        # A rejected fenced transition means this worker no longer owns
+                        # the job. Do not project stale submission evidence into the
+                        # attempt, application, pacing, or event tables.
+                        return (
+                            "lease_lost",
+                            "Submission reconciliation rejected: lease or fencing generation was lost.",
+                        )
+                    complete_attempt(
+                        attempt_id=attempt_id,
+                        outcome="applied",
+                        confirmation_evidence=json.dumps(evidence_dict),
+                        custom_path=custom_db_path,
+                        expected_job_id=job_id,
+                        expected_worker_id=worker_id,
+                        expected_generation=generation,
+                        conn=conn,
+                    )
+                    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    conn.execute(
+                        """
+                        UPDATE adapter_controls
+                        SET last_submission_at = ?, updated_at = ?
+                        WHERE adapter_name = ?;
+                        """,
+                        (now, now, adapter_name.lower()),
+                    )
                     conn.execute(
                         "UPDATE applications SET status = 'applied', updated_at = datetime('now') WHERE id = ?;",
                         (app_id,),
                     )
+                    record_event(
+                        job_id=job_id,
+                        app_id=app_id,
+                        event_type="application_applied",
+                        level="SUCCESS",
+                        step="applied",
+                        message=f"Application for {company} verified ({adapter_name} adapter v{evidence.adapter_version}).",
+                        details=evidence_dict,
+                        custom_path=custom_db_path,
+                        conn=conn,
+                    )
             finally:
                 conn.close()
-
-            record_event(
-                job_id=job_id,
-                app_id=app_id,
-                event_type="application_applied",
-                level="SUCCESS",
-                step="applied",
-                message=f"Application for {company} verified ({adapter_name} adapter v{evidence.adapter_version}).",
-                details=evidence_dict,
-                custom_path=custom_db_path,
-            )
             return "applied", f"Successfully confirmed: {evidence.confirmation_text}"
 
         elif evidence.is_ambiguous:

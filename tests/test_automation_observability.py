@@ -225,7 +225,7 @@ def test_v5_schema_contains_observability_columns(tmp_path: Path):
         assert {"started_at", "last_event_id", "redacted_error_code"} <= attempt_columns
         assert (
             conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            == 7
+            == 8
         )
     finally:
         conn.close()

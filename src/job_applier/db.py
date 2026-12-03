@@ -26,7 +26,7 @@ TRACKING_QUERY_PARAMS = {
 
 _DB_LOCK = threading.Lock()
 _CURRENT_EXCLUSIVE = threading.local()
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 8
 # Submit fencing intentionally holds a SQLite write transaction across the final
 # browser click. Every process must wait for that bounded operation instead of
 # failing with ``database is locked`` and incorrectly treating normal fence
@@ -614,6 +614,39 @@ def _migration_7_browser_shutdown_signal(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migration_8_unique_adapter_canaries(conn: sqlite3.Connection) -> None:
+    """Migration 8: one confirmed canary per adapter and job."""
+    conn.execute(
+        """
+        DELETE FROM adapter_canaries
+        WHERE rowid NOT IN (
+            SELECT MIN(rowid)
+            FROM adapter_canaries
+            GROUP BY adapter_name, job_id
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_canaries_adapter_job
+        ON adapter_canaries(adapter_name, job_id);
+        """
+    )
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute(
+        """
+        UPDATE adapter_controls
+        SET confirmed_canary_count = (
+                SELECT COUNT(*)
+                FROM adapter_canaries
+                WHERE adapter_canaries.adapter_name = adapter_controls.adapter_name
+            ),
+            updated_at = ?;
+        """,
+        (now,),
+    )
+
+
 def _migration_4_adapter_safety_controls(conn: sqlite3.Connection) -> None:
     """Migration 4: Adapter safety controls, canary approvals, and submission rate limits."""
     conn.execute(
@@ -668,6 +701,7 @@ MIGRATIONS = [
     (5, "automation_observability", _migration_5_automation_observability),
     (6, "browser_session_fencing", _migration_6_browser_session_fencing),
     (7, "browser_shutdown_signal", _migration_7_browser_shutdown_signal),
+    (8, "unique_adapter_canaries", _migration_8_unique_adapter_canaries),
 ]
 
 
@@ -1597,9 +1631,9 @@ def record_canary_approval(
         conn = get_connection(custom_path)
         try:
             with conn:
-                conn.execute(
+                inserted = conn.execute(
                     """
-                    INSERT INTO adapter_canaries (
+                    INSERT OR IGNORE INTO adapter_canaries (
                         id, adapter_name, job_id, app_id, approved_by, confirmation_evidence, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?);
                     """,
@@ -1612,16 +1646,17 @@ def record_canary_approval(
                         confirmation_evidence,
                         now,
                     ),
-                )
-                conn.execute(
-                    """
-                    UPDATE adapter_controls
-                    SET confirmed_canary_count = confirmed_canary_count + 1,
-                        updated_at = ?
-                    WHERE adapter_name = ?;
-                    """,
-                    (now, adapter_name.lower()),
-                )
+                ).rowcount
+                if inserted:
+                    conn.execute(
+                        """
+                        UPDATE adapter_controls
+                        SET confirmed_canary_count = confirmed_canary_count + 1,
+                            updated_at = ?
+                        WHERE adapter_name = ?;
+                        """,
+                        (now, adapter_name.lower()),
+                    )
                 row = conn.execute(
                     "SELECT * FROM adapter_controls WHERE adapter_name = ?;",
                     (adapter_name.lower(),),
