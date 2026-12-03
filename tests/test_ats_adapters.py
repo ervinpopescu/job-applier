@@ -209,9 +209,15 @@ def test_physical_adapters_require_permit_and_permit_is_immediately_before_click
 
         def permit():
             page.events.append("permit")
+            return object()
 
         assert adapter.submit(page, on_submit_permit=permit) is True
         assert page.events[-2:] == ["permit", "click"]
+
+        page = Page()
+        with pytest.raises(FormValidationError, match="not granted"):
+            adapter.submit(page, on_submit_permit=lambda: None)
+        assert "click" not in page.events
 
 
 def test_greenhouse_full_lifecycle(page, sample_profile, sample_cv, tmp_path):
@@ -328,7 +334,7 @@ def test_greenhouse_full_lifecycle(page, sample_profile, sample_cv, tmp_path):
         adapter.submit(
             page,
             on_submit_intent=on_intent,
-            on_submit_permit=lambda: None,
+            on_submit_permit=lambda: object(),
         )
         is True
     )
@@ -476,7 +482,7 @@ def test_lever_full_lifecycle(page, sample_profile, sample_cv, tmp_path):
             });
         }"""
     )
-    assert adapter.submit(page, on_submit_permit=lambda: None) is True
+    assert adapter.submit(page, on_submit_permit=lambda: object()) is True
 
     evidence = adapter.confirm_submission(page)
     assert evidence.confirmed is True
@@ -562,7 +568,7 @@ def test_ashby_multi_step_lifecycle(page, sample_profile, sample_cv, tmp_path):
     assert page.locator("#exp_q").input_value() == "7"
 
     # Submit
-    assert adapter.submit(page, on_submit_permit=lambda: None) is True
+    assert adapter.submit(page, on_submit_permit=lambda: object()) is True
 
     # Confirm
     evidence = adapter.confirm_submission(page)
@@ -818,6 +824,26 @@ def test_auto_consent_standard_gdpr_privacy_policy_checkboxes(
     assert any(
         "privacy" in q.lower() or "gdpr" in q.lower() for q in gen_report.fields_filled
     )
+
+
+def test_ashby_consent_checkboxes_use_accessible_safe_labels(page, sample_profile):
+    page.set_content(
+        """
+        <form>
+          <label for="privacy"><input id="privacy" type="checkbox" name="consent">
+            I agree to the recruitment privacy policy</label>
+          <label for="background"><input id="background" type="checkbox" name="consent">
+            I consent to a criminal background check</label>
+        </form>
+        """
+    )
+
+    report = AshbyAdapter().fill_fields(page, sample_profile)
+
+    assert page.locator("#privacy").is_checked() is True
+    assert page.locator("#background").is_checked() is False
+    assert "I agree to the recruitment privacy policy" in report.fields_filled
+    assert any("background check" in item.lower() for item in report.unknown_questions)
 
 
 def test_consent_checked_safely_without_demographic_or_liability_waivers(

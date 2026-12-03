@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from job_applier.automation.adapters.exceptions import FormValidationError
 from job_applier.automation.adapters.models import (
     AdapterMetadata,
     ConfirmationEvidence,
@@ -156,13 +157,26 @@ class BaseATSAdapter(ABC):
         """Advances to the next step for multi-step forms. Returns True if advanced."""
         return False
 
+    def _require_submit_permit(self, on_submit_permit: Callable[[], Any] | None) -> Any:
+        """Require a truthy central safety token before a physical click."""
+        if not callable(on_submit_permit):
+            raise FormValidationError(
+                ["Submission permit callback is required; refusing to click"]
+            )
+        permit = on_submit_permit()
+        if not permit:
+            raise FormValidationError(
+                ["Submission permit was not granted; refusing to click"]
+            )
+        return permit
+
     @abstractmethod
     def submit(
         self,
         page: Any,
         *,
         on_submit_intent: Callable[[], None] | None = None,
-        on_submit_permit: Callable[[], None] | None = None,
+        on_submit_permit: Callable[[], Any] | None = None,
     ) -> bool:
         """
         Executes physical submission of the form.

@@ -554,7 +554,7 @@ class GreenhouseAdapter(BaseATSAdapter):
         page: Any,
         *,
         on_submit_intent: Callable[[], None] | None = None,
-        on_submit_permit: Callable[[], None] | None = None,
+        on_submit_permit: Callable[[], Any] | None = None,
     ) -> bool:
         # 1. Locate Greenhouse submit button
         submit_btn = page.locator(
@@ -578,13 +578,8 @@ class GreenhouseAdapter(BaseATSAdapter):
             raise FormValidationError(
                 ["Greenhouse submit button became unavailable before click"]
             )
-        if not callable(on_submit_permit):
-            raise FormValidationError(
-                ["Greenhouse submission permit callback is required; refusing to click"]
-            )
-
         # 3. The permit is deliberately the last callback before the physical click.
-        on_submit_permit()
+        self._require_submit_permit(on_submit_permit)
         submit_btn.first.click()
         return True
 
