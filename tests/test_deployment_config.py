@@ -286,6 +286,13 @@ def test_compose_publication_contract_handles_normalized_formats_and_mutations(
             _assert_loopback_publication_contract(publications, expected)
 
 
+def test_ntfy_defaults_to_deny_all_and_worker_uses_token_auth() -> None:
+    compose = (PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8")
+
+    assert "NTFY_AUTH_DEFAULT_ACCESS: ${NTFY_AUTH_DEFAULT_ACCESS:-deny-all}" in compose
+    assert compose.count("NTFY_TOKEN: ${NTFY_TOKEN:-}") >= 2
+
+
 def test_compose_web_port_matches_secondary_nginx_alias_documentation() -> None:
     """Keep the host-port contract used by the Hetzner Nginx alias explicit."""
     compose = (PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8")

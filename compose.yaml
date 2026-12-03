@@ -156,7 +156,7 @@ services:
       NTFY_BEHIND_PROXY: "true"
       NTFY_ATTACHMENT_CACHE_DIR: /var/cache/ntfy/attachments
       NTFY_AUTH_FILE: /var/cache/ntfy/user.db
-      NTFY_AUTH_DEFAULT_ACCESS: ${NTFY_AUTH_DEFAULT_ACCESS:-read-write}
+      NTFY_AUTH_DEFAULT_ACCESS: ${NTFY_AUTH_DEFAULT_ACCESS:-deny-all}
       NTFY_UPSTREAM_BASE_URL: "https://ntfy.sh"
       NTFY_VISITOR_SUBSCRIPTION_LIMIT: "30"
       NTFY_VISITOR_REQUEST_LIMIT_BURST: "60"

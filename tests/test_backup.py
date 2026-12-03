@@ -502,6 +502,40 @@ def test_sync_import_reports_malformed_database_failure(tmp_path: Path):
     assert "Database merge from backup bundle failed" in report["error"]
 
 
+def test_sync_import_rejects_output_path_traversal(tmp_path: Path):
+    with patch("job_applier.sync.get_project_root", return_value=tmp_path):
+        live_db = tmp_path / "data" / "job_applier.db"
+        live_db.parent.mkdir(parents=True)
+        init_db(custom_path=live_db)
+        upsert_application(
+            app_id="protected",
+            company="Protected",
+            title="Engineer",
+            job_url="https://example.com/protected",
+            custom_path=live_db,
+        )
+
+        source_db = tmp_path / "source.db"
+        init_db(custom_path=source_db)
+        bundle = tmp_path / "malicious-import.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.write(source_db, arcname="data/job_applier.db")
+            zf.writestr(
+                "output/applications/../../data/job_applier.db",
+                b"must not overwrite the database",
+            )
+
+        report = import_bundle(bundle, custom_db_path=live_db)
+
+        assert report["status"] == "failed"
+        assert "Unsafe archive member path" in report["error"]
+        conn = sqlite3.connect(live_db)
+        assert conn.execute("SELECT id FROM applications").fetchall() == [
+            ("protected",)
+        ]
+        conn.close()
+
+
 def test_sync_import_failure_rolls_back_database_and_files(tmp_path: Path):
     with patch("job_applier.sync.get_project_root", return_value=tmp_path):
         data_dir = tmp_path / "data"

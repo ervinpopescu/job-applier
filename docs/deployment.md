@@ -21,7 +21,11 @@ curl -fsSLO https://raw.githubusercontent.com/ervinpopescu/job-applier/main/comp
 curl -fsSL https://raw.githubusercontent.com/ervinpopescu/job-applier/main/.env.example -o .env
 ```
 
-Edit `.env` and set at least `GOOGLE_API_KEY` and `VNC_PASSWORD`. `VNC_PASSWORD` must be 1–8 ASCII bytes for classic VNC; use a deployment secret/file rather than committing it. Forks should also change `JOB_APPLIER_IMAGE` to their own GHCR package:
+Edit `.env` and set at least `GOOGLE_API_KEY` and `VNC_PASSWORD`.
+`VNC_PASSWORD` must be 1–8 ASCII bytes for classic VNC; use a
+deployment secret/file rather than committing it. Set `NTFY_TOKEN` to the
+topic-restricted publisher token used by the worker; do not commit its value.
+Forks should also change `JOB_APPLIER_IMAGE` to their own GHCR package:
 
 ```dotenv
 JOB_APPLIER_IMAGE=ghcr.io/owner/job-applier:latest
