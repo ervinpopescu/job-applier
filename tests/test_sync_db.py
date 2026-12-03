@@ -199,3 +199,43 @@ def test_export_and_import_bundle(tmp_path):
     report = import_bundle(exported)
     assert report["status"] == "success"
     assert "manifest" in report
+
+
+def test_export_and_import_bundle_allows_tracker_csv(tmp_path, monkeypatch):
+    import job_applier.sync as sync_mod
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "applications_tracker.csv").write_text(
+        "company,title,status\nAcme,Engineer,pending\n", encoding="utf-8"
+    )
+    db_file = data_dir / "job_applier.db"
+    init_db(db_file)
+    monkeypatch.setattr(sync_mod, "get_project_root", lambda: tmp_path)
+    monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(db_file))
+
+    bundle_path = tmp_path / "with_tracker.zip"
+    exported = export_bundle(output_path=bundle_path, custom_db_path=db_file)
+    report = import_bundle(exported, custom_db_path=db_file)
+    assert report["status"] == "success"
+
+
+def test_atomic_replace_handles_cross_device_exdev(tmp_path, monkeypatch):
+    import errno
+    import os
+    import job_applier.sync as sync_mod
+
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dest" / "dst.txt"
+    src.write_text("new-content", encoding="utf-8")
+
+    real_replace = os.replace
+
+    def flaky_replace(a, b):
+        if a == src:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_replace(a, b)
+
+    monkeypatch.setattr(sync_mod.os, "replace", flaky_replace)
+    sync_mod._atomic_replace(src, dst)
+    assert dst.read_text(encoding="utf-8") == "new-content"
