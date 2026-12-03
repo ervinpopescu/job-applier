@@ -1662,6 +1662,7 @@ class BrowserAutomator:
         on_submit_permit: Any | None = None,
         on_verifying: Any | None = None,
         adapter_override: Any | None = None,
+        fill_only: bool = False,
     ) -> tuple[str, str]:
         """
         Autonomous Apply Mode:
@@ -1744,11 +1745,46 @@ class BrowserAutomator:
         }
         time.sleep(2)
 
+        def write_fill_only_evidence(
+            val_errors: list[Any] | None = None,
+        ) -> Path:
+            fill_shot = app_dir / "submission_fill_only.png"
+            self.safe_screenshot(fill_shot)
+            try:
+                final_url = getattr(self.page, "url", job_url) or job_url
+            except Exception:
+                final_url = job_url
+            payload = {
+                "adapter": str(adapter.adapter_name),
+                "adapter_version": str(getattr(adapter, "adapter_version", "1.0.0")),
+                "job_url": job_url,
+                "final_url": final_url,
+                "fields_filled": list(fill_report.fields_filled),
+                "unknown_questions": list(fill_report.unknown_questions),
+                "validation_errors": [
+                    {
+                        "field": getattr(err, "field_id", getattr(err, "field", "")),
+                        "message": getattr(err, "message", str(err)),
+                    }
+                    for err in (val_errors or [])
+                ],
+                "cv_uploaded": bool(cv_pdf and cv_pdf.exists()),
+                "cover_letter_uploaded": bool(cover_letter_file.exists()),
+                "fill_only": True,
+            }
+            try:
+                (app_dir / "fill_report.json").write_text(
+                    json.dumps(payload, indent=2), encoding="utf-8"
+                )
+            except OSError:
+                pass
+            return fill_shot
+
         # SAFETY CONTRACT: Generic forms are fill-only!
         check_cancelled("fill-only decision")
         if not adapter.can_submit:
-            fill_shot = app_dir / "submission_fill_only.png"
-            self.safe_screenshot(fill_shot)
+            val_errors = adapter.validate_form(self.page) if fill_only else []
+            fill_shot = write_fill_only_evidence(val_errors)
             self._notify(
                 "fill_only",
                 f"Generic form filled for {company} - {job_title}. Automated submission disabled (fill-only).",
@@ -1764,6 +1800,9 @@ class BrowserAutomator:
                 proof_path=str(fill_shot) if fill_shot.exists() else "",
                 notes="Generic form fill-only: automated submission prohibited by safety policy.",
             )
+            if val_errors:
+                err_summary = "; ".join(e.message for e in val_errors)
+                return "failed", f"Validation errors: {err_summary}"
             return (
                 "fill_only",
                 "Generic form filled successfully; submission prohibited by safety policy.",
@@ -1785,16 +1824,47 @@ class BrowserAutomator:
             )
             # Fill fields on the advanced step
             check_cancelled("multi-step form filling")
-            adapter.fill_fields(
+            step_report = adapter.fill_fields(
                 self.page,
                 self.profile,
                 question_solver=self.question_solver,
                 cover_letter=cover_letter_text,
             )
+            for item in getattr(step_report, "fields_filled", []) or []:
+                if item not in fill_report.fields_filled:
+                    fill_report.fields_filled.append(item)
+            for q in getattr(step_report, "unknown_questions", []) or []:
+                if q not in fill_report.unknown_questions:
+                    fill_report.unknown_questions.append(q)
 
         # Adapter validation check before submission
         check_cancelled("form validation")
         val_errors = adapter.validate_form(self.page)
+        if fill_only:
+            fill_shot = write_fill_only_evidence(val_errors)
+            if val_errors:
+                err_summary = "; ".join(e.message for e in val_errors)
+                return "failed", f"Validation errors: {err_summary}"
+            self._notify(
+                "fill_only",
+                f"{adapter.adapter_name} form filled for {company} - {job_title}. Fill-only dry run stopped before submit.",
+                level="INFO",
+            )
+            record_application(
+                company=company,
+                title=job_title,
+                job_url=job_url,
+                status="filled_only",
+                platform=str(adapter.adapter_name),
+                submission_type="autonomous_browser",
+                proof_path=str(fill_shot) if fill_shot.exists() else "",
+                notes=f"{adapter.adapter_name} fill-only dry run: stopped before submit.",
+            )
+            return (
+                "fill_only",
+                f"{adapter.adapter_name} form filled successfully; submission skipped (fill-only mode).",
+            )
+
         if val_errors:
             err_summary = "; ".join(e.message for e in val_errors)
             return "failed", f"Validation errors: {err_summary}"
