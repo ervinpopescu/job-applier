@@ -654,16 +654,26 @@ def process_claimed_job(
         return "retry_wait"
 
     except Exception as e:
+        if fill_only and automator is not None:
+            try:
+                automator.safe_screenshot(app_dir / "submission_fill_only_error.png")
+            except Exception:
+                pass
+        exc_kwargs: dict[str, Any] = {
+            "job_id": job.id,
+            "app_id": job.app_id,
+            "attempt_id": attempt.id,
+            "worker_id": worker_id,
+            "generation": job.fencing_generation,
+            "exc": e,
+            "company": app_data.get("company", ""),
+            "custom_db_path": custom_db_path,
+            "is_pre_submit": is_pre_submit,
+        }
+        if fill_only:
+            exc_kwargs["pause_on_exception"] = False
         final_state = SubmissionSafetyGuard.handle_exception_pause_and_alert(
-            job_id=job.id,
-            app_id=job.app_id,
-            attempt_id=attempt.id,
-            worker_id=worker_id,
-            generation=job.fencing_generation,
-            exc=e,
-            company=app_data.get("company", ""),
-            custom_db_path=custom_db_path,
-            is_pre_submit=is_pre_submit,
+            **exc_kwargs
         )
 
         ctrl = get_runtime_control(custom_db_path)
