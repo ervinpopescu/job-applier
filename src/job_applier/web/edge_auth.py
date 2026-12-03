@@ -887,6 +887,16 @@ def _filter_initialized_rfb_messages(
                     state.phase = "rejected"
                 return b"".join(clean_chunks)
             msg_len = 8 + abs(text_len)
+        elif msg_type == 255:  # QEMU ExtendedKeyEvent (subtype 0 only)
+            if len(buffer) - offset < 2:
+                break
+            if buffer[offset + 1] != 0:
+                if state is not None:
+                    state.buffer = b""
+                    state.buffer_allow_input = None
+                    state.phase = "rejected"
+                return b"".join(clean_chunks)
+            msg_len = 12
         else:
             # Unknown message types are never buffered or forwarded. Return
             # immediately for stateful connections so the rejected bytes are
@@ -899,7 +909,18 @@ def _filter_initialized_rfb_messages(
 
         if len(buffer) - offset < msg_len:
             break
-        if allow_input or msg_type not in (4, 5, 6):
+        if msg_type == 255 and struct.unpack(">H", buffer[offset + 2 : offset + 4])[
+            0
+        ] not in (
+            0,
+            1,
+        ):
+            if state is not None:
+                state.buffer = b""
+                state.buffer_allow_input = None
+                state.phase = "rejected"
+            return b"".join(clean_chunks)
+        if allow_input or msg_type not in (4, 5, 6, 255):
             clean_chunks.append(buffer[offset : offset + msg_len])
         offset += msg_len
 

@@ -1319,6 +1319,31 @@ def test_rfb_fragmented_input_cannot_cross_authorization_epoch(frame):
     assert state.buffer == b""
 
 
+def test_rfb_qemu_extended_key_event_is_owner_only_and_strict():
+    state, filter_messages = _initialized_rfb_state()
+    extended_key = struct.pack(">BBHII", 255, 0, 1, 0xFFE1, 0x1D)
+
+    assert filter_messages(extended_key, True, state) == extended_key
+    assert filter_messages(extended_key, False, state) == b""
+
+    for malformed in (
+        struct.pack(">BBHII", 255, 1, 1, 0xFFE1, 0x1D),
+        struct.pack(">BBHII", 255, 0, 2, 0xFFE1, 0x1D),
+    ):
+        state, filter_messages = _initialized_rfb_state()
+        assert filter_messages(malformed, True, state) == b""
+        assert state.phase == "rejected"
+
+
+def test_rfb_extended_key_event_fragment_cannot_cross_authorization_epoch():
+    state, filter_messages = _initialized_rfb_state()
+    extended_key = struct.pack(">BBHII", 255, 0, 1, 0xFFE1, 0x1D)
+
+    assert filter_messages(extended_key[:6], True, state) == b""
+    assert filter_messages(extended_key[6:], False, state) == b""
+    assert state.buffer == b""
+
+
 def test_rfb_safe_fragment_cannot_cross_authorization_epoch():
     state, filter_messages = _initialized_rfb_state()
     framebuffer_request = b"\x03" + b"\x00" * 9
