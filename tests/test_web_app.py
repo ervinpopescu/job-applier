@@ -1342,3 +1342,55 @@ def test_get_automation_status_dynamic_hud_states(tmp_path: Path):
         assert status["step"] == "failed"
         assert "Artifacts missing" in status["message"]
         assert status["is_active"] is False
+
+
+def test_db_backed_application_without_artifacts_supports_detail_and_cover_letter(
+    client, tmp_path, monkeypatch
+):
+    import importlib
+
+    from job_applier import db as db_module
+
+    app_module = importlib.import_module("job_applier.web.app")
+    db_file = tmp_path / "db-only.db"
+    applications_dir = tmp_path / "applications"
+    applied_dir = tmp_path / "applied"
+    applications_dir.mkdir()
+    applied_dir.mkdir()
+    monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(db_file))
+    monkeypatch.setattr(app_module, "output_apps_dir", applications_dir)
+    monkeypatch.setattr(app_module, "output_applied_dir", applied_dir)
+    db_module.init_db(db_file)
+
+    app_id = "Db_Only_Corp_Engineer_1"
+    db_module.upsert_application(
+        app_id,
+        "Db Only Corp",
+        "Engineer",
+        "https://example.com/db-only",
+        folder_name=app_id,
+        has_artifacts=False,
+        custom_path=db_file,
+    )
+
+    res = client.get(f"/api/applications/{app_id}")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["id"] == app_id
+    assert body["company"] == "Db Only Corp"
+    assert body["title"] == "Engineer"
+    assert body["job_url"] == "https://example.com/db-only"
+    assert body["has_artifacts"] is False
+    assert body["cv_pdf_url"] == ""
+
+    upd = client.post(
+        f"/api/applications/{app_id}/update-cover-letter",
+        json={"cover_letter": "Hello hiring team"},
+    )
+    assert upd.status_code == 200
+    assert (applications_dir / app_id / "cover_letter.txt").read_text(
+        encoding="utf-8"
+    ) == "Hello hiring team"
+
+    missing = client.get("/api/applications/does_not_exist_999")
+    assert missing.status_code == 404
