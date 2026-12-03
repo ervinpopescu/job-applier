@@ -1583,5 +1583,26 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       app.onEscapeKey();
       expect(app.notificationsDrawerOpen()).toBe(false);
     });
+
+    it('applies anywhere-wrapping on paused-banner title and message to avoid mobile overflow', () => {
+      app.notifService.isPaused.set(true);
+      app.automationStatus.set({
+        is_active: false,
+        is_paused: true,
+        is_stopped: false,
+        is_waiting_for_code: false,
+        step: 'failed',
+        company: 'Acme_Global_Engineering',
+        title: 'Senior_Staff_Infrastructure_Reliability_Architect_Long_Token',
+        message:
+          'Failed_with_very_long_unbroken_token_https://example.com/very/long/path/without/spaces',
+      } as any);
+      fixture.detectChanges();
+
+      const banner = fixture.nativeElement.querySelector('.paused-banner') as HTMLElement;
+      expect(banner).toBeTruthy();
+      const wrappedTexts = Array.from(banner.querySelectorAll('.\\[overflow-wrap\\:anywhere\\]'));
+      expect(wrappedTexts.length).toBeGreaterThanOrEqual(2);
+    });
   });
 });
