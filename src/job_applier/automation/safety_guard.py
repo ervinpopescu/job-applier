@@ -541,6 +541,7 @@ class SubmissionSafetyGuard:
         company: str = "",
         custom_db_path: Path | None = None,
         is_pre_submit: bool = True,
+        pause_on_exception: bool = True,
     ) -> str:
         """
         Pauses the whole worker, emits a durable notification, and records job failure for
@@ -586,7 +587,8 @@ class SubmissionSafetyGuard:
             custom_path=custom_db_path,
         )
         if (
-            final_state != "lease_lost"
+            pause_on_exception
+            and final_state != "lease_lost"
             and severity == "critical"
             and category != "ambiguous_submission"
         ):
