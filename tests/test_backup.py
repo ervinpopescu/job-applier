@@ -603,12 +603,13 @@ def test_reconcile_storage_preserves_csv_only_artifact_state(tmp_path: Path):
             company="Acme",
             title="Engineer",
             job_url="https://example.com/job",
+            status="rejected",
             has_artifacts=False,
             custom_path=db_file,
         )
         (data_dir / "applications_tracker.csv").write_text(
             "company,title,job_url,status\n"
-            "Acme,Engineer,https://example.com/job,applied\n",
+            "Acme,Engineer,https://example.com/job,pending\n",
             encoding="utf-8",
         )
 
@@ -619,7 +620,7 @@ def test_reconcile_storage_preserves_csv_only_artifact_state(tmp_path: Path):
             "SELECT status, has_artifacts FROM applications WHERE id = 'Acme_Engineer';"
         ).fetchone()
         conn.close()
-        assert row[0] == "applied"
+        assert row[0] == "rejected"
         assert row[1] == 0
 
 

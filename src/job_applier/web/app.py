@@ -351,8 +351,6 @@ class PipelineRunRequest(BaseModel):
         ]
     )
     auto_apply: bool = False
-    autonomous: bool = False
-    headless: bool = False
     is_remote: bool = False
     region: str = "EMEA"
     countries: list[str] = Field(default_factory=list)
@@ -3160,14 +3158,20 @@ def get_main_resume_pdf(download: bool = False) -> FileResponse:
 @app.get("/api/profile")
 def get_profile() -> dict[str, Any]:
     """Returns candidate profile data."""
-    profile = load_candidate_profile()
+    try:
+        profile = load_candidate_profile()
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     return profile.to_dict()
 
 
 @app.post("/api/profile")
 def update_profile(body: dict[str, Any]) -> dict[str, Any]:
     """Updates candidate profile in data/candidate_profile.json preserving unmentioned fields."""
-    profile = load_candidate_profile()
+    try:
+        profile = load_candidate_profile()
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     for k, v in body.items():
         if hasattr(profile, k) and v is not None:
             setattr(profile, k, v)
@@ -3224,8 +3228,6 @@ def trigger_pipeline(
                 countries=body.countries,
                 emea_only=body.strict_region,
                 auto_apply=body.auto_apply,
-                autonomous=body.autonomous,
-                headless=body.headless,
             )
             PIPELINE_STATE["status"] = "completed"
             log_event(

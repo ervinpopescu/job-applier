@@ -1,4 +1,9 @@
 import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from job_applier.automation.candidate_profile import (  # type: ignore[import-not-found]
     CandidateProfile,
@@ -73,6 +78,42 @@ def test_candidate_profile_override(tmp_path):
     assert profile.last_name == "Smith"
     assert profile.notice_period == "2 weeks"
     assert profile.salary_expectation == "100k"
+
+
+def test_malformed_candidate_profile_fails_closed(tmp_path: Path):
+    profile_file = tmp_path / "candidate_profile.json"
+    profile_file.write_text("{malformed", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Could not load candidate profile"):
+        load_candidate_profile(
+            profile_path=profile_file,
+            master_resume_path=tmp_path / "missing_resume.json",
+        )
+
+
+def test_save_candidate_profile_is_atomic(tmp_path: Path):
+    target_file = tmp_path / "saved_profile.json"
+    profile = CandidateProfile(full_name="Alex Brown")
+    replacements: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def capture_replace(source: str, destination: str) -> None:
+        replacements.append((Path(source), Path(destination)))
+        real_replace(source, destination)
+
+    with patch(
+        "job_applier.automation.candidate_profile.os.replace",
+        side_effect=capture_replace,
+    ):
+        save_candidate_profile(profile, target_file)
+
+    assert replacements
+    temporary_file, destination = replacements[0]
+    assert temporary_file.parent == target_file.parent
+    assert destination == target_file
+    assert (
+        json.loads(target_file.read_text(encoding="utf-8"))["full_name"] == "Alex Brown"
+    )
 
 
 def test_save_candidate_profile(tmp_path):

@@ -1521,17 +1521,29 @@ def reconcile_storage(custom_path: Path | None = None) -> dict[str, Any]:
     # whether existing artifacts remain, so preserve the reconciled DB state.
     conn = get_connection(custom_path)
     try:
+        existing_rows = conn.execute(
+            "SELECT id, job_url, has_artifacts FROM applications;"
+        ).fetchall()
+        existing_ids = {str(row["id"]) for row in existing_rows}
+        existing_urls = {
+            normalize_job_url(str(row["job_url"]))
+            for row in existing_rows
+            if row["job_url"]
+        }
         existing_artifacts = {
-            row["id"]: bool(row["has_artifacts"])
-            for row in conn.execute(
-                "SELECT id, has_artifacts FROM applications;"
-            ).fetchall()
+            str(row["id"]): bool(row["has_artifacts"]) for row in existing_rows
         }
     finally:
         conn.close()
 
     for app_id, rec in csv_records.items():
         scanned_count += 1
+        normalized_url = normalize_job_url(rec["job_url"])
+        if app_id in existing_ids or (
+            normalized_url and normalized_url in existing_urls
+        ):
+            continue
+
         # If record is in applied_urls, ensure status is applied
         if rec["job_url"] and rec["job_url"] in applied_urls:
             rec["status"] = "applied"
@@ -1560,6 +1572,9 @@ def reconcile_storage(custom_path: Path | None = None) -> dict[str, Any]:
             custom_path=custom_path,
         )
         imported_count += 1
+        existing_ids.add(app_id)
+        if normalized_url:
+            existing_urls.add(normalized_url)
 
     return {
         "scanned": scanned_count,

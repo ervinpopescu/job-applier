@@ -270,7 +270,6 @@ export class App implements OnInit, OnDestroy {
   scraperRegion = signal('EMEA');
   scraperCountries = signal('');
   scraperAutoApply = signal(false);
-  scraperAutonomous = signal(false);
   scraperSites = signal<string[]>([
     'linkedin',
     'indeed',
@@ -1404,7 +1403,6 @@ export class App implements OnInit, OnDestroy {
         region: this.scraperRegion(),
         countries,
         auto_apply: this.scraperAutoApply(),
-        autonomous: this.scraperAutonomous(),
       })
       .subscribe({
         next: () => {
