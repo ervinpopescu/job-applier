@@ -22,6 +22,10 @@
   flex: 1 1 auto;
 }
 
+.header-actions {
+  margin-left: auto;
+}
+
 .primary-nav {
   flex: 0 1 auto;
   min-width: 0;
