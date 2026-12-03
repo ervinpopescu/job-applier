@@ -140,9 +140,7 @@ def test_pipeline_keeps_unknown_activity_package_but_does_not_enqueue(
     assert row["status"] == "auto_filled"
 
 
-def test_pipeline_uses_canonical_app_id_for_existing_record(
-    tmp_path: Path, monkeypatch
-):
+def test_pipeline_skips_job_already_present_in_sqlite(tmp_path: Path, monkeypatch):
     enqueue_calls = _run_pipeline_case(
         tmp_path,
         monkeypatch,
@@ -151,8 +149,7 @@ def test_pipeline_uses_canonical_app_id_for_existing_record(
         preexisting=True,
     )
 
-    assert len(enqueue_calls) == 1
-    assert enqueue_calls[0]["app_id"] == "existing-canonical-app"
+    assert enqueue_calls == []
     with get_connection(tmp_path / "pipeline.db") as conn:
         rows = conn.execute(
             "SELECT id, folder_name, status FROM applications;"
@@ -160,7 +157,7 @@ def test_pipeline_uses_canonical_app_id_for_existing_record(
     assert len(rows) == 1
     assert rows[0]["id"] == "existing-canonical-app"
     assert rows[0]["folder_name"] == "legacy-package"
-    assert rows[0]["status"] == "auto_filled"
+    assert rows[0]["status"] == "pending"
 
 
 def test_pipeline_enqueues_affirmatively_active_auto_apply_package(

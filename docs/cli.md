@@ -25,8 +25,6 @@ python src/job_applier/cli/orchestrator.py [OPTIONS]
 | `--sites` | Comma-separated job boards / ATSs | `"linkedin,indeed,ejobs,bestjobs,hipo,undelucram,jooble,google,greenhouse,lever,remote,glassdoor"` |
 | `--remote` | Search specifically for remote/telework positions | `False` |
 | `--auto-apply` | Automatically launch browser to apply after generation | `False` |
-| `--autonomous` | Submit forms autonomously without manual review | `False` |
-| `--headless` | Run browser in headless background mode | `False` |
 | `--api_key` | Google Gemini API key (defaults to `GOOGLE_API_KEY` env var) | `None` |
 
 ### Examples

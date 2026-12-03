@@ -1509,6 +1509,12 @@ def test_viewer_input_rejects_different_lease_owner() -> None:
     from unittest.mock import patch
 
     key_event = struct.pack(">BBHI", 4, 1, 0, 0x41)
+    offloaded_calls: list[str] = []
+
+    async def fake_to_thread(func, *args, **kwargs):
+        name = getattr(func, "__name__", "")
+        offloaded_calls.append(name if isinstance(name, str) and name else repr(func))
+        return func(*args, **kwargs)
 
     async def run():
         websocket = _viewer_protocol_websocket(
@@ -1521,12 +1527,14 @@ def test_viewer_input_rejects_different_lease_owner() -> None:
                 "job_applier.automation.queue.is_takeover_active",
                 return_value=(True, "another-authorized-viewer", "future"),
             ),
+            patch("job_applier.web.edge_auth.asyncio.to_thread", fake_to_thread),
         ):
             await handle_viewer_websocket(websocket, _viewer_protocol_config())
         return upstream
 
     upstream = asyncio.run(run())
     assert upstream.sent == []
+    assert any("is_takeover_active" in call for call in offloaded_calls)
 
 
 def test_takeover_transport_lock_fences_release_during_upstream_send():
@@ -1573,6 +1581,12 @@ def test_viewer_relay_serializes_release_with_upstream_send():
 
     class BlockingSendUpstream(_ViewerProtocolUpstream):
         release_thread: threading.Thread | None = None
+
+        async def __anext__(self) -> bytes:
+            if self._messages:
+                return self._messages.pop(0)
+            await asyncio.sleep(3600)
+            raise StopAsyncIteration
 
         async def send(self, message: bytes) -> None:
             self.sent.append(message)

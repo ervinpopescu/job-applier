@@ -491,6 +491,23 @@ def test_sync_import_uses_configured_db_and_preserves_artifact_state(
         assert not (tmp_path / "data" / "job_applier.db").exists()
 
 
+def test_sync_import_accepts_output_directory_entry(tmp_path: Path):
+    with patch("job_applier.sync.get_project_root", return_value=tmp_path):
+        live_db = tmp_path / "data" / "job_applier.db"
+        live_db.parent.mkdir(parents=True)
+        init_db(custom_path=live_db)
+        source_db = tmp_path / "source.db"
+        init_db(custom_path=source_db)
+        bundle = tmp_path / "directory-entry.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.write(source_db, arcname="data/job_applier.db")
+            zf.writestr("output/applications/Acme_1/", b"")
+
+        report = import_bundle(bundle, custom_db_path=live_db)
+
+        assert report["status"] == "success"
+
+
 def test_sync_import_reports_malformed_database_failure(tmp_path: Path):
     bundle = tmp_path / "malformed_bundle.zip"
     with zipfile.ZipFile(bundle, "w") as zf:
@@ -500,6 +517,40 @@ def test_sync_import_reports_malformed_database_failure(tmp_path: Path):
 
     assert report["status"] == "failed"
     assert "Database merge from backup bundle failed" in report["error"]
+
+
+def test_sync_import_rejects_output_path_traversal(tmp_path: Path):
+    with patch("job_applier.sync.get_project_root", return_value=tmp_path):
+        live_db = tmp_path / "data" / "job_applier.db"
+        live_db.parent.mkdir(parents=True)
+        init_db(custom_path=live_db)
+        upsert_application(
+            app_id="protected",
+            company="Protected",
+            title="Engineer",
+            job_url="https://example.com/protected",
+            custom_path=live_db,
+        )
+
+        source_db = tmp_path / "source.db"
+        init_db(custom_path=source_db)
+        bundle = tmp_path / "malicious-import.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.write(source_db, arcname="data/job_applier.db")
+            zf.writestr(
+                "output/applications/../../data/",
+                b"must not escape the output directory",
+            )
+
+        report = import_bundle(bundle, custom_db_path=live_db)
+
+        assert report["status"] == "failed"
+        assert "Unsafe archive member path" in report["error"]
+        conn = sqlite3.connect(live_db)
+        assert conn.execute("SELECT id FROM applications").fetchall() == [
+            ("protected",)
+        ]
+        conn.close()
 
 
 def test_sync_import_failure_rolls_back_database_and_files(tmp_path: Path):
@@ -569,12 +620,13 @@ def test_reconcile_storage_preserves_csv_only_artifact_state(tmp_path: Path):
             company="Acme",
             title="Engineer",
             job_url="https://example.com/job",
+            status="rejected",
             has_artifacts=False,
             custom_path=db_file,
         )
         (data_dir / "applications_tracker.csv").write_text(
             "company,title,job_url,status\n"
-            "Acme,Engineer,https://example.com/job,applied\n",
+            "Acme,Engineer,https://example.com/job,pending\n",
             encoding="utf-8",
         )
 
@@ -585,7 +637,7 @@ def test_reconcile_storage_preserves_csv_only_artifact_state(tmp_path: Path):
             "SELECT status, has_artifacts FROM applications WHERE id = 'Acme_Engineer';"
         ).fetchone()
         conn.close()
-        assert row[0] == "applied"
+        assert row[0] == "rejected"
         assert row[1] == 0
 
 

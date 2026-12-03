@@ -1548,8 +1548,24 @@ class BrowserAutomator:
             sys.stdin.isatty() and not self.headless and not non_interactive
         )
         if not is_interactive:
-            print(" Non-interactive/headless mode: Auto-confirming submit...")
-            choice = ""
+            fill_shot = app_dir / "submission_fill_only.png"
+            self.safe_screenshot(fill_shot)
+            self._notify(
+                "fill_only",
+                f"Application filled for {company} - {job_title}; manual submission required.",
+                level="INFO",
+            )
+            record_application(
+                company=company,
+                title=job_title,
+                job_url=job_url,
+                status="filled_only",
+                platform=report["platform"],
+                submission_type="assisted_browser",
+                proof_path=str(fill_shot) if fill_shot.exists() else "",
+                notes="Assisted non-interactive mode is fill-only; automated submission is prohibited.",
+            )
+            return "fill_only", "Application form filled; manual submission required"
         else:
             print(
                 f"\n👉 {self.engine.capitalize()} is open with the filled application form."

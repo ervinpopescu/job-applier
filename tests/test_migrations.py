@@ -18,7 +18,7 @@ def test_migrations_fresh_db(tmp_path: Path):
 
     # First migration run
     applied = run_migrations(custom_path=db_file)
-    assert applied == 7
+    assert applied == 8
     assert get_schema_version(custom_path=db_file) == CURRENT_SCHEMA_VERSION
 
     # Idempotent second run
@@ -84,9 +84,9 @@ def test_migrations_legacy_db_upgrade(tmp_path: Path):
     # Verify legacy version detected as 1
     assert get_schema_version(custom_path=db_file) == 1
 
-    # Run migrations: should apply migrations 2 through 7
+    # Run migrations: should apply migrations 2 through 8
     applied = run_migrations(custom_path=db_file)
-    assert applied == 6
+    assert applied == 7
     assert get_schema_version(custom_path=db_file) == CURRENT_SCHEMA_VERSION
 
 
@@ -160,6 +160,22 @@ def test_adapter_controls_and_canaries(tmp_path: Path):
     assert gh_updated is not None
     assert gh_updated["confirmed_canary_count"] == 3
     assert gh_updated["is_enabled"] == 0
+
+    # Re-approving the same job does not create another confirmed canary.
+    record_canary_approval(
+        "greenhouse", "job-0", "app-0", "operator", "duplicate", custom_path=db_file
+    )
+    gh_deduped = get_adapter_control("greenhouse", custom_path=db_file)
+    assert gh_deduped is not None
+    assert gh_deduped["confirmed_canary_count"] == 3
+    conn = get_connection(db_file)
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM adapter_canaries WHERE adapter_name = 'greenhouse' AND job_id = 'job-0';"
+        ).fetchone()[0]
+        == 1
+    )
+    conn.close()
 
     # Now enabling greenhouse succeeds
     assert set_adapter_enabled("greenhouse", True, custom_path=db_file) is True

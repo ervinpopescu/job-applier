@@ -655,7 +655,9 @@ class EdgeAuthMiddleware(BaseHTTPMiddleware):
                 )
 
             try:
-                user_info = verify_cf_access_jwt(token, self.config)
+                user_info = await asyncio.to_thread(
+                    verify_cf_access_jwt, token, self.config
+                )
                 request.state.user = user_info
             except EdgeAuthError as e:
                 return JSONResponse({"detail": e.message}, status_code=e.status_code)
@@ -968,7 +970,7 @@ async def handle_viewer_websocket(
             return
 
         try:
-            payload = verify_cf_access_jwt(token, config)
+            payload = await asyncio.to_thread(verify_cf_access_jwt, token, config)
             token_exp = payload["exp"]
             viewer_owner = str(payload["email"]).strip().lower()
         except EdgeAuthError as e:
@@ -1051,7 +1053,11 @@ async def handle_viewer_websocket(
                         while not TAKEOVER_TRANSPORT_LOCK.acquire(blocking=False):
                             await asyncio.sleep(0.01)
                         try:
-                            takeover_active, takeover_owner, _ = is_takeover_active()
+                            (
+                                takeover_active,
+                                takeover_owner,
+                                _,
+                            ) = await asyncio.to_thread(is_takeover_active)
                             allow_input = viewer_input_authorized(
                                 viewer_owner, takeover_active, takeover_owner
                             )

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -284,7 +286,9 @@ def load_candidate_profile(
                 if hasattr(profile, k) and v is not None:
                     setattr(profile, k, v)
         except Exception as e:
-            print(f"Warning: Could not load candidate_profile.json: {e}")
+            raise ValueError(
+                f"Could not load candidate profile from {profile_path}: {e}"
+            ) from e
 
     return profile
 
@@ -298,11 +302,25 @@ def save_candidate_profile(
         profile_path = project_root / "data" / "candidate_profile.json"
 
     profile_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
     try:
-        with open(profile_path, "w", encoding="utf-8") as f:
+        fd, temporary_name = tempfile.mkstemp(
+            dir=profile_path.parent,
+            prefix=f".{profile_path.name}.",
+            suffix=".tmp",
+        )
+        temporary_path = Path(temporary_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(profile.to_dict(), f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, profile_path)
+        temporary_path = None
     except Exception as e:
         print(f"Error saving candidate profile to {profile_path}: {e}")
         raise
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
     return profile_path

@@ -12,10 +12,11 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
+from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
-from contextlib import asynccontextmanager
+from typing import Any, get_type_hints
 
 from dotenv import load_dotenv
 from fastapi import (
@@ -37,7 +38,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictInt, TypeAdapter, ValidationError
 from starlette.types import Receive, Scope, Send
 
 from job_applier.cli.vnc_auth import load_vnc_password
@@ -351,8 +352,6 @@ class PipelineRunRequest(BaseModel):
         ]
     )
     auto_apply: bool = False
-    autonomous: bool = False
-    headless: bool = False
     is_remote: bool = False
     region: str = "EMEA"
     countries: list[str] = Field(default_factory=list)
@@ -392,10 +391,15 @@ class AuthLoginRequest(BaseModel):
     browser: str | None = None
 
 
-def _resolve_persisted_app_folder(app_id: str) -> Path:
-    """Resolve the mapped package folder without requiring it to exist yet."""
+def _resolve_persisted_artifact_folder(
+    app_id: str, *, reject_invalid: bool = False
+) -> tuple[Path, str] | None:
+    """Find an application's persisted folder in either artifact root."""
     if not app_id or app_id in {".", ".."} or Path(app_id).name != app_id:
-        raise HTTPException(status_code=404, detail="Application not found")
+        if reject_invalid:
+            raise HTTPException(status_code=404, detail="Application not found")
+        return None
+
     folder_name = app_id
     conn = get_connection()
     try:
@@ -403,31 +407,44 @@ def _resolve_persisted_app_folder(app_id: str) -> Path:
             "SELECT folder_name FROM applications WHERE id = ?;", (app_id,)
         ).fetchone()
         if row and row["folder_name"]:
-            candidate = str(row["folder_name"]).strip()
-            if candidate:
-                if candidate in {".", ".."} or Path(candidate).name != candidate:
-                    raise HTTPException(status_code=404, detail="Application not found")
-                folder_name = candidate
+            folder_name = str(row["folder_name"]).strip()
     finally:
         conn.close()
 
-    base_resolved = output_apps_dir.resolve()
-    folder = (output_apps_dir / folder_name).resolve()
-    try:
-        folder.relative_to(base_resolved)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="Application not found") from exc
-    if folder == base_resolved:
-        raise HTTPException(status_code=404, detail="Application not found")
-    return folder
+    if (
+        not folder_name
+        or folder_name in {".", ".."}
+        or Path(folder_name).name != folder_name
+    ):
+        if reject_invalid:
+            raise HTTPException(status_code=404, detail="Application not found")
+        return None
+
+    for root_name, root in (
+        ("applications", output_apps_dir),
+        ("applied", output_applied_dir),
+    ):
+        base_resolved = root.resolve()
+        folder = (root / folder_name).resolve()
+        try:
+            folder.relative_to(base_resolved)
+        except ValueError as exc:
+            if reject_invalid:
+                raise HTTPException(
+                    status_code=404, detail="Application not found"
+                ) from exc
+            continue
+        if folder != base_resolved and folder.is_dir():
+            return folder, root_name
+    return None
 
 
 def get_safe_app_folder(app_id: str) -> Path:
     """Safely resolve an existing application's persisted artifact folder."""
-    folder = _resolve_persisted_app_folder(app_id)
-    if not folder.exists() or not folder.is_dir():
+    resolved = _resolve_persisted_artifact_folder(app_id, reject_invalid=True)
+    if resolved is None:
         raise HTTPException(status_code=404, detail="Application not found")
-    return folder
+    return resolved[0]
 
 
 def _health_response() -> JSONResponse:
@@ -631,14 +648,13 @@ def list_applications(
     for r in db_res["items"]:
         folder_name = r.get("folder_name") or r["id"]
         cv_name = r.get("cv_filename") or ""
+        resolved = _resolve_persisted_artifact_folder(r["id"])
+        app_folder = resolved[0] if resolved else None
+        artifact_root = resolved[1] if resolved else None
 
         # Check if local folder has cover letter text
         cl_preview = ""
-        app_folder = output_apps_dir / folder_name
-        if not app_folder.exists():
-            app_folder = output_applied_dir / folder_name
-
-        if app_folder.exists():
+        if app_folder is not None:
             cl_file = app_folder / "cover_letter.txt"
             if cl_file.exists():
                 try:
@@ -646,10 +662,9 @@ def list_applications(
                 except Exception:
                     pass
 
-        status_sub = "applications" if r.get("status") != "applied" else "applied"
         pdf_url = (
-            f"/files/{status_sub}/{folder_name}/{cv_name}"
-            if cv_name and cv_name != "None"
+            f"/files/{artifact_root}/{folder_name}/{cv_name}"
+            if artifact_root and cv_name and cv_name != "None"
             else ""
         )
 
@@ -676,7 +691,7 @@ def list_applications(
                 "attempt_status": r.get("attempt_status"),
                 "error_message": r.get("error_message"),
                 "folder_name": folder_name,
-                "has_artifacts": bool(r.get("has_artifacts", True)),
+                "has_artifacts": app_folder is not None,
             }
         )
 
@@ -734,8 +749,11 @@ def list_applications(
 
 @app.get("/api/applications/{app_id}")
 def get_application(app_id: str) -> dict[str, Any]:
-    """Retrieves full details and file contents for a specific pending application."""
-    app_folder = get_safe_app_folder(app_id)
+    """Retrieves full details and file contents for a specific application."""
+    resolved = _resolve_persisted_artifact_folder(app_id, reject_invalid=True)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Application not found")
+    app_folder, artifact_root = resolved
     info = parse_app_folder_info(app_folder)
 
     # Load tailored json if available
@@ -784,16 +802,16 @@ def get_application(app_id: str) -> dict[str, Any]:
         "title": info["title"],
         "job_url": info["job_url"],
         "cv_filename": info["cv_name"],
-        "cv_pdf_url": f"/files/applications/{app_folder.name}/{info['cv_name']}"
+        "cv_pdf_url": f"/files/{artifact_root}/{app_folder.name}/{info['cv_name']}"
         if info["cv_name"] != "None"
         else "",
         "cover_letter": info["cover_letter_text"],
         "tailored_resume": tailored_data,
         "bookmarklet": bookmarklet_str,
-        "proof_screenshot_url": f"/files/applications/{app_folder.name}/submission_proof.png"
+        "proof_screenshot_url": f"/files/{artifact_root}/{app_folder.name}/submission_proof.png"
         if proof_img.exists()
         else "",
-        "fail_screenshot_url": f"/files/applications/{app_folder.name}/submission_failed.png"
+        "fail_screenshot_url": f"/files/{artifact_root}/{app_folder.name}/submission_failed.png"
         if fail_img.exists()
         else "",
     }
@@ -1090,11 +1108,12 @@ def mark_application_done(app_id: str) -> dict[str, str]:
 @app.delete("/api/applications/{app_id}")
 def delete_application(app_id: str) -> dict[str, str]:
     """Persists an explicit queue dismissal and removes its generated folder when present."""
-    app_folder = _resolve_persisted_app_folder(app_id)
+    resolved = _resolve_persisted_artifact_folder(app_id, reject_invalid=True)
+    app_folder = resolved[0] if resolved else None
     if not dismiss_application_db(app_id):
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if app_folder.is_dir():
+    if app_folder is not None and app_folder.is_dir():
         try:
             shutil.rmtree(str(app_folder))
         except OSError as e:
@@ -2085,14 +2104,14 @@ async def stream_automation_events(
 
     async def event_generator():
         nonlocal cursor
-        latest_id = get_latest_event_id()
+        latest_id = await asyncio.to_thread(get_latest_event_id)
         if cursor is None:
             cursor = latest_id
         from job_applier.automation.queue import get_notification_stats
 
-        notif_stats = get_notification_stats()
+        notif_stats = await asyncio.to_thread(get_notification_stats)
         snapshot_data = {
-            "queue": get_queue_stats(),
+            "queue": await asyncio.to_thread(get_queue_stats),
             "latest_event_id": latest_id,
             "unread_notifications": notif_stats["unread_count"],
             "notifications_latest_id": notif_stats["latest_id"],
@@ -2108,7 +2127,7 @@ async def stream_automation_events(
                 yield f"id: {cursor}\nevent: expired\ndata: {json.dumps({'message': 'Session expired, reauthentication required'})}\n\n"
                 break
 
-            new_events = get_events(after_id=cursor, limit=50)
+            new_events = await asyncio.to_thread(get_events, after_id=cursor, limit=50)
             if new_events:
                 for ev in new_events:
                     ev_id = ev["id"]
@@ -3160,17 +3179,35 @@ def get_main_resume_pdf(download: bool = False) -> FileResponse:
 @app.get("/api/profile")
 def get_profile() -> dict[str, Any]:
     """Returns candidate profile data."""
-    profile = load_candidate_profile()
+    try:
+        profile = load_candidate_profile()
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     return profile.to_dict()
 
 
 @app.post("/api/profile")
 def update_profile(body: dict[str, Any]) -> dict[str, Any]:
     """Updates candidate profile in data/candidate_profile.json preserving unmentioned fields."""
-    profile = load_candidate_profile()
-    for k, v in body.items():
-        if hasattr(profile, k) and v is not None:
-            setattr(profile, k, v)
+    try:
+        profile = load_candidate_profile()
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    profile_types = get_type_hints(type(profile))
+    field_names = {field.name for field in fields(profile)}
+    for key, value in body.items():
+        if key not in field_names:
+            raise HTTPException(status_code=422, detail=f"Unknown profile field: {key}")
+        try:
+            TypeAdapter(profile_types[key]).validate_python(value, strict=True)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid value for profile field: {key}",
+            ) from exc
+
+    for key, value in body.items():
+        setattr(profile, key, value)
     save_candidate_profile(profile)
     return {"status": "success", "profile": profile.to_dict()}
 
@@ -3224,8 +3261,6 @@ def trigger_pipeline(
                 countries=body.countries,
                 emea_only=body.strict_region,
                 auto_apply=body.auto_apply,
-                autonomous=body.autonomous,
-                headless=body.headless,
             )
             PIPELINE_STATE["status"] = "completed"
             log_event(

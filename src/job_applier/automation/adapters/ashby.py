@@ -25,6 +25,11 @@ from job_applier.automation.adapters.models import (
     QuestionType,
     ValidationError,
 )
+from job_applier.automation.adapters.semantic import (
+    accessible_label,
+    is_sensitive_or_excluded_checkbox,
+    is_standard_consent_checkbox,
+)
 from job_applier.automation.candidate_profile import CandidateProfile
 
 logger = logging.getLogger("job_applier.adapters.ashby")
@@ -339,16 +344,19 @@ class AshbyAdapter(BaseATSAdapter):
             except Exception as e:
                 logger.debug(f"Error processing Ashby field {i}: {e}")
 
-        # Check consent checkboxes
-        consent_boxes = page.locator(
-            "input[type='checkbox'][name*='consent'], input[type='checkbox'][id*='consent']"
-        )
-        for c_idx in range(consent_boxes.count()):
-            cb = consent_boxes.nth(c_idx)
-            if not cb.is_checked():
-                cb.check()
-                report.fields_filled.append(f"Consent {c_idx}")
-                report.answers_provenance[f"Consent {c_idx}"] = "standard_consent"
+        # Auto-accept only standard consent checkboxes; leave sensitive declarations for review.
+        all_checkboxes = page.locator("input[type='checkbox']")
+        for c_idx in range(all_checkboxes.count()):
+            cb = all_checkboxes.nth(c_idx)
+            label = accessible_label(cb)
+            if is_standard_consent_checkbox(label):
+                if not cb.is_checked():
+                    cb.check()
+                name = label or f"Consent {c_idx}"
+                report.fields_filled.append(name)
+                report.answers_provenance[name] = "standard_consent"
+            elif is_sensitive_or_excluded_checkbox(label):
+                report.unknown_questions.append(label or f"Checkbox {c_idx}")
 
         return report
 
@@ -409,7 +417,7 @@ class AshbyAdapter(BaseATSAdapter):
         page: Any,
         *,
         on_submit_intent: Callable[[], None] | None = None,
-        on_submit_permit: Callable[[], None] | None = None,
+        on_submit_permit: Callable[[], Any] | None = None,
     ) -> bool:
         submit_btn = page.locator(
             "button:has-text('Submit Application'), button[data-qa='submit-application'], button[type='submit']"
@@ -430,13 +438,8 @@ class AshbyAdapter(BaseATSAdapter):
             raise FormValidationError(
                 ["Ashby submit button became unavailable before click"]
             )
-        if not callable(on_submit_permit):
-            raise FormValidationError(
-                ["Ashby submission permit callback is required; refusing to click"]
-            )
-
         # Keep the permit immediately adjacent to the physical click.
-        on_submit_permit()
+        self._require_submit_permit(on_submit_permit)
         submit_btn.first.click()
         return True
 

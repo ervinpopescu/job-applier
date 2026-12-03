@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import time
+from pathlib import Path
 
 import pandas as pd  # type: ignore[import-untyped]
 
@@ -34,8 +35,42 @@ from job_applier.scrapers.region_config import (  # type: ignore[import-not-foun
 )
 from job_applier.scrapers.url_resolver import resolve_application_url
 from job_applier.tracker import record_application  # type: ignore[import-not-found]
-from job_applier.db import upsert_application  # type: ignore[import-not-found]
+from job_applier.db import (  # type: ignore[import-not-found]
+    get_connection,
+    init_db,
+    normalize_job_url as normalize_db_job_url,
+    upsert_application,
+)
 from job_applier.utils import get_project_root, sanitize_name
+
+
+def _load_application_urls(project_root: os.PathLike[str]) -> set[str]:
+    """Loads canonical application URLs from SQLite for pipeline deduplication."""
+    db_path = os.environ.get("JOB_APPLIER_DB_PATH")
+    resolved_db_path = db_path or os.fspath(
+        Path(project_root) / "data" / "job_applier.db"
+    )
+    try:
+        init_db(Path(resolved_db_path))
+        conn = get_connection(Path(resolved_db_path))
+        try:
+            rows = conn.execute(
+                "SELECT job_url FROM applications WHERE job_url IS NOT NULL AND job_url != '';"
+            ).fetchall()
+        finally:
+            conn.close()
+        return {
+            normalized
+            for row in rows
+            if (normalized := normalize_db_job_url(str(row["job_url"])))
+        }
+    except Exception as e:
+        log_event(
+            f"Notice reading application URLs from SQLite: {e}",
+            level="WARN",
+            category="Pipeline",
+        )
+        return set()
 
 
 def run_application_pipeline(
@@ -49,14 +84,11 @@ def run_application_pipeline(
     countries: list[str] | None = None,
     emea_only: bool = True,
     auto_apply: bool = False,
-    autonomous: bool = False,
-    headless: bool = False,
-    browser: str | None = None,
 ) -> None:
     """
     Core pipeline service that scrapes job listings, predicts active status,
     tailors JSON resumes and cover letters via Google Gemini (gemini-3.8-flash),
-    generates PDF packages, and optionally triggers autonomous/assisted browser submission.
+    generates PDF packages, and optionally queues verified applications.
     """
     project_root = get_project_root()
     master_resume = project_root / "data" / "master_resume.json"
@@ -99,6 +131,7 @@ def run_application_pipeline(
             )
 
     existing_urls, existing_roles = get_existing_applications_index(project_root)
+    application_urls = _load_application_urls(project_root)
 
     try:
         for term in active_terms:
@@ -158,6 +191,16 @@ def run_application_pipeline(
                 if is_dup:
                     log_event(
                         f"Skipping duplicate job: {company} - {job_title} ({dup_reason})",
+                        level="INFO",
+                        category="Pipeline",
+                    )
+                    processed_urls.add(job_url_raw)
+                    continue
+
+                normalized_job_url = normalize_db_job_url(job_url)
+                if normalized_job_url and normalized_job_url in application_urls:
+                    log_event(
+                        f"Skipping job already present in SQLite: {company} - {job_title}",
                         level="INFO",
                         category="Pipeline",
                     )
@@ -323,6 +366,7 @@ def run_application_pipeline(
                 norm_u = normalize_job_url(job_url)
                 if norm_u:
                     existing_urls[norm_u] = app_id
+                    application_urls.add(norm_u)
                 sig = get_role_signature(company, job_title)
                 if sig:
                     existing_roles[sig] = app_id

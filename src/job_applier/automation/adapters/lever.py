@@ -494,7 +494,7 @@ class LeverAdapter(BaseATSAdapter):
         page: Any,
         *,
         on_submit_intent: Callable[[], None] | None = None,
-        on_submit_permit: Callable[[], None] | None = None,
+        on_submit_permit: Callable[[], Any] | None = None,
     ) -> bool:
         submit_btn = page.locator(
             "button[data-qa='btn-submit'], #btn-submit, button:has-text('Submit Application')"
@@ -515,13 +515,8 @@ class LeverAdapter(BaseATSAdapter):
             raise FormValidationError(
                 ["Lever submit button became unavailable before click"]
             )
-        if not callable(on_submit_permit):
-            raise FormValidationError(
-                ["Lever submission permit callback is required; refusing to click"]
-            )
-
         # Keep the permit immediately adjacent to the physical click.
-        on_submit_permit()
+        self._require_submit_permit(on_submit_permit)
         submit_btn.first.click()
         return True
 

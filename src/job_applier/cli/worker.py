@@ -410,14 +410,18 @@ def process_claimed_job(
         )
 
         # Step 1: Navigating
-        transition_job(
+        if not transition_job(
             job_id=job.id,
             worker_id=worker_id,
             generation=job.fencing_generation,
             to_state=JobState.NAVIGATING.value,
             checkpoint="navigating",
             custom_path=custom_db_path,
-        )
+        ):
+            close_after_lease_loss()
+            return "lease_lost"
+
+        transition_lost = False
 
         def submit_intent_gate() -> None:
             nonlocal is_pre_submit
@@ -455,7 +459,8 @@ def process_claimed_job(
             )
 
         def verifying_gate() -> None:
-            transition_job(
+            nonlocal transition_lost
+            transition_lost = transition_lost or not transition_job(
                 job_id=job.id,
                 worker_id=worker_id,
                 generation=job.fencing_generation,
@@ -478,8 +483,7 @@ def process_claimed_job(
                 # Keep the headed browser available even when an unauthenticated
                 # page cannot be evaluated as active. The operator may need to
                 # complete login before the posting becomes inspectable.
-                set_runtime_pause(True, custom_path=custom_db_path)
-                transition_job(
+                if not transition_job(
                     job_id=job.id,
                     worker_id=worker_id,
                     generation=job.fencing_generation,
@@ -488,7 +492,10 @@ def process_claimed_job(
                     error_code="AUTH_REQUIRED",
                     error_message="Authentication browser remains open; operator review required.",
                     custom_path=custom_db_path,
-                )
+                ):
+                    close_after_lease_loss()
+                    return "lease_lost"
+                set_runtime_pause(True, custom_path=custom_db_path)
                 browser_open = _browser_session_is_open(automator)
                 if browser_open:
                     page = getattr(automator, "page", None)
@@ -506,8 +513,7 @@ def process_claimed_job(
                         and not (stop_event is not None and stop_event.is_set())
                     )
                 return JobState.AUTH_REQUIRED.value
-            set_runtime_pause(True, custom_path=custom_db_path)
-            transition_job(
+            if not transition_job(
                 job_id=job.id,
                 worker_id=worker_id,
                 generation=job.fencing_generation,
@@ -516,7 +522,10 @@ def process_claimed_job(
                 error_code="AUTH_REQUIRED",
                 error_message="Authentication required - operator takeover needed.",
                 custom_path=custom_db_path,
-            )
+            ):
+                close_after_lease_loss()
+                return "lease_lost"
+            set_runtime_pause(True, custom_path=custom_db_path)
             record_event(
                 job_id=job.id,
                 app_id=job.app_id,
@@ -555,7 +564,7 @@ def process_claimed_job(
             on_verifying=verifying_gate,
         )
 
-        if heartbeat_lost():
+        if heartbeat_lost() or transition_lost:
             print(f"⚠️ Lease lost before outcome reconciliation; closing job {job.id}")
             close_after_lease_loss()
             return "lease_lost"
@@ -584,14 +593,16 @@ def process_claimed_job(
             return final_status
 
         elif status == "fill_only":
-            transition_job(
+            if not transition_job(
                 job_id=job.id,
                 worker_id=worker_id,
                 generation=job.fencing_generation,
                 to_state=JobState.SKIPPED.value,
                 checkpoint="fill_only_completed",
                 custom_path=custom_db_path,
-            )
+            ):
+                close_after_lease_loss()
+                return "lease_lost"
             complete_attempt(
                 attempt_id=attempt.id,
                 outcome="skipped_fill_only",

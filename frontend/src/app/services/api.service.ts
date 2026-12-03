@@ -296,7 +296,6 @@ export class ApiService {
     region?: string;
     countries?: string[];
     auto_apply?: boolean;
-    autonomous?: boolean;
   }): Observable<Record<string, unknown>> {
     return this.http.post<Record<string, unknown>>(this.resolveUrl('/api/pipeline/run'), body);
   }

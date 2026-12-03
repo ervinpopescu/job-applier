@@ -284,6 +284,24 @@ def test_retention_policy_7_daily_4_weekly(tmp_path: Path):
         assert (b_dir / r_name).exists()
 
 
+def test_retention_ignores_unrelated_zip_exports(tmp_path: Path):
+    b_dir = tmp_path / "retention_backups"
+    b_dir.mkdir()
+    named_backup = b_dir / "backup_20250301_120000_4.zip"
+    named_backup.write_text("backup")
+    unrelated_export = b_dir / "export.zip"
+    unrelated_export.write_text("export")
+    os.utime(unrelated_export, (0, 0))
+
+    result = apply_retention_policy(
+        backups_dir=b_dir, daily_limit=1, weekly_limit=1, dry_run=False
+    )
+
+    assert result["total_scanned"] == 1
+    assert unrelated_export.exists()
+    assert named_backup.exists()
+
+
 def test_full_restore_drill_with_age(tmp_path: Path, age_keypair):
     """
     Complete disaster recovery drill:
@@ -421,6 +439,12 @@ def test_restore_uses_target_database_and_verifies_checksum(tmp_path: Path):
     assert (target_root / "data" / "job_applier.db").exists()
     assert source_db.read_bytes() == source_db_before_restore
 
+    with zipfile.ZipFile(backup_file, "a") as archive:
+        archive.writestr("output/applications/Acme_1/", b"")
+    directory_entry_restore = tmp_path / "directory-entry-restore"
+    restore_backup(backup_file, target_dir=directory_entry_restore)
+    assert (directory_entry_restore / "data" / "job_applier.db").exists()
+
     tampered = tmp_path / "tampered.zip"
     with (
         zipfile.ZipFile(backup_file) as source,
@@ -496,6 +520,36 @@ def test_restore_failure_rolls_back_database_and_files(tmp_path: Path):
     conn = sqlite3.connect(target_db)
     assert conn.execute("SELECT id FROM applications;").fetchall() == [("existing",)]
     conn.close()
+
+
+def test_restore_rejects_output_path_traversal(tmp_path: Path):
+    source_db = tmp_path / "source.db"
+    init_db(custom_path=source_db)
+    with patch("job_applier.ops.backup.get_project_root", return_value=tmp_path):
+        backup_file = create_backup(
+            output_dir=tmp_path / "backups",
+            include_profile=False,
+            allow_unencrypted=True,
+            quiesce_worker=False,
+            custom_db_path=source_db,
+        )
+
+    malicious = tmp_path / "malicious-output.zip"
+    with (
+        zipfile.ZipFile(backup_file) as source,
+        zipfile.ZipFile(malicious, "w") as destination,
+    ):
+        for info in source.infolist():
+            destination.writestr(info, source.read(info.filename))
+        destination.writestr(
+            "output/applications/../../data/",
+            b"must not escape the output directory",
+        )
+
+    target_root = tmp_path / "output-restore"
+    with pytest.raises(BackupOperationError, match="Unsafe archive member path"):
+        restore_backup(malicious, target_dir=target_root)
+    assert not (target_root / "data" / "job_applier.db").exists()
 
 
 def test_restore_rejects_profile_path_traversal(tmp_path: Path):

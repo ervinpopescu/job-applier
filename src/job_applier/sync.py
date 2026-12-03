@@ -43,10 +43,25 @@ def _sha256(path: Path) -> str:
 def _safe_target(project_root: Path, member_name: str) -> Path:
     if member_name.startswith(("/", "\\")) or "\\" in member_name:
         raise ValueError(f"Unsafe archive member path: {member_name}")
-    target = (project_root / Path(*member_name.split("/"))).resolve()
+    safe_name = member_name[:-1] if member_name.endswith("/") else member_name
+    components = safe_name.split("/")
+    if any(component in {"", ".", ".."} for component in components):
+        raise ValueError(f"Unsafe archive member path: {member_name}")
+
+    target = (project_root / Path(*components)).resolve()
     root = project_root.resolve()
     if root != target and root not in target.parents:
         raise ValueError(f"Unsafe archive member path: {member_name}")
+    if member_name.startswith("output/"):
+        output_roots = (
+            (root / "output" / "applications").resolve(),
+            (root / "output" / "applied").resolve(),
+        )
+        if not any(
+            target == output_root or output_root in target.parents
+            for output_root in output_roots
+        ):
+            raise ValueError(f"Unsafe archive member path: {member_name}")
     return target
 
 
@@ -335,7 +350,7 @@ def _import_bundle_locked(
                 staged_members: dict[str, Path] = {}
                 for info in infos:
                     name = info.filename
-                    if info.is_dir() or name == "manifest.json":
+                    if name == "manifest.json":
                         continue
                     if not (
                         name in allowed_exact
@@ -344,6 +359,8 @@ def _import_bundle_locked(
                     ):
                         raise ValueError(f"Unexpected archive member: {name}")
                     _safe_target(project_root, name)
+                    if info.is_dir():
+                        continue
                     staged = staging / Path(*name.split("/"))
                     staged.parent.mkdir(parents=True, exist_ok=True)
                     # Reading every member before publication catches late CRC/I/O failures.

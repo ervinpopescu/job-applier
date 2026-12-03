@@ -73,23 +73,6 @@ def main() -> None:
         action="store_true",
         help="Automatically launch browser application immediately after generating each package",
     )
-    parser.add_argument(
-        "--autonomous",
-        action="store_true",
-        help="Run full autonomous submit without waiting for manual confirmation",
-    )
-    parser.add_argument(
-        "--headless",
-        action="store_true",
-        help="Run browser in headless mode during auto-apply",
-    )
-    parser.add_argument(
-        "--browser",
-        choices=["auto", "chrome", "chromium", "firefox"],
-        default=None,
-        help="Browser engine to use during auto-apply (auto, chrome, chromium, firefox)",
-    )
-
     args = parser.parse_args()
 
     if not args.api_key:
@@ -118,9 +101,6 @@ def main() -> None:
         region=args.region.upper(),
         countries=countries,
         auto_apply=args.auto_apply,
-        autonomous=args.autonomous,
-        headless=args.headless,
-        browser=args.browser,
     )
 
 

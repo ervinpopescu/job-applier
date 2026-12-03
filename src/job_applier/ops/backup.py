@@ -133,15 +133,29 @@ def _safe_archive_member_path(root: Path, member: str, prefix: str) -> Path:
     """Resolves an archive member below ``root`` or rejects path traversal."""
     if member.startswith(("/", "\\")) or "\\" in member:
         raise BackupOperationError(f"Unsafe archive member path: {member}")
-    relative_name = member[len(prefix) :]
+    safe_member = member[:-1] if member.endswith("/") else member
+    components = safe_member.split("/")
+    if any(component in {"", ".", ".."} for component in components):
+        raise BackupOperationError(f"Unsafe archive member path: {member}")
+    relative_name = safe_member[len(prefix) :]
     relative_path = PurePosixPath(relative_name)
-    if not relative_name or relative_path.is_absolute() or ".." in relative_path.parts:
+    if not relative_name or relative_path.is_absolute():
         raise BackupOperationError(f"Unsafe archive member path: {member}")
 
     root_resolved = root.resolve()
     destination = (root_resolved / Path(*relative_path.parts)).resolve()
     if destination != root_resolved and root_resolved not in destination.parents:
         raise BackupOperationError(f"Unsafe archive member path: {member}")
+    if member.startswith("output/"):
+        output_roots = (
+            (root_resolved / "output" / "applications").resolve(),
+            (root_resolved / "output" / "applied").resolve(),
+        )
+        if not any(
+            destination == output_root or output_root in destination.parents
+            for output_root in output_roots
+        ):
+            raise BackupOperationError(f"Unsafe archive member path: {member}")
     return destination
 
 
@@ -666,10 +680,6 @@ def apply_retention_policy(
                 backups.append((dt, file))
             except ValueError:
                 continue
-        elif file.name.endswith(".zip") or file.name.endswith(".zip.age"):
-            # Fallback to mtime
-            dt = datetime.fromtimestamp(file.stat().st_mtime)
-            backups.append((dt, file))
 
     if not backups:
         return {"retained": [], "pruned": [], "total_scanned": 0}
@@ -866,7 +876,7 @@ def _restore_backup_locked(
             }
             for info in infos:
                 member = info.filename
-                if info.is_dir():
+                if member == "manifest.json":
                     continue
                 if not (
                     member in allowed_exact
@@ -877,9 +887,8 @@ def _restore_backup_locked(
                     raise BackupOperationError(
                         f"Unexpected backup archive member: {member}"
                     )
-                if member.startswith("output/"):
-                    _safe_archive_member_path(target_root, member, "")
-                elif member.startswith("profile/"):
+                _safe_archive_member_path(target_root, member, "")
+                if member.startswith("profile/"):
                     _safe_archive_member_path(profile_target, member, "profile/")
 
             staged_root = tmp_dir / "staged"

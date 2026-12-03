@@ -1141,6 +1141,39 @@ def test_cancel_job_preserves_submission_ambiguity(tmp_path: Path, boundary: str
     assert app_row["status"] == "ambiguous"
 
 
+def test_applied_job_cannot_be_cancelled(tmp_path: Path):
+    db_file = tmp_path / "test_cancel_applied.db"
+    init_db(db_file)
+    upsert_application(
+        app_id="app-applied-cancel",
+        company="Acme",
+        title="SE",
+        job_url="https://example.com/applied",
+        status="applied",
+        custom_path=db_file,
+    )
+    job = enqueue_job("app-applied-cancel", custom_path=db_file)
+    conn = get_connection(db_file)
+    with conn:
+        conn.execute(
+            "UPDATE automation_jobs SET state = 'applied' WHERE id = ?;", (job.id,)
+        )
+    conn.close()
+
+    assert cancel_job(job.id, reason="Too late", custom_path=db_file) is False
+    conn = get_connection(db_file)
+    job_row = conn.execute(
+        "SELECT state, is_cancelled FROM automation_jobs WHERE id = ?;", (job.id,)
+    ).fetchone()
+    app_row = conn.execute(
+        "SELECT status FROM applications WHERE id = ?;", (job.app_id,)
+    ).fetchone()
+    conn.close()
+    assert job_row["state"] == JobState.APPLIED.value
+    assert job_row["is_cancelled"] == 0
+    assert app_row["status"] == "applied"
+
+
 def test_queue_updates_applications_status_on_cancellation(tmp_path: Path):
     db_file = tmp_path / "test_cancel.db"
     init_db(db_file)
@@ -1164,6 +1197,48 @@ def test_queue_updates_applications_status_on_cancellation(tmp_path: Path):
     conn.close()
     assert app_row["status"] == "cancelled"
     assert "User cancelled test" in app_row["notes"]
+
+
+@pytest.mark.parametrize(
+    ("resolution_type", "question_key", "answer_value"),
+    [("invalid", "", ""), ("answer", "", "approved")],
+)
+def test_invalid_resolution_does_not_change_job_state(
+    tmp_path: Path, resolution_type: str, question_key: str, answer_value: str
+):
+    db_file = tmp_path / "test_invalid_resolution.db"
+    init_db(db_file)
+    upsert_application(
+        app_id="app-invalid-resolution",
+        company="Acme",
+        title="SE",
+        job_url="https://example.com/resolve",
+        custom_path=db_file,
+    )
+    job = enqueue_job("app-invalid-resolution", custom_path=db_file)
+    before = get_connection(db_file)
+    before_row = before.execute(
+        "SELECT state, fencing_generation FROM automation_jobs WHERE id = ?;",
+        (job.id,),
+    ).fetchone()
+    before.close()
+
+    with pytest.raises(ValueError):
+        resolve_job(
+            job.id,
+            resolution_type=resolution_type,
+            question_key=question_key,
+            answer_value=answer_value,
+            custom_path=db_file,
+        )
+
+    after = get_connection(db_file)
+    after_row = after.execute(
+        "SELECT state, fencing_generation FROM automation_jobs WHERE id = ?;",
+        (job.id,),
+    ).fetchone()
+    after.close()
+    assert dict(after_row) == dict(before_row)
 
 
 def test_validate_application_artifacts_supports_custom_and_cv_pdf(tmp_path: Path):

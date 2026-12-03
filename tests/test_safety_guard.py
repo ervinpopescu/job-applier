@@ -517,6 +517,16 @@ def test_reconcile_ambiguous_submission_pauses_worker(test_env):
     assert ctrl["is_paused"] == 1
 
 
+def test_malformed_submission_timestamp_blocks_submission(test_env):
+    db = test_env["db"]
+    record_submission_timestamp("greenhouse", "not-a-timestamp", custom_path=db)
+
+    with pytest.raises(SubmissionPacingViolationError, match="Malformed"):
+        SubmissionSafetyGuard.validate_pacing_and_daily_limits(
+            "greenhouse", custom_db_path=db
+        )
+
+
 def test_reconcile_confirmed_submission_records_applied(test_env):
     db = test_env["db"]
     job = enqueue_job(test_env["app_id"], adapter="greenhouse", custom_path=db)
@@ -561,6 +571,70 @@ def test_reconcile_confirmed_submission_records_applied(test_env):
     conn.close()
     assert app_row is not None
     assert app_row["status"] == "applied"
+
+
+def test_reconcile_applied_is_atomic_on_attempt_failure(
+    test_env, monkeypatch: pytest.MonkeyPatch
+):
+    db = test_env["db"]
+    job = enqueue_job(test_env["app_id"], adapter="greenhouse", custom_path=db)
+    claimed = claim_next_job("worker-atomic", lease_seconds=60, custom_path=db)
+    assert claimed is not None
+    attempt = create_attempt(
+        claimed.id,
+        test_env["app_id"],
+        {},
+        "",
+        {},
+        custom_path=db,
+        worker_id="worker-atomic",
+        lease_generation=claimed.fencing_generation,
+    )
+    evidence = ConfirmationEvidence(
+        platform="greenhouse",
+        adapter_version="1.0.0",
+        confirmed=True,
+        confirmation_text="received",
+    )
+
+    def fail_after_transition(**_: object) -> bool:
+        raise RuntimeError("injected completion failure")
+
+    monkeypatch.setattr(
+        "job_applier.automation.safety_guard.complete_attempt", fail_after_transition
+    )
+
+    with pytest.raises(RuntimeError, match="injected"):
+        SubmissionSafetyGuard.reconcile_submission_outcome(
+            job_id=job.id,
+            app_id=test_env["app_id"],
+            attempt_id=attempt.id,
+            worker_id="worker-atomic",
+            generation=claimed.fencing_generation,
+            adapter_name="greenhouse",
+            company="Corp Inc",
+            evidence=evidence,
+            custom_db_path=db,
+        )
+
+    conn = get_connection(db)
+    job_row = conn.execute(
+        "SELECT state FROM automation_jobs WHERE id = ?;", (job.id,)
+    ).fetchone()
+    attempt_row = conn.execute(
+        "SELECT outcome FROM application_attempts WHERE id = ?;", (attempt.id,)
+    ).fetchone()
+    app_row = conn.execute(
+        "SELECT status FROM applications WHERE id = ?;", (test_env["app_id"],)
+    ).fetchone()
+    pacing_row = conn.execute(
+        "SELECT last_submission_at FROM adapter_controls WHERE adapter_name = 'greenhouse';"
+    ).fetchone()
+    conn.close()
+    assert job_row["state"] == JobState.CLAIMED.value
+    assert attempt_row["outcome"] is None
+    assert app_row["status"] == "pending"
+    assert pacing_row["last_submission_at"] is None
 
 
 def test_reconcile_confirmed_rejected_transition_does_not_project_stale_success(
@@ -697,6 +771,46 @@ def test_worker_reconciles_submission_outcome_and_updates_pacing(
         conn.close()
         assert ctrl_row is not None
         assert ctrl_row["last_submission_at"] is not None
+
+
+def test_fill_only_lost_transition_does_not_complete_attempt_or_pause(
+    tmp_path: Path,
+):
+    db_file = tmp_path / "fill_only_lease_loss.db"
+    init_db(db_file)
+    upsert_application(
+        "app-fill-only-loss",
+        "Fill Corp",
+        "Engineer",
+        "https://fill.example/job",
+        custom_path=db_file,
+    )
+    enqueue_job("app-fill-only-loss", adapter="generic", custom_path=db_file)
+    job = claim_next_job("fill-worker", custom_path=db_file)
+    assert job is not None
+    app_dir = tmp_path / "applications" / "app-fill-only-loss"
+    app_dir.mkdir(parents=True)
+    (app_dir / "CV.pdf").write_bytes(b"%PDF-1.4 test")
+
+    transitions = iter([True, False])
+    with (
+        patch("job_applier.cli.worker.get_project_root", return_value=tmp_path),
+        patch("job_applier.cli.worker.BrowserAutomator") as automator_cls,
+        patch(
+            "job_applier.cli.worker.transition_job",
+            side_effect=lambda **_: next(transitions),
+        ),
+        patch("job_applier.cli.worker.complete_attempt") as complete,
+    ):
+        automator = MagicMock()
+        automator.run_autonomous_apply.return_value = ("fill_only", "filled")
+        automator.last_evidence = None
+        automator_cls.return_value = automator
+        result = process_claimed_job(job, "fill-worker", custom_db_path=db_file)
+
+    assert result == "lease_lost"
+    complete.assert_not_called()
+    assert get_runtime_control(db_file)["is_paused"] == 0
 
 
 def test_ambiguous_submission_pauses_worker(tmp_path: Path):
