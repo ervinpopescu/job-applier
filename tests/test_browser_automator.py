@@ -125,6 +125,44 @@ def test_direct_autonomous_submission_requires_durable_callbacks(tmp_path):
     adapter.submit.assert_not_called()
 
 
+def test_assisted_noninteractive_mode_fills_without_clicking(tmp_path):
+    automator = BrowserAutomator.__new__(BrowserAutomator)
+    automator.headless = True
+    automator.engine = "chromium"
+    automator.page = MagicMock()
+    submit_button = MagicMock()
+    automator.navigate_and_open_form = MagicMock(return_value=True)
+    automator.fill_application_form = MagicMock(
+        return_value={
+            "platform": "greenhouse",
+            "fields_filled": ["Email"],
+            "resume_uploaded": True,
+            "cover_letter_filled": True,
+            "questions_answered": [],
+        }
+    )
+    automator.find_submit_button = MagicMock(return_value=submit_button)
+    automator.safe_screenshot = MagicMock()
+    automator._notify = MagicMock()
+    app_dir = tmp_path / "application"
+    app_dir.mkdir()
+
+    with patch("job_applier.automation.browser_automator.record_application") as record:
+        status, message = automator.run_assisted_apply(
+            app_dir=app_dir,
+            job_url="https://boards.greenhouse.io/example/jobs/1",
+            company="Example Corp",
+            job_title="Engineer",
+            non_interactive=True,
+        )
+
+    assert status == "fill_only"
+    assert "manual submission" in message.lower()
+    submit_button.click.assert_not_called()
+    record.assert_called_once()
+    assert record.call_args.kwargs["status"] == "filled_only"
+
+
 def test_detect_platform():
     automator = BrowserAutomator()
     assert (
