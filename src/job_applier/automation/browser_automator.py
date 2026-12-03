@@ -255,12 +255,30 @@ class BrowserAutomator:
                     self.page = self.context.new_page()
             else:
                 browser_type = self.playwright.chromium
+                service_display = (
+                    not self.headless
+                    and os.environ.get("JOB_APPLIER_RUNTIME_MODE", "").lower()
+                    == "service"
+                )
                 launch_args = [
                     "--disable-blink-features=AutomationControlled",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
-                    "--start-maximized",
+                    *(
+                        ["--window-size=1920,1080", "--window-position=0,0"]
+                        if service_display
+                        else ["--start-maximized"]
+                    ),
                 ]
+                viewport_options: dict[str, Any] = (
+                    {"no_viewport": True}
+                    if service_display
+                    else {
+                        "viewport": {"width": 1280, "height": 900}
+                        if not self.headless
+                        else {"width": 1920, "height": 1080}
+                    }
+                )
 
                 if self.use_persistent_profile:
                     self.profile_dir.mkdir(parents=True, exist_ok=True)
@@ -270,9 +288,7 @@ class BrowserAutomator:
                         "headless": self.headless,
                         "args": launch_args,
                         "env": sanitized_env,
-                        "viewport": {"width": 1280, "height": 900}
-                        if not self.headless
-                        else {"width": 1920, "height": 1080},
+                        **viewport_options,
                     }
                     if self.proxy:
                         kwargs["proxy"] = {"server": self.proxy}
@@ -308,9 +324,7 @@ class BrowserAutomator:
 
                     self.browser = browser_type.launch(**kwargs)
                     self.context = self.browser.new_context(
-                        viewport={"width": 1280, "height": 900}
-                        if not self.headless
-                        else {"width": 1920, "height": 1080},
+                        **viewport_options,
                         user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
                     )
                     self.page = self.context.new_page()
