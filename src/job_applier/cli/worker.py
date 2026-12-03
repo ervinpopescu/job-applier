@@ -165,6 +165,7 @@ def process_claimed_job(
     browser_engine: str = "chromium",
     custom_db_path: Path | None = None,
     stop_event: threading.Event | None = None,
+    fill_only: bool = False,
 ) -> str:
     """
     Executes the application pipeline for a claimed job with fencing, submit_intent,
@@ -320,38 +321,39 @@ def process_claimed_job(
             return "lease_lost"
 
         # Early safety check: pacing and daily limits before expensive browser launch & navigation
-        try:
-            SubmissionSafetyGuard.validate_pacing_and_daily_limits(
-                adapter_name=job.adapter, custom_db_path=custom_db_path
-            )
-        except SubmissionPacingViolationError as pacing_err:
-            print(
-                f"⏳ Pacing limit active for {job.adapter}: {pacing_err}. Rescheduling job for retry."
-            )
-            reschedule_for_safety_gate(
-                job_id=job.id,
-                worker_id=worker_id,
-                generation=job.fencing_generation,
-                retry_delay_seconds=300,
-                reason=str(pacing_err),
-                attempt_id=attempt.id,
-                custom_path=custom_db_path,
-            )
-            return "retry_wait"
-        except DailySubmissionLimitExceededError as daily_err:
-            print(
-                f"⏳ Daily limit reached for {job.adapter}: {daily_err}. Rescheduling job for retry."
-            )
-            reschedule_for_safety_gate(
-                job_id=job.id,
-                worker_id=worker_id,
-                generation=job.fencing_generation,
-                retry_delay_seconds=3600,
-                reason=str(daily_err),
-                attempt_id=attempt.id,
-                custom_path=custom_db_path,
-            )
-            return "retry_wait"
+        if not fill_only:
+            try:
+                SubmissionSafetyGuard.validate_pacing_and_daily_limits(
+                    adapter_name=job.adapter, custom_db_path=custom_db_path
+                )
+            except SubmissionPacingViolationError as pacing_err:
+                print(
+                    f"⏳ Pacing limit active for {job.adapter}: {pacing_err}. Rescheduling job for retry."
+                )
+                reschedule_for_safety_gate(
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    generation=job.fencing_generation,
+                    retry_delay_seconds=300,
+                    reason=str(pacing_err),
+                    attempt_id=attempt.id,
+                    custom_path=custom_db_path,
+                )
+                return "retry_wait"
+            except DailySubmissionLimitExceededError as daily_err:
+                print(
+                    f"⏳ Daily limit reached for {job.adapter}: {daily_err}. Rescheduling job for retry."
+                )
+                reschedule_for_safety_gate(
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    generation=job.fencing_generation,
+                    retry_delay_seconds=3600,
+                    reason=str(daily_err),
+                    attempt_id=attempt.id,
+                    custom_path=custom_db_path,
+                )
+                return "retry_wait"
 
         is_service_daemon = os.environ.get("JOB_APPLIER_RUNTIME_MODE") == "service"
         automator = BrowserAutomator(
@@ -554,15 +556,18 @@ def process_claimed_job(
             )
             return JobState.AUTH_REQUIRED.value
 
-        status, message = automator.run_autonomous_apply(
-            app_dir=app_dir,
-            job_url=app_data["job_url"],
-            company=app_data["company"],
-            job_title=app_data["title"],
-            on_submit_intent=submit_intent_gate,
-            on_submit_permit=submit_permit_gate,
-            on_verifying=verifying_gate,
-        )
+        apply_kwargs: dict[str, Any] = {
+            "app_dir": app_dir,
+            "job_url": app_data["job_url"],
+            "company": app_data["company"],
+            "job_title": app_data["title"],
+            "on_submit_intent": submit_intent_gate,
+            "on_submit_permit": submit_permit_gate,
+            "on_verifying": verifying_gate,
+        }
+        if fill_only:
+            apply_kwargs["fill_only"] = True
+        status, message = automator.run_autonomous_apply(**apply_kwargs)
 
         if heartbeat_lost() or transition_lost:
             print(f"⚠️ Lease lost before outcome reconciliation; closing job {job.id}")
@@ -676,7 +681,7 @@ def process_claimed_job(
                 "Ambiguous",
             )
         )
-        if automator and (is_challenge or ctrl.get("is_paused")):
+        if automator and (is_challenge or ctrl.get("is_paused")) and not fill_only:
             try:
                 browser_closed = (
                     _coordinate_challenge_takeover(
@@ -936,6 +941,7 @@ def run_worker_loop(
     custom_db_path: Path | None = None,
     skip_lock: bool = False,
     stop_event: threading.Event | None = None,
+    fill_only: bool = False,
 ) -> int:
     """
     Main worker loop. Runs under singleton OS lock, polls queue, and executes jobs.
@@ -1094,6 +1100,7 @@ def run_worker_loop(
                 browser_engine=browser_engine,
                 custom_db_path=custom_db_path,
                 stop_event=stop_event,
+                fill_only=fill_only,
             )
             print(f"   Outcome for Job {job.id}: {outcome}")
             jobs_processed += 1
@@ -1126,6 +1133,11 @@ def main() -> None:
         help="Browser engine",
     )
     parser.add_argument("--worker-id", type=str, default=None, help="Custom worker ID")
+    parser.add_argument(
+        "--fill-only",
+        action="store_true",
+        help="Dry-run mode: navigate, fill, upload, and validate forms without submitting",
+    )
 
     args = parser.parse_args()
     code = run_worker_loop(
@@ -1134,6 +1146,7 @@ def main() -> None:
         worker_id=args.worker_id,
         headless=not args.headed,
         browser_engine=args.browser,
+        fill_only=args.fill_only,
     )
     sys.exit(code)
 

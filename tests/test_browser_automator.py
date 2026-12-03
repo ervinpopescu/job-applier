@@ -562,3 +562,99 @@ def test_browser_automator_propagates_exceptions_and_cloudflare_challenge(
             job_title="Astronaut",
             adapter_override=mock_adapter,
         )
+
+
+def test_run_autonomous_apply_fill_only_skips_submit_and_writes_report(tmp_path):
+    """Fill-only mode fills, uploads, validates, saves report, and never submits."""
+    import json
+    from job_applier.automation.adapters.models import FillReport, ValidationError
+
+    automator = BrowserAutomator.__new__(BrowserAutomator)
+    automator.page = MagicMock()
+    automator.page.url = "https://job-boards.greenhouse.io/acme/jobs/1"
+    automator.context = MagicMock()
+    automator.context.pages = [automator.page]
+    automator.profile = MagicMock()
+    automator.question_solver = MagicMock()
+    automator.cancellation_check = None
+    automator.status_callback = None
+
+    app_dir = tmp_path / "app_gh"
+    app_dir.mkdir()
+    cv_path = app_dir / "CV_Acme_Engineer.pdf"
+    cv_path.write_bytes(b"%PDF-1.4 test")
+
+    mock_adapter = MagicMock()
+    mock_adapter.adapter_name = "greenhouse"
+    mock_adapter.adapter_version = "1.0.0"
+    mock_adapter.can_submit = True
+    mock_adapter.detect_stale_job.return_value = (False, "")
+    mock_adapter.check_auth_state.return_value = (False, "")
+    mock_adapter.detect_captcha.return_value = (False, "")
+    mock_adapter.fill_fields.return_value = FillReport(
+        platform="greenhouse",
+        adapter_version="1.0.0",
+        fields_filled=["first_name"],
+        unknown_questions=[],
+    )
+    mock_adapter.advance_step.return_value = False
+    mock_adapter.validate_form.return_value = []
+
+    on_intent = MagicMock()
+    on_permit = MagicMock()
+
+    with (
+        patch.object(automator, "navigate_and_open_form", return_value=True),
+        patch.object(automator, "safe_screenshot", return_value=True),
+        patch("job_applier.automation.browser_automator.record_application"),
+    ):
+        status, msg = automator.run_autonomous_apply(
+            app_dir=app_dir,
+            job_url="https://job-boards.greenhouse.io/acme/jobs/1",
+            company="Acme",
+            job_title="Engineer",
+            on_submit_intent=on_intent,
+            on_submit_permit=on_permit,
+            adapter_override=mock_adapter,
+            fill_only=True,
+        )
+
+    assert status == "fill_only"
+    assert "fill-only" in msg.lower()
+    mock_adapter.upload_documents.assert_called_once()
+    mock_adapter.validate_form.assert_called_once()
+    mock_adapter.submit.assert_not_called()
+    on_intent.assert_not_called()
+    on_permit.assert_not_called()
+
+    report = json.loads((app_dir / "fill_report.json").read_text(encoding="utf-8"))
+    assert report["adapter"] == "greenhouse"
+    assert report["fields_filled"] == ["first_name"]
+    assert report["cv_uploaded"] is True
+    assert report["validation_errors"] == []
+
+    # Now verify validation errors surface as 'failed' while still capturing report and never submitting
+    mock_adapter.validate_form.return_value = [
+        ValidationError(field_id="phone", message="Phone number is required")
+    ]
+    with (
+        patch.object(automator, "navigate_and_open_form", return_value=True),
+        patch.object(automator, "safe_screenshot", return_value=True),
+        patch("job_applier.automation.browser_automator.record_application"),
+    ):
+        status2, msg2 = automator.run_autonomous_apply(
+            app_dir=app_dir,
+            job_url="https://job-boards.greenhouse.io/acme/jobs/1",
+            company="Acme",
+            job_title="Engineer",
+            on_submit_intent=on_intent,
+            on_submit_permit=on_permit,
+            adapter_override=mock_adapter,
+            fill_only=True,
+        )
+
+    assert status2 == "failed"
+    assert "Phone number is required" in msg2
+    mock_adapter.submit.assert_not_called()
+    report2 = json.loads((app_dir / "fill_report.json").read_text(encoding="utf-8"))
+    assert len(report2["validation_errors"]) == 1
