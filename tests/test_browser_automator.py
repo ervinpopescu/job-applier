@@ -487,7 +487,7 @@ def test_headed_chromium_selects_wayland_when_runtime_display_is_wayland(tmp_pat
         assert "--window-size=1920,1080" in kwargs["args"]
         assert "--window-position=0,0" not in kwargs["args"]
         assert "--start-maximized" not in kwargs["args"]
-        assert kwargs["viewport"] is None
+        assert "viewport" not in kwargs
         assert kwargs["no_viewport"] is True
         automator.close()
 
