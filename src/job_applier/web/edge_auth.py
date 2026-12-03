@@ -879,8 +879,14 @@ def _filter_initialized_rfb_messages(
         elif msg_type == 6:  # ClientCutText
             if len(buffer) - offset < 8:
                 break
-            text_len = struct.unpack(">I", buffer[offset + 4 : offset + 8])[0]
-            msg_len = 8 + text_len
+            text_len = struct.unpack(">i", buffer[offset + 4 : offset + 8])[0]
+            if abs(text_len) > _MAX_RFB_BUFFER_SIZE - 8:
+                if state is not None:
+                    state.buffer = b""
+                    state.buffer_allow_input = None
+                    state.phase = "rejected"
+                return b"".join(clean_chunks)
+            msg_len = 8 + abs(text_len)
         else:
             # Unknown message types are never buffered or forwarded. Return
             # immediately for stateful connections so the rejected bytes are

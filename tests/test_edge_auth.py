@@ -1354,6 +1354,32 @@ def test_deep_rfb_message_filtering():
     assert allowed == coalesced
 
 
+def test_rfb_extended_clipboard_capabilities_do_not_block_following_frames():
+    state, filter_messages = _initialized_rfb_state()
+    clipboard_caps = b"\x06\x00\x00\x00\xff\xff\xff\xf8" + b"\x00" * 8
+    legacy_clipboard = b"\x06\x00\x00\x00\x00\x00\x00\x03abc"
+    framebuffer_request = b"\x03" + b"\x00" * 9
+    pointer_event = b"\x05" + b"\x00" * 5
+    frames = clipboard_caps + legacy_clipboard + framebuffer_request + pointer_event
+
+    assert filter_messages(frames, False, state) == framebuffer_request
+    assert state.buffer == b""
+    assert filter_messages(frames, True, state) == frames
+
+
+def test_rfb_extended_clipboard_fragment_is_dropped_across_authorization_epoch():
+    state, filter_messages = _initialized_rfb_state()
+    clipboard_caps = b"\x06\x00\x00\x00\xff\xff\xff\xf8" + b"\x00" * 8
+    framebuffer_request = b"\x03" + b"\x00" * 9
+
+    assert filter_messages(clipboard_caps[:10], False, state) == b""
+    assert (
+        filter_messages(clipboard_caps[10:] + framebuffer_request, True, state) == b""
+    )
+    assert state.buffer == b""
+    assert filter_messages(framebuffer_request, True, state) == framebuffer_request
+
+
 def test_set_encodings_rfb_length_and_fail_closed():
     # RFB SetEncodings message:
     # 1 byte msg_type (2), 1 byte padding (0), 2 bytes count (num_enc)
