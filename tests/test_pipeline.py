@@ -264,3 +264,80 @@ def test_pipeline_id_collision_coherence_between_row_and_real_queue(
     assert len(queue_rows) == 1
     assert queue_rows[0]["app_id"] == new_row["id"]
     assert queue_rows[0]["state"] == "ready"
+
+
+def test_pipeline_enforces_max_jobs_cap(tmp_path: Path, monkeypatch):
+    csv_path = tmp_path / "jobs_cap.csv"
+    pd.DataFrame(
+        [
+            {
+                "company": "Acme",
+                "title": f"Role {i}",
+                "description": "A detailed job description " * 10,
+                "job_url": f"https://jobs.example.test/acme/role-{i}",
+                "job_url_direct": "",
+                "location": "Bucharest, Romania",
+            }
+            for i in range(4)
+        ]
+    ).to_csv(csv_path, index=False)
+
+    candidate = SimpleNamespace(
+        target_roles=[],
+        target_locations=[],
+        city="Bucharest",
+        custom_ai_instructions="",
+        current_title="Platform Engineer",
+    )
+    db_path = tmp_path / "pipeline_cap.db"
+    monkeypatch.setenv("JOB_APPLIER_DB_PATH", str(db_path))
+    monkeypatch.setattr(pipeline, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr("job_applier.utils.get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        pipeline, "get_existing_applications_index", lambda project_root: ({}, {})
+    )
+    monkeypatch.setattr(pipeline, "load_candidate_profile", lambda **_: candidate)
+    monkeypatch.setattr(pipeline, "get_platforms_config", lambda: {})
+    monkeypatch.setattr(pipeline, "fetch_jobs", lambda **_: str(csv_path))
+    monkeypatch.setattr(
+        pipeline,
+        "resolve_application_url",
+        lambda **kwargs: (kwargs["job_url"], "Greenhouse"),
+    )
+    monkeypatch.setattr(pipeline, "is_job_active", lambda _: (True, "active"))
+    monkeypatch.setattr(
+        pipeline, "tailor_resume", lambda **_: ({"basics": {}}, "cover letter")
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "generate_resume",
+        lambda _data, output: Path(output).write_bytes(b"%PDF-1.4 test"),
+    )
+    monkeypatch.setattr(pipeline, "save_autofill_assets", lambda **_: None)
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _: None)
+
+    class CompatibleScope:
+        def __init__(self, **_: object):
+            pass
+
+        def is_compatible(self, _location: str, _description: str) -> tuple[bool, str]:
+            return True, "compatible"
+
+    monkeypatch.setattr(pipeline, "RegionScope", CompatibleScope)
+
+    pipeline.run_application_pipeline(
+        api_key="test-key",
+        search_terms=["Platform Engineer", "Solutions Architect"],
+        locations=["Bucharest"],
+        auto_apply=True,
+        max_jobs=2,
+    )
+
+    with get_connection(db_path) as conn:
+        app_count = conn.execute("SELECT COUNT(*) FROM applications;").fetchone()[0]
+        queue_count = conn.execute("SELECT COUNT(*) FROM automation_jobs;").fetchone()[
+            0
+        ]
+
+    assert app_count == 2
+    assert queue_count == 2

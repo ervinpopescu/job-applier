@@ -84,6 +84,7 @@ def run_application_pipeline(
     countries: list[str] | None = None,
     emea_only: bool = True,
     auto_apply: bool = False,
+    max_jobs: int | None = None,
 ) -> None:
     """
     Core pipeline service that scrapes job listings, predicts active status,
@@ -132,9 +133,12 @@ def run_application_pipeline(
 
     existing_urls, existing_roles = get_existing_applications_index(project_root)
     application_urls = _load_application_urls(project_root)
+    generated_count = 0
 
     try:
         for term in active_terms:
+            if max_jobs is not None and generated_count >= max_jobs:
+                break
             log_event(f"--- Processing jobs for: {term} ---", category="Pipeline")
             csv_path = fetch_jobs(
                 search_term=term,
@@ -161,6 +165,8 @@ def run_application_pipeline(
                 continue
 
             for index, row in df.iterrows():
+                if max_jobs is not None and generated_count >= max_jobs:
+                    break
                 company = sanitize_name(str(row.get("company", "Unknown_Company")))
                 job_title = sanitize_name(str(row.get("title", "Position")))
                 jd_text = str(row.get("description", ""))
@@ -382,6 +388,14 @@ def run_application_pipeline(
                         level="WARN",
                         category="Pipeline",
                     )
+
+                generated_count += 1
+                if max_jobs is not None and generated_count >= max_jobs:
+                    log_event(
+                        f"Reached max_jobs cap ({max_jobs}); stopping pipeline.",
+                        category="Pipeline",
+                    )
+                    break
 
                 # Avoid hitting rate limits
                 time.sleep(2)
