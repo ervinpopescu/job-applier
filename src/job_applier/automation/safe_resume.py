@@ -9,8 +9,10 @@ from job_applier.automation.network_security import validate_target_url
 from job_applier.automation.queue import (
     TAKEOVER_TRANSPORT_LOCK,
     _QUEUE_LOCK,
+    JobState,
     complete_attempt,
     get_active_job,
+    mark_job_ambiguous,
     record_event,
     set_runtime_pause,
     takeover_owner_matches,
@@ -232,10 +234,9 @@ def safe_resume_revalidate(
     confirmed_by_adapter = False
     evidence_text = ""
     adapter_name = str(active_job.get("adapter") or "generic").lower()
-    # Confirmation is intentionally URL/state based here. Playwright page
-    # inspection belongs to the owning worker thread and must not occur from a
-    # web/API or embedded orchestration thread.
-    page = None
+    # Use the owning automator page when this function runs in its thread. Web/API
+    # callers pass no automator and rely on the durable URL snapshot below.
+    page = getattr(automator, "page", None) if automator is not None else None
 
     if adapter_name != "generic":
         if page is not None:
@@ -388,6 +389,33 @@ def safe_resume_revalidate(
             "status": "success",
             "action": "marked_applied",
             "message": "Application confirmed as submitted during takeover. State updated to applied and worker resumed.",
+        }
+
+    # A recorded submit intent or post-click checkpoint cannot be safely retried
+    # without positive confirmation. Project it to the existing manual-review state.
+    submit_uncertain = (
+        active_job.get("state")
+        in {
+            JobState.SUBMIT_INTENT.value,
+            JobState.VERIFYING.value,
+        }
+        or active_job.get("checkpoint") == "submitted_awaiting_confirmation"
+    )
+    if submit_uncertain:
+        mark_job_ambiguous(
+            job_id_val,
+            "Submission confirmation was not positively verified during safe resume; manual review is required.",
+            custom_path=custom_path,
+            expected_worker_id=lease_owner_val,
+            expected_generation=fencing_gen_val,
+            checkpoint="safe_resume_submission_uncertain",
+            error_code="SAFE_RESUME_SUBMISSION_UNCERTAIN",
+            operation_key=f"safe_resume_submission_uncertain:{job_id_val}:{fencing_gen_val}",
+        )
+        return {
+            "status": "rejected",
+            "reason": "action_required",
+            "message": "Submission confirmation could not be verified; manual review is required.",
         }
 
     # 3. If revalidation passed, safely release takeover and unpause

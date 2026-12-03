@@ -1181,6 +1181,92 @@ def test_safe_resume_detects_completed_takeover_submission(tmp_path, submission_
     assert ctrl["is_paused"] is False
 
 
+def test_safe_resume_uses_adapter_confirmation_evidence(tmp_path: Path):
+    db_file = tmp_path / "greenhouse_confirmation_evidence.db"
+    init_db(db_file)
+    upsert_application(
+        app_id="app-gh-confirmation",
+        company="Greenhouse Corp",
+        title="Engineer",
+        job_url="https://boards.greenhouse.io/acme/jobs/123",
+        custom_path=db_file,
+    )
+    job = enqueue_job("app-gh-confirmation", adapter="greenhouse", custom_path=db_file)
+    claimed = claim_next_job(worker_id="worker-gh", custom_path=db_file)
+    assert claimed is not None
+    assert transition_job(
+        job.id,
+        "worker-gh",
+        claimed.fencing_generation,
+        to_state=JobState.SUBMIT_INTENT.value,
+        custom_path=db_file,
+    )
+
+    confirmation = MagicMock()
+    confirmation.count.return_value = 1
+    confirmation.first.is_visible.return_value = True
+    confirmation.first.inner_text.return_value = "Application received #123"
+    page = MagicMock()
+    page.url = "https://boards.greenhouse.io/acme/jobs/123"
+    page.locator.return_value = confirmation
+    automator = MagicMock(page=page)
+
+    with patch(
+        "job_applier.automation.safe_resume.validate_target_url",
+        return_value=(True, ""),
+    ):
+        result = safe_resume_revalidate(
+            job_id=job.id,
+            automator=automator,
+            current_url=page.url,
+            custom_path=db_file,
+        )
+
+    assert result["status"] == "success"
+    assert result["action"] == "marked_applied"
+
+
+def test_safe_resume_blocks_unconfirmed_submit_intent(tmp_path: Path):
+    db_file = tmp_path / "safe_resume_uncertain_submit.db"
+    init_db(db_file)
+    upsert_application(
+        app_id="app-uncertain-submit",
+        company="Uncertain Corp",
+        title="Engineer",
+        job_url="https://boards.greenhouse.io/acme/jobs/456",
+        custom_path=db_file,
+    )
+    job = enqueue_job("app-uncertain-submit", adapter="greenhouse", custom_path=db_file)
+    claimed = claim_next_job(worker_id="worker-uncertain", custom_path=db_file)
+    assert claimed is not None
+    assert transition_job(
+        job.id,
+        "worker-uncertain",
+        claimed.fencing_generation,
+        to_state=JobState.SUBMIT_INTENT.value,
+        custom_path=db_file,
+    )
+
+    with patch(
+        "job_applier.automation.safe_resume.validate_target_url",
+        return_value=(True, ""),
+    ):
+        result = safe_resume_revalidate(
+            job_id=job.id,
+            current_url="https://boards.greenhouse.io/acme/jobs/456",
+            custom_path=db_file,
+        )
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "action_required"
+    conn = get_connection(db_file)
+    row = conn.execute(
+        "SELECT state FROM automation_jobs WHERE id = ?;", (job.id,)
+    ).fetchone()
+    conn.close()
+    assert row["state"] == JobState.AMBIGUOUS_SUBMISSION.value
+
+
 def test_safe_resume_rejects_mismatched_domain(tmp_path):
     db_file = tmp_path / "test_resume_mismatch.db"
     init_db(db_file)
