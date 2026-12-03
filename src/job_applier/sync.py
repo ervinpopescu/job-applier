@@ -43,7 +43,8 @@ def _sha256(path: Path) -> str:
 def _safe_target(project_root: Path, member_name: str) -> Path:
     if member_name.startswith(("/", "\\")) or "\\" in member_name:
         raise ValueError(f"Unsafe archive member path: {member_name}")
-    components = member_name.split("/")
+    safe_name = member_name[:-1] if member_name.endswith("/") else member_name
+    components = safe_name.split("/")
     if any(component in {"", ".", ".."} for component in components):
         raise ValueError(f"Unsafe archive member path: {member_name}")
 

@@ -491,6 +491,23 @@ def test_sync_import_uses_configured_db_and_preserves_artifact_state(
         assert not (tmp_path / "data" / "job_applier.db").exists()
 
 
+def test_sync_import_accepts_output_directory_entry(tmp_path: Path):
+    with patch("job_applier.sync.get_project_root", return_value=tmp_path):
+        live_db = tmp_path / "data" / "job_applier.db"
+        live_db.parent.mkdir(parents=True)
+        init_db(custom_path=live_db)
+        source_db = tmp_path / "source.db"
+        init_db(custom_path=source_db)
+        bundle = tmp_path / "directory-entry.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.write(source_db, arcname="data/job_applier.db")
+            zf.writestr("output/applications/Acme_1/", b"")
+
+        report = import_bundle(bundle, custom_db_path=live_db)
+
+        assert report["status"] == "success"
+
+
 def test_sync_import_reports_malformed_database_failure(tmp_path: Path):
     bundle = tmp_path / "malformed_bundle.zip"
     with zipfile.ZipFile(bundle, "w") as zf:
@@ -521,8 +538,8 @@ def test_sync_import_rejects_output_path_traversal(tmp_path: Path):
         with zipfile.ZipFile(bundle, "w") as zf:
             zf.write(source_db, arcname="data/job_applier.db")
             zf.writestr(
-                "output/applications/../../data/job_applier.db",
-                b"must not overwrite the database",
+                "output/applications/../../data/",
+                b"must not escape the output directory",
             )
 
         report = import_bundle(bundle, custom_db_path=live_db)

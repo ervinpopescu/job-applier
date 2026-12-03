@@ -133,10 +133,11 @@ def _safe_archive_member_path(root: Path, member: str, prefix: str) -> Path:
     """Resolves an archive member below ``root`` or rejects path traversal."""
     if member.startswith(("/", "\\")) or "\\" in member:
         raise BackupOperationError(f"Unsafe archive member path: {member}")
-    components = member.split("/")
+    safe_member = member[:-1] if member.endswith("/") else member
+    components = safe_member.split("/")
     if any(component in {"", ".", ".."} for component in components):
         raise BackupOperationError(f"Unsafe archive member path: {member}")
-    relative_name = member[len(prefix) :]
+    relative_name = safe_member[len(prefix) :]
     relative_path = PurePosixPath(relative_name)
     if not relative_name or relative_path.is_absolute():
         raise BackupOperationError(f"Unsafe archive member path: {member}")

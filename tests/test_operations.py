@@ -439,6 +439,12 @@ def test_restore_uses_target_database_and_verifies_checksum(tmp_path: Path):
     assert (target_root / "data" / "job_applier.db").exists()
     assert source_db.read_bytes() == source_db_before_restore
 
+    with zipfile.ZipFile(backup_file, "a") as archive:
+        archive.writestr("output/applications/Acme_1/", b"")
+    directory_entry_restore = tmp_path / "directory-entry-restore"
+    restore_backup(backup_file, target_dir=directory_entry_restore)
+    assert (directory_entry_restore / "data" / "job_applier.db").exists()
+
     tampered = tmp_path / "tampered.zip"
     with (
         zipfile.ZipFile(backup_file) as source,
@@ -536,8 +542,8 @@ def test_restore_rejects_output_path_traversal(tmp_path: Path):
         for info in source.infolist():
             destination.writestr(info, source.read(info.filename))
         destination.writestr(
-            "output/applications/../../data/job_applier.db",
-            b"must not overwrite the database",
+            "output/applications/../../data/",
+            b"must not escape the output directory",
         )
 
     target_root = tmp_path / "output-restore"
