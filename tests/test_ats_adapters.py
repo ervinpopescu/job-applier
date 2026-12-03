@@ -907,3 +907,98 @@ def test_consent_checked_safely_without_demographic_or_liability_waivers(
     assert "background check" in unknown_text or "criminal" in unknown_text
     assert "waiver" in unknown_text or "liability" in unknown_text
     assert "photo" in unknown_text or "facial" in unknown_text
+
+
+def test_lever_skips_file_cards_and_optional_questions_and_handles_checkbox_choices(
+    page, sample_profile, tmp_path
+):
+    """Lever ignores file-upload cards and optional unknowns while checking checkbox choices."""
+    html = """<!DOCTYPE html><html><body>
+    <form>
+        <div class="application-question resume">
+            <label>Resume/CV <span class="required">*</span>
+                <input type="file" name="resume" />
+            </label>
+        </div>
+        <div class="application-question">
+            <label for="name">Full name *</label>
+            <input id="name" name="name" type="text" required />
+        </div>
+        <div class="application-question">
+            <label for="email">Email *</label>
+            <input id="email" name="email" type="email" required />
+        </div>
+        <div class="application-question">
+            <label>Optional office preference (please leave blank if remote)</label>
+            <input type="checkbox" id="opt_loc" />
+            <label for="opt_loc">Stockholm</label>
+        </div>
+        <div class="application-question custom-question">
+            <div class="text">Will you now or in the future require sponsorship for a visa? <span class="required">*</span></div>
+            <label for="visa_yes"><input id="visa_yes" type="checkbox" required /> Yes</label>
+            <label for="visa_no"><input id="visa_no" type="checkbox" required /> No</label>
+        </div>
+    </form></body></html>"""
+    f = tmp_path / "lever_spotify_shape.html"
+    f.write_text(html, encoding="utf-8")
+    page.goto(f"file://{f.resolve()}")
+
+    solver = QuestionSolver(profile=sample_profile)
+    report = LeverAdapter().fill_fields(page, sample_profile, question_solver=solver)
+
+    assert page.locator("#name").input_value() == sample_profile.full_name
+    assert page.locator("#visa_no").is_checked() is True
+    assert page.locator("#visa_yes").is_checked() is False
+    assert any("office preference" in q.lower() for q in report.unknown_questions)
+
+
+def test_greenhouse_react_combobox_scopes_aria_controls_and_skips_optional_unknowns(
+    page, sample_profile, tmp_path
+):
+    """Greenhouse fills #country, ignores hidden phone listbox options, and skips optional unknowns."""
+    html = """<!DOCTYPE html><html><body>
+    <form id="application_form">
+        <ul id="iti-0__country-listbox" style="display:none" role="listbox">
+            <li role="option">Norway +47</li>
+        </ul>
+        <div class="field">
+            <label for="first_name">First Name *</label>
+            <input id="first_name" type="text" />
+        </div>
+        <div class="field">
+            <label for="country">Country</label>
+            <input id="country" role="combobox" aria-controls="react-select-country-listbox" aria-required="false"
+                   onclick="document.getElementById('react-select-country-listbox').style.display='block'" />
+            <div id="react-select-country-listbox" role="listbox" style="display:none">
+                <div role="option" onclick="document.getElementById('country').value='Romania +40'; this.parentElement.style.display='none'">Romania +40</div>
+                <div role="option" onclick="document.getElementById('country').value='United States +1'; this.parentElement.style.display='none'">United States +1</div>
+            </div>
+        </div>
+        <div class="field">
+            <label for="question_pref">Preferred interview name</label>
+            <input id="question_pref" type="text" aria-required="false" />
+        </div>
+        <div class="field">
+            <label for="question_visa">Will you now or in the future require sponsorship for a visa? *</label>
+            <input id="question_visa" role="combobox" aria-controls="react-select-visa-listbox" aria-required="true"
+                   onclick="document.getElementById('react-select-visa-listbox').style.display='block'" />
+            <div id="react-select-visa-listbox" role="listbox" style="display:none">
+                <div role="option" onclick="document.getElementById('question_visa').value='Yes'; this.parentElement.style.display='none'">Yes</div>
+                <div role="option" onclick="document.getElementById('question_visa').value='No'; this.parentElement.style.display='none'">No</div>
+            </div>
+        </div>
+    </form></body></html>"""
+    f = tmp_path / "gh_react_shape.html"
+    f.write_text(html, encoding="utf-8")
+    page.goto(f"file://{f.resolve()}")
+
+    solver = QuestionSolver(profile=sample_profile)
+    report = GreenhouseAdapter().fill_fields(
+        page, sample_profile, question_solver=solver
+    )
+
+    assert page.locator("#country").input_value() == "Romania +40"
+    assert page.locator("#question_visa").input_value() == "No"
+    assert any(
+        "preferred interview name" in q.lower() for q in report.unknown_questions
+    )

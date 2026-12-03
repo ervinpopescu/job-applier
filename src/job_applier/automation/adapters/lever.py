@@ -27,6 +27,7 @@ from job_applier.automation.adapters.models import (
 from job_applier.automation.adapters.semantic import (
     accessible_label,
     input_is_empty,
+    is_field_required,
     is_sensitive_or_excluded_checkbox,
     is_standard_consent_checkbox,
     requires_manual_review,
@@ -302,6 +303,28 @@ class LeverAdapter(BaseATSAdapter):
                                 f"Failed to check consent '{q_text}': {ex}"
                             )
 
+                # Skip file-upload-only cards (handled by upload_documents) and standard personal fields
+                non_file_controls = q_el.locator(
+                    "input[type='text'], input[type='email'], input[type='tel'], input[type='number'], "
+                    "input[type='url'], input[type='radio'], input[type='checkbox'], input:not([type]), "
+                    "textarea, select, [role='combobox']"
+                )
+                if (
+                    q_el.locator("input[type='file']").count() > 0
+                    and non_file_controls.count() == 0
+                ):
+                    continue
+                if (
+                    q_el.locator(
+                        "input[name='name'], input[name='email'], input[name='phone'], "
+                        "input[name='location'], input[name='org'], input[name^='urls['], "
+                        "textarea[name='comments'], textarea[name='additionalInformation'], "
+                        "textarea[name='coverLetter']"
+                    ).count()
+                    > 0
+                ):
+                    continue
+
                 # Skip if already filled
                 txt = q_el.locator("input[type='text'], input:not([type]), textarea")
                 if txt.count() > 0 and not input_is_empty(txt.first):
@@ -324,6 +347,17 @@ class LeverAdapter(BaseATSAdapter):
                         )
                         if r_lbl.count() > 0:
                             options.append(r_lbl.inner_text().strip())
+
+                checkbox_el = q_el.locator("input[type='checkbox']")
+                if (
+                    select_el.count() == 0
+                    and radio_el.count() == 0
+                    and checkbox_el.count() > 0
+                ):
+                    for c in range(checkbox_el.count()):
+                        c_lbl = accessible_label(checkbox_el.nth(c))
+                        if c_lbl and c_lbl not in options:
+                            options.append(c_lbl)
 
                 if question_solver:
                     try:
@@ -350,6 +384,23 @@ class LeverAdapter(BaseATSAdapter):
                                 target = q_el.locator(f"label:has-text('{ans_value}')")
                                 if target.count() > 0:
                                     target.first.click()
+                        elif checkbox_el.count() > 0:
+                            ans_norm = " ".join(str(ans_value).strip().lower().split())
+                            checked = False
+                            for c in range(checkbox_el.count()):
+                                cb = checkbox_el.nth(c)
+                                c_lbl = " ".join(
+                                    accessible_label(cb).strip().lower().split()
+                                )
+                                if c_lbl == ans_norm or ans_norm in c_lbl:
+                                    if not cb.is_checked():
+                                        cb.check()
+                                    checked = True
+                                    break
+                            if not checked:
+                                target = q_el.locator(f"label:has-text('{ans_value}')")
+                                if target.count() > 0:
+                                    target.first.click()
                         elif txt.count() > 0:
                             txt.first.fill(str(ans_value))
 
@@ -358,26 +409,19 @@ class LeverAdapter(BaseATSAdapter):
 
                     except Exception as q_err:
                         err_name = type(q_err).__name__
-                        if (
-                            "UnknownQuestion" in err_name
-                            or "SensitiveQuestion" in err_name
+                        is_req = is_field_required(q_el)
+                        if "SensitiveQuestion" in err_name or (
+                            "UnknownQuestion" in err_name and is_req
                         ):
                             report.unknown_questions.append(q_text)
                             raise UnknownQuestionBlockedError(
                                 q_text, options=options
                             ) from q_err
+                        if "UnknownQuestion" in err_name:
+                            report.unknown_questions.append(q_text)
+                            continue
                         else:
                             report.errors.append(f"Error solving '{q_text}': {q_err}")
-                            is_req = False
-                            try:
-                                is_req = bool(
-                                    q_el.locator(
-                                        "[aria-required='true'], [required], .required, span:has-text('*')"
-                                    ).count()
-                                    > 0
-                                )
-                            except Exception:
-                                pass
                             if is_req:
                                 raise FormValidationError(
                                     [
