@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -69,6 +70,22 @@ def _recovery_root(project_root: Path) -> Path:
     return project_root / f".job_applier-recovery-{uuid.uuid4().hex}"
 
 
+def _atomic_replace(src: Path, dst: Path) -> None:
+    """Replace dst atomically, staging onto dst's filesystem on EXDEV."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        local_tmp = dst.parent / f".stage_{dst.name}_{uuid.uuid4().hex}"
+        try:
+            shutil.copy2(src, local_tmp)
+            os.replace(local_tmp, dst)
+        finally:
+            local_tmp.unlink(missing_ok=True)
+
+
 def _publish_transaction(
     staged_files: list[tuple[Path, Path]],
     recovery_root: Path,
@@ -96,8 +113,7 @@ def _publish_transaction(
                     sidecar_backups.append((sidecar, sidecar_backup))
 
         for staged, destination in staged_files:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(staged, destination)
+            _atomic_replace(staged, destination)
         for sidecar, _ in sidecar_backups:
             sidecar.unlink(missing_ok=True)
         # Commit point: every destination and its obsolete WAL sidecars are live.
@@ -106,8 +122,7 @@ def _publish_transaction(
         for destination, backup in reversed(backups):
             try:
                 if backup is not None and backup.exists():
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(backup, destination)
+                    _atomic_replace(backup, destination)
                 elif backup is None:
                     destination.unlink(missing_ok=True)
             except Exception as rollback_error:  # preserve every failure for diagnosis
@@ -115,7 +130,7 @@ def _publish_transaction(
         for sidecar, backup in reversed(sidecar_backups):
             try:
                 if backup is not None and backup.exists():
-                    os.replace(backup, sidecar)
+                    _atomic_replace(backup, sidecar)
                 elif backup is None:
                     sidecar.unlink(missing_ok=True)
             except Exception as rollback_error:
@@ -340,6 +355,7 @@ def _import_bundle_locked(
                 report["manifest"] = manifest
 
             allowed_exact = {
+                "data/applications_tracker.csv",
                 "data/candidate_profile.json",
                 "data/master_resume.json",
                 "data/processed_jobs.txt",
