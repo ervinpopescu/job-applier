@@ -26,7 +26,9 @@ from job_applier.automation.adapters.models import (
 )
 from job_applier.automation.adapters.semantic import (
     accessible_label,
+    get_combobox_options,
     input_is_empty,
+    is_field_required,
     is_sensitive_or_excluded_checkbox,
     is_standard_consent_checkbox,
     requires_manual_review,
@@ -259,6 +261,16 @@ class GreenhouseAdapter(BaseATSAdapter):
                 except Exception as ex:
                     report.errors.append(f"Failed to fill {name}: {ex}")
 
+        if profile.country:
+            country_combo = page.locator("#country[role='combobox']")
+            if country_combo.count() > 0 and country_combo.first.is_visible():
+                try:
+                    if select_semantic_option(country_combo.first, profile.country):
+                        report.fields_filled.append("Country")
+                        report.answers_provenance["Country"] = "profile"
+                except Exception as ex:
+                    report.errors.append(f"Failed to select Country: {ex}")
+
         # Fill cover letter if present
         if cover_letter:
             cl_loc = page.locator(
@@ -351,6 +363,25 @@ class GreenhouseAdapter(BaseATSAdapter):
                         if selected:
                             continue
 
+                # Skip file-upload-only fields (handled by upload_documents) and already-handled standard fields
+                non_file_controls = field_el.locator(
+                    "input[type='text'], input[type='email'], input[type='tel'], input[type='number'], "
+                    "input[type='url'], input[type='radio'], input[type='checkbox'], input:not([type]), "
+                    "textarea, select, [role='combobox']"
+                )
+                if (
+                    field_el.locator("input[type='file']").count() > 0
+                    and non_file_controls.count() == 0
+                ):
+                    continue
+                if (
+                    field_el.locator(
+                        "#first_name, #last_name, #email, #phone, #country, #cover_letter"
+                    ).count()
+                    > 0
+                ):
+                    continue
+
                 # Skip if already filled
                 text_input = field_el.locator(
                     "input[type='text'], input:not([type]), textarea"
@@ -362,7 +393,7 @@ class GreenhouseAdapter(BaseATSAdapter):
                 if text_input.count() > 0 and not input_is_empty(text_input.first):
                     continue
 
-                # Collect options for dropdown or radio
+                # Collect options for dropdown, combobox, or radio
                 options: list[str] = []
                 select_el = field_el.locator("select")
                 if select_el.count() > 0:
@@ -384,6 +415,17 @@ class GreenhouseAdapter(BaseATSAdapter):
                         )
                         if lbl.count() > 0:
                             options.append(lbl.inner_text().strip())
+
+                if (
+                    not options
+                    and select_el.count() == 0
+                    and radio_elements.count() == 0
+                    and (
+                        field_el.get_attribute("role") == "combobox"
+                        or field_el.locator("[role='combobox']").count() > 0
+                    )
+                ):
+                    options = get_combobox_options(field_el)
 
                 # Solve question safely
                 if question_solver:
@@ -421,27 +463,20 @@ class GreenhouseAdapter(BaseATSAdapter):
 
                     except Exception as q_err:
                         err_name = type(q_err).__name__
-                        if (
-                            "UnknownQuestion" in err_name
-                            or "SensitiveQuestion" in err_name
+                        is_req = is_field_required(field_el)
+                        if "SensitiveQuestion" in err_name or (
+                            "UnknownQuestion" in err_name and is_req
                         ):
                             report.unknown_questions.append(q_text)
-                            # FAIL-CLOSED: unknown questions must stop automation
+                            # FAIL-CLOSED: required or sensitive unknown questions must stop automation
                             raise UnknownQuestionBlockedError(
                                 q_text, options=options
                             ) from q_err
+                        if "UnknownQuestion" in err_name:
+                            report.unknown_questions.append(q_text)
+                            continue
                         else:
                             report.errors.append(f"Error solving '{q_text}': {q_err}")
-                            is_req = False
-                            try:
-                                is_req = bool(
-                                    field_el.locator(
-                                        "[aria-required='true'], [required], .required, span:has-text('*')"
-                                    ).count()
-                                    > 0
-                                )
-                            except Exception:
-                                pass
                             if is_req:
                                 raise FormValidationError(
                                     [

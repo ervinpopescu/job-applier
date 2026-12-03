@@ -217,6 +217,48 @@ def combobox_for(element: Any) -> Any | None:
     return None
 
 
+def combobox_options_locator(element: Any, combo: Any | None = None) -> Any:
+    """Return the scoped [role='option'] locator for an open combobox."""
+    target = combo or combobox_for(element) or element
+    body = element.locator("xpath=ancestor::body")
+    try:
+        ctrl_id = target.get_attribute("aria-controls") or target.get_attribute(
+            "aria-owns"
+        )
+        if ctrl_id:
+            scoped = body.locator(f"#{ctrl_id} [role='option']")
+            if scoped.count() > 0:
+                return scoped
+    except Exception:
+        pass
+    return body.locator("[role='option']:visible")
+
+
+def get_combobox_options(element: Any, limit: int = 300) -> list[str]:
+    """Open a custom combobox briefly and return visible option labels."""
+    combo = combobox_for(element)
+    if combo is None:
+        return []
+    try:
+        combo.click()
+        opts = combobox_options_locator(element, combo)
+        raw_texts = opts.evaluate_all(
+            "els => els.map(e => (e.innerText || '').trim()).filter(Boolean)"
+        )
+        values: list[str] = []
+        for txt in raw_texts[:limit]:
+            if txt not in values:
+                values.append(txt)
+        return values
+    except Exception:
+        return []
+    finally:
+        try:
+            combo.press("Escape")
+        except Exception:
+            pass
+
+
 def select_semantic_option(element: Any, answer: str) -> bool:
     """Select an option from native select or accessible custom combobox controls."""
     try:
@@ -229,7 +271,15 @@ def select_semantic_option(element: Any, answer: str) -> bool:
         if combo is None:
             return False
         combo.click()
-        options = element.locator("xpath=ancestor::body").locator("[role='option']")
+        options = combobox_options_locator(element, combo)
+        target_norm = " ".join(answer.strip().lower().split())
+        count = options.count()
+        for idx in range(count):
+            opt = options.nth(idx)
+            opt_norm = " ".join(opt.inner_text().strip().lower().split())
+            if opt_norm == target_norm:
+                opt.click()
+                return True
         match = options.filter(has_text=answer)
         if match.count() == 0:
             combo.press("Escape")
@@ -238,6 +288,24 @@ def select_semantic_option(element: Any, answer: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def is_field_required(element: Any) -> bool:
+    """Return True if a field or its accessible label indicates it is required."""
+    try:
+        if (
+            element.get_attribute("aria-required") == "true"
+            or element.get_attribute("required") is not None
+        ):
+            return True
+        if element.locator("[aria-required='true'], [required], .required").count() > 0:
+            return True
+        lbl = accessible_label(element)
+        if "*" in lbl or "✱" in lbl:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def input_is_empty(element: Any) -> bool:
