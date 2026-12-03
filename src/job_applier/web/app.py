@@ -439,12 +439,57 @@ def _resolve_persisted_artifact_folder(
     return None
 
 
+def _get_db_application_row(app_id: str) -> dict[str, Any] | None:
+    """Return application metadata from SQLite if present."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT id, company, title, job_url, folder_name, cv_filename
+            FROM applications
+            WHERE id = ?;
+            """,
+            (app_id,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
 def get_safe_app_folder(app_id: str) -> Path:
     """Safely resolve an existing application's persisted artifact folder."""
     resolved = _resolve_persisted_artifact_folder(app_id, reject_invalid=True)
     if resolved is None:
         raise HTTPException(status_code=404, detail="Application not found")
     return resolved[0]
+
+
+def _ensure_app_folder(app_id: str) -> Path:
+    """Resolve an application's artifact folder, creating one for DB-backed apps without artifacts."""
+    resolved = _resolve_persisted_artifact_folder(app_id, reject_invalid=True)
+    if resolved is not None:
+        return resolved[0]
+    row = _get_db_application_row(app_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Application not found")
+    folder_name = str(row.get("folder_name") or app_id).strip()
+    if (
+        not folder_name
+        or folder_name in {".", ".."}
+        or Path(folder_name).name != folder_name
+    ):
+        raise HTTPException(status_code=404, detail="Application not found")
+    base_resolved = output_apps_dir.resolve()
+    folder = (output_apps_dir / folder_name).resolve()
+    try:
+        folder.relative_to(base_resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Application not found") from exc
+    folder.mkdir(parents=True, exist_ok=True)
+    apply_here = folder / "APPLY_HERE.txt"
+    if not apply_here.exists() and row.get("job_url"):
+        apply_here.write_text(str(row["job_url"]), encoding="utf-8")
+    return folder
 
 
 def _health_response() -> JSONResponse:
@@ -752,7 +797,23 @@ def get_application(app_id: str) -> dict[str, Any]:
     """Retrieves full details and file contents for a specific application."""
     resolved = _resolve_persisted_artifact_folder(app_id, reject_invalid=True)
     if resolved is None:
-        raise HTTPException(status_code=404, detail="Application not found")
+        row = _get_db_application_row(app_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Application not found")
+        return {
+            "id": app_id,
+            "company": row.get("company") or "",
+            "title": row.get("title") or "",
+            "job_url": row.get("job_url") or "",
+            "cv_filename": "",
+            "cv_pdf_url": "",
+            "cover_letter": "",
+            "tailored_resume": {},
+            "bookmarklet": "",
+            "proof_screenshot_url": "",
+            "fail_screenshot_url": "",
+            "has_artifacts": False,
+        }
     app_folder, artifact_root = resolved
     info = parse_app_folder_info(app_folder)
 
@@ -820,7 +881,7 @@ def get_application(app_id: str) -> dict[str, Any]:
 @app.post("/api/applications/{app_id}/update-cover-letter")
 def update_cover_letter(app_id: str, body: CoverLetterUpdate) -> dict[str, str]:
     """Updates the cover letter text for an application."""
-    app_folder = get_safe_app_folder(app_id)
+    app_folder = _ensure_app_folder(app_id)
 
     cl_file = app_folder / "cover_letter.txt"
     try:
@@ -849,7 +910,7 @@ def regenerate_application_cv(app_id: str) -> dict[str, Any]:
     from job_applier.tracker import record_application
     from job_applier.utils import sanitize_name
 
-    app_folder = get_safe_app_folder(app_id)
+    app_folder = _ensure_app_folder(app_id)
     info = parse_app_folder_info(app_folder)
 
     api_key = os.environ.get("GOOGLE_API_KEY", "").strip()
