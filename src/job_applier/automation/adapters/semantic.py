@@ -192,8 +192,15 @@ def accessible_label(element: Any) -> str:
             return label.strip()
 
         label = element.evaluate(
-            """element => element.closest('.field, .application-label, .application-question, [data-qa="additional-cards"]')
-                ?.querySelector('.text, .application-label, label')?.innerText || ''"""
+            """element => {
+                const container = element.closest('.field, .application-label, .application-question, [data-qa="additional-cards"]');
+                if (!container) return '';
+                return (
+                    container.querySelector('.text, .application-label')?.innerText
+                    || container.querySelector('label')?.innerText
+                    || ''
+                );
+            }"""
         )
         if label:
             return label.strip()
