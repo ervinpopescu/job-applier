@@ -1545,5 +1545,43 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       expect(mockAnchor.setAttribute).toHaveBeenCalledWith('download', 'applications_tracker.csv');
       expect(clickSpy).toHaveBeenCalled();
     });
+
+    it('memoizes SafeResourceUrl per URL to prevent iframe reloads on change detection', () => {
+      const first = app.resolveSafeFileUrl('/api/resume/main.pdf');
+      const second = app.resolveSafeFileUrl('/api/resume/main.pdf');
+      const other = app.resolveSafeFileUrl('/files/applications/a/cv.pdf');
+      expect(second).toBe(first);
+      expect(other).not.toBe(first);
+    });
+
+    it('closes review modal, resume viewer, notifications drawer, and auth modal on Escape', () => {
+      app.selectedApp.set({
+        id: 'app-1',
+        company: 'Acme',
+        title: 'Engineer',
+        job_url: 'https://example.com',
+        cv_filename: '',
+        cv_pdf_url: '',
+        cover_letter: '',
+        tailored_resume: {},
+        bookmarklet: '',
+        proof_screenshot_url: '',
+        fail_screenshot_url: '',
+      });
+      app.onEscapeKey();
+      expect(app.selectedApp()).toBeNull();
+
+      app.resumeModalOpen.set(true);
+      app.onEscapeKey();
+      expect(app.resumeModalOpen()).toBe(false);
+
+      app.authModalOpen.set(true);
+      app.onEscapeKey();
+      expect(app.authModalOpen()).toBe(false);
+
+      app.notificationsDrawerOpen.set(true);
+      app.onEscapeKey();
+      expect(app.notificationsDrawerOpen()).toBe(false);
+    });
   });
 });

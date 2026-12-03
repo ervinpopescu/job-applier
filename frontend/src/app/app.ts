@@ -170,6 +170,7 @@ export class App implements OnInit, OnDestroy {
 
   // Responsive overflow menu
   moreActionsOpen = signal(false);
+  private safeFileUrlCache = new Map<string, SafeResourceUrl>();
 
   // Per-application durable automation history. Event messages are sanitized by the API;
   // the UI renders only plain text fields and never interprets event details as HTML.
@@ -1008,7 +1009,12 @@ export class App implements OnInit, OnDestroy {
   }
 
   resolveSafeFileUrl(url: string | null | undefined): SafeResourceUrl {
-    return this.sanitizer.bypassSecurityTrustResourceUrl(this.resolveFileUrl(url));
+    const resolved = this.resolveFileUrl(url);
+    const cached = this.safeFileUrlCache.get(resolved);
+    if (cached) return cached;
+    const safe = this.sanitizer.bypassSecurityTrustResourceUrl(resolved);
+    this.safeFileUrlCache.set(resolved, safe);
+    return safe;
   }
 
   showToast(message: string, type: 'success' | 'error' | 'info' | 'warning' = 'success') {
@@ -1440,6 +1446,34 @@ export class App implements OnInit, OnDestroy {
   onEscapeKey() {
     if (this.vncModalOpen()) {
       this.closeTakeoverModal();
+      return;
+    }
+    if (this.resolveModalOpen()) {
+      this.closeResolveModal();
+      return;
+    }
+    if (this.notifSettingsModalOpen()) {
+      this.closeNotifSettingsModal();
+      return;
+    }
+    if (this.diagModalOpen()) {
+      this.diagModalOpen.set(false);
+      return;
+    }
+    if (this.authModalOpen()) {
+      this.authModalOpen.set(false);
+      return;
+    }
+    if (this.resumeModalOpen()) {
+      this.closeResumeViewer();
+      return;
+    }
+    if (this.selectedApp()) {
+      this.closeReviewModal();
+      return;
+    }
+    if (this.notificationsDrawerOpen()) {
+      this.closeNotificationsDrawer();
       return;
     }
     if (this.moreActionsOpen()) {
