@@ -887,6 +887,16 @@ def _filter_initialized_rfb_messages(
                     state.phase = "rejected"
                 return b"".join(clean_chunks)
             msg_len = 8 + abs(text_len)
+        elif msg_type == 255:  # QEMU ExtendedKeyEvent (subtype 0 only)
+            if len(buffer) - offset < 2:
+                break
+            if buffer[offset + 1] != 0:
+                if state is not None:
+                    state.buffer = b""
+                    state.buffer_allow_input = None
+                    state.phase = "rejected"
+                return b"".join(clean_chunks)
+            msg_len = 12
         else:
             # Unknown message types are never buffered or forwarded. Return
             # immediately for stateful connections so the rejected bytes are
@@ -899,7 +909,18 @@ def _filter_initialized_rfb_messages(
 
         if len(buffer) - offset < msg_len:
             break
-        if allow_input or msg_type not in (4, 5, 6):
+        if msg_type == 255 and struct.unpack(">H", buffer[offset + 2 : offset + 4])[
+            0
+        ] not in (
+            0,
+            1,
+        ):
+            if state is not None:
+                state.buffer = b""
+                state.buffer_allow_input = None
+                state.phase = "rejected"
+            return b"".join(clean_chunks)
+        if allow_input or msg_type not in (4, 5, 6, 255):
             clean_chunks.append(buffer[offset : offset + msg_len])
         offset += msg_len
 
@@ -924,6 +945,36 @@ def viewer_input_authorized(
     return takeover_active and bool(takeover_owner) and takeover_owner == viewer_owner
 
 
+class _UnixRfbTunnel:
+    """Minimal byte-stream adapter matching the websocket relay's send/iteration API."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.reader: asyncio.StreamReader | None = None
+        self.writer: asyncio.StreamWriter | None = None
+
+    async def __aenter__(self) -> _UnixRfbTunnel:
+        self.reader, self.writer = await asyncio.open_unix_connection(self.path)
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        if self.writer:
+            self.writer.close()
+            await self.writer.wait_closed()
+
+    async def send(self, data: bytes | str) -> None:
+        if not self.writer:
+            raise RuntimeError("RFB Unix socket is not connected")
+        self.writer.write(data.encode() if isinstance(data, str) else data)
+        await self.writer.drain()
+
+    async def __aiter__(self):
+        if not self.reader:
+            return
+        while data := await self.reader.read(65536):
+            yield data
+
+
 async def handle_viewer_websocket(
     websocket: WebSocket,
     config: EdgeAuthConfig,
@@ -936,6 +987,7 @@ async def handle_viewer_websocket(
     """
     import websockets
 
+    rfb_socket = os.getenv("RUNTIME_RFB_SOCKET")
     if upstream_url is None:
         upstream_url = os.getenv("RUNTIME_WEBSOCKIFY_URL", "ws://runtime:6080")
 
@@ -1026,13 +1078,18 @@ async def handle_viewer_websocket(
     # 5. Connect to Upstream runtime:6080 and Pump Frames
     rfb_state = RfbReadOnlyState()
     try:
-        async with websockets.connect(
-            upstream_url,
-            subprotocols=cast(Any, ["binary"]),  # type: ignore[arg-type]
-            open_timeout=5.0,
-            ping_interval=20,
-            ping_timeout=20,
-        ) as upstream_ws:
+        upstream = (
+            _UnixRfbTunnel(rfb_socket)
+            if rfb_socket
+            else websockets.connect(
+                upstream_url,
+                subprotocols=cast(Any, ["binary"]),  # type: ignore[arg-type]
+                open_timeout=5.0,
+                ping_interval=20,
+                ping_timeout=20,
+            )
+        )
+        async with upstream as upstream_ws:
 
             async def client_to_upstream() -> None:
                 from job_applier.automation.queue import (

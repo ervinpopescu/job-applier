@@ -20,6 +20,8 @@ ENV PYTHONUNBUFFERED=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     x11vnc \
+    sway \
+    wayvnc \
     websockify \
     novnc \
     net-tools \
@@ -44,8 +46,8 @@ RUN uv sync --frozen --no-dev \
     && chmod 0755 /usr/local/bin/job-applier-entrypoint \
     && groupadd --gid 10001 job-applier \
     && useradd --uid 10001 --gid job-applier --home-dir /app --no-create-home --shell /usr/sbin/nologin job-applier \
-    && mkdir -p /app/data /app/output/applications /app/output/applied /app/.browser_profile /app/.browser_profile_firefox \
-    && chown -R job-applier:job-applier /app/data /app/output /app/.browser_profile /app/.browser_profile_firefox
+    && mkdir -p /app/data /app/output/applications /app/output/applied /app/.browser_profile /app/.browser_profile_firefox /run/job-applier-viewer \
+    && chown -R job-applier:job-applier /app/data /app/output /app/.browser_profile /app/.browser_profile_firefox /run/job-applier-viewer
 
 USER job-applier
 EXPOSE 8000

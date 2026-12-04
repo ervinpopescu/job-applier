@@ -38,9 +38,7 @@ class RuntimeDaemon:
     Supervises the autonomous runtime container environment:
     - Singleton worker OS lock
     - Exclusive profile ownership lock
-    - Xvfb virtual display
-    - x11vnc loopback authenticated viewer transport
-    - websockify WebSocket-to-VNC bridge
+    - Xvfb/x11vnc/websockify or headless Sway/wayvnc display stack
     - Enforceable outbound security proxy
     - Automation worker loop
     """
@@ -57,8 +55,13 @@ class RuntimeDaemon:
         novnc_dir: Path | str | None = None,
         custom_db_path: Path | None = None,
         worker_shutdown_timeout: float = 10.0,
+        display_backend: str | None = None,
     ):
         self.display = display
+        self.display_backend = (
+            display_backend
+            or os.environ.get("JOB_APPLIER_DISPLAY_BACKEND", "x11").strip().lower()
+        )
         self.vnc_port = vnc_port
         self.websockify_port = websockify_port
         self.proxy_port = proxy_port
@@ -78,6 +81,10 @@ class RuntimeDaemon:
         self.outbound_proxy = OutboundSecurityProxy(port=self.proxy_port)
 
         self.xvfb_proc: subprocess.Popen[Any] | None = None
+        self.sway_proc: subprocess.Popen[Any] | None = None
+        self.wayvnc_proc: subprocess.Popen[Any] | None = None
+        self.wayland_runtime_dir: Path | None = None
+        self.rfb_socket: Path | None = None
         self.wallpaper_proc: subprocess.Popen[Any] | None = None
         self.vnc_proc: subprocess.Popen[Any] | None = None
         self.vnc_password_file: Path | None = None
@@ -88,9 +95,15 @@ class RuntimeDaemon:
         self._worker_thread: threading.Thread | None = None
 
     def start_display_subsystem(self) -> None:
-        """Starts Xvfb, authenticated x11vnc, and websockify if on Linux."""
+        """Starts the selected supervised virtual display and viewer transport."""
         if not is_linux():
             return
+        if self.display_backend == "wayland":
+            self._start_wayland_display_subsystem()
+            return
+        if self.display_backend != "x11":
+            raise RuntimeError(f"Unsupported display backend: {self.display_backend}")
+        os.environ.pop("WAYLAND_DISPLAY", None)
 
         if all(
             proc is not None and proc.poll() is None
@@ -229,6 +242,94 @@ class RuntimeDaemon:
                     print(f"Notice: Failed starting websockify: {e}")
             else:
                 print("Notice: websockify binary not found.")
+
+    def _start_wayland_display_subsystem(self) -> None:
+        """Start headless Sway and wayvnc on an isolated, private Unix socket."""
+        if (
+            self.sway_proc
+            and self.sway_proc.poll() is None
+            and self.wayvnc_proc
+            and self.wayvnc_proc.poll() is None
+        ):
+            return
+        if not shutil.which("sway") or not shutil.which("wayvnc"):
+            raise RuntimeError("sway and wayvnc are required for the Wayland runtime")
+
+        runtime_dir = Path(
+            os.environ.get("XDG_RUNTIME_DIR", "/tmp/job-applier-runtime")
+        )
+        runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(runtime_dir, 0o700)
+        viewer_dir = Path(
+            os.environ.get("RUNTIME_VIEWER_SOCKET_DIR", "/run/job-applier-viewer")
+        )
+        viewer_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(viewer_dir, 0o700)
+        socket_path = viewer_dir / "rfb.sock"
+        socket_path.unlink(missing_ok=True)
+        self.wayland_runtime_dir = runtime_dir
+        self.rfb_socket = socket_path
+        wayland_name = os.environ.get("WAYLAND_DISPLAY", "wayland-1")
+        sway_config = runtime_dir / "sway.conf"
+        sway_config.write_text(
+            "xwayland disable\noutput * resolution 1920x1080\n", encoding="utf-8"
+        )
+        display_env = dict(os.environ)
+        display_env.update(
+            {
+                "XDG_RUNTIME_DIR": str(runtime_dir),
+                "WAYLAND_DISPLAY": wayland_name,
+                "WLR_BACKENDS": "headless",
+                "WLR_RENDERER": "pixman",
+                "WLR_LIBINPUT_NO_DEVICES": "1",
+                "WLR_NO_HARDWARE_CURSORS": "1",
+                "WLR_RENDERER_ALLOW_SOFTWARE": "1",
+            }
+        )
+        self.sway_proc = subprocess.Popen(
+            ["sway", "-c", str(sway_config)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=display_env,
+            start_new_session=True,
+        )
+        wayland_socket = runtime_dir / wayland_name
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.sway_proc.poll() is not None:
+                raise RuntimeError("Sway exited before its Wayland socket became ready")
+            if wayland_socket.exists():
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("Sway Wayland socket did not become ready")
+
+        self.wayvnc_proc = subprocess.Popen(
+            ["wayvnc", "-u", str(socket_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=display_env,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.wayvnc_proc.poll() is not None:
+                raise RuntimeError("wayvnc exited before its RFB socket became ready")
+            if socket_path.exists():
+                os.chmod(socket_path, 0o660)
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("wayvnc RFB Unix socket did not become ready")
+
+        os.environ.update(
+            {
+                "XDG_RUNTIME_DIR": str(runtime_dir),
+                "WAYLAND_DISPLAY": wayland_name,
+            }
+        )
+        print("🖥️ Headless Wayland display ready at 1920x1080 (Xwayland disabled)")
+        print("🔒 wayvnc RFB is available only through the private Unix socket")
 
     def _reconcile_inflight_worker(self, worker_id: str) -> list[str]:
         """Fence and reconcile jobs left owned if a worker cannot stop in time."""
@@ -409,6 +510,8 @@ class RuntimeDaemon:
 
         for proc_name, proc in [
             ("wallpaper", self.wallpaper_proc),
+            ("wayvnc", self.wayvnc_proc),
+            ("sway", self.sway_proc),
             ("websockify", self.websockify_proc),
             ("x11vnc", self.vnc_proc),
             ("Xvfb", self.xvfb_proc),
@@ -433,8 +536,12 @@ class RuntimeDaemon:
         except Exception:
             pass
 
+        if self.rfb_socket:
+            self.rfb_socket.unlink(missing_ok=True)
         cleanup_vnc_password_file(self.vnc_password_file)
         self.vnc_password_file = None
+        if self.wayland_runtime_dir:
+            (self.wayland_runtime_dir / "sway.conf").unlink(missing_ok=True)
         print("👋 Runtime daemon terminated cleanly.")
 
     def run(self) -> int:
@@ -458,7 +565,12 @@ class RuntimeDaemon:
             return 1
 
         # 3. Start display subsystem
-        self.start_display_subsystem()
+        try:
+            self.start_display_subsystem()
+        except Exception as exc:
+            print(f"❌ Failed starting display subsystem: {exc}")
+            self.shutdown()
+            return 1
 
         # 4. Start outbound security proxy
         try:
@@ -505,6 +617,8 @@ class RuntimeDaemon:
                         worker_id=self._worker_id,
                         custom_db_path=self.custom_db_path,
                         stop_event=self._worker_stop_event,
+                        fill_only=os.environ.get("JOB_APPLIER_FILL_ONLY", "").lower()
+                        == "true",
                     )
                 )
             except BaseException as exc:

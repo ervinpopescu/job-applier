@@ -5,7 +5,9 @@ services:
     volumes: !override
       - "${DEV_DATA_DIR:-./dev-data}:/app/data"
       - "${DEV_OUTPUT_DIR:-./dev-output}:/app/output"
+      - job-applier-viewer:/run/job-applier-viewer
     environment:
+      CF_ACCESS_AUD: ${DEV_CF_ACCESS_AUD:-}
       PUBLIC_ORIGIN: ${DEV_PUBLIC_ORIGIN:-https://dev-aslan.archnet.lol}
       ALLOWED_HOSTS: ${DEV_ALLOWED_HOSTS:-dev-aslan.archnet.lol,localhost,127.0.0.1,web,gateway}
 
@@ -14,10 +16,13 @@ services:
       - "${GATEWAY_DEV_BIND_ADDRESS:-127.0.0.1}:${GATEWAY_DEV_PORT:-8090}:80"
 
   runtime:
+    environment:
+      JOB_APPLIER_FILL_ONLY: "true"
     volumes: !override
       - "${DEV_DATA_DIR:-./dev-data}:/app/data"
       - "${DEV_OUTPUT_DIR:-./dev-output}:/app/output"
       - job-applier-browser-profile:/app/.browser_profile
+      - job-applier-viewer:/run/job-applier-viewer
 
   cloudflared:
     profiles:

@@ -255,8 +255,13 @@ class BrowserAutomator:
                     self.page = self.context.new_page()
             else:
                 browser_type = self.playwright.chromium
+                headed_wayland = (
+                    not self.headless
+                    and os.environ.get("JOB_APPLIER_DISPLAY_BACKEND") == "wayland"
+                )
                 service_display = (
                     not self.headless
+                    and not headed_wayland
                     and os.environ.get("JOB_APPLIER_RUNTIME_MODE", "").lower()
                     == "service"
                 )
@@ -270,9 +275,14 @@ class BrowserAutomator:
                         else ["--start-maximized"]
                     ),
                 ]
+                if headed_wayland:
+                    launch_args.remove("--start-maximized")
+                    launch_args.extend(
+                        ["--ozone-platform=wayland", "--window-size=1920,1080"]
+                    )
                 viewport_options: dict[str, Any] = (
                     {"no_viewport": True}
-                    if service_display
+                    if service_display or headed_wayland
                     else {
                         "viewport": {"width": 1280, "height": 900}
                         if not self.headless

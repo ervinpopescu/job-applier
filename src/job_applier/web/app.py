@@ -564,6 +564,15 @@ def get_vnc_credentials(request: Request) -> JSONResponse:
         )
         if not is_loopback and not trusted_gateway:
             raise HTTPException(status_code=404, detail="VNC credentials unavailable")
+    if os.environ.get("RUNTIME_RFB_SOCKET"):
+        return JSONResponse(
+            {"password": ""},
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
     try:
         password = load_vnc_password()
     except RuntimeError as exc:

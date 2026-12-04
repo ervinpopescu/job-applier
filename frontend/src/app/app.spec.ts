@@ -734,10 +734,9 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       expect(url).not.toMatch(/[?&](token|path|resize|reconnect)=/);
     });
 
-    it('selects mobile pan and supports explicit fit mode with honest labels', () => {
-      vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true }));
+    it('defaults to Fit Overview and supports explicit Touch Navigate mode', () => {
       app.openTakeoverModal();
-      expect(app.vncMode()).toBe('pan');
+      expect(app.vncMode()).toBe('fit');
       (app as any).rfb = mockRfb;
       app.setVncMode('pan');
       expect(mockRfb.scaleViewport).toBe(false);
