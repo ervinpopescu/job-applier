@@ -617,6 +617,8 @@ class RuntimeDaemon:
                         worker_id=self._worker_id,
                         custom_db_path=self.custom_db_path,
                         stop_event=self._worker_stop_event,
+                        fill_only=os.environ.get("JOB_APPLIER_FILL_ONLY", "").lower()
+                        == "true",
                     )
                 )
             except BaseException as exc:

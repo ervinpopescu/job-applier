@@ -16,6 +16,8 @@ services:
       - "${GATEWAY_DEV_BIND_ADDRESS:-127.0.0.1}:${GATEWAY_DEV_PORT:-8090}:80"
 
   runtime:
+    environment:
+      JOB_APPLIER_FILL_ONLY: "true"
     volumes: !override
       - "${DEV_DATA_DIR:-./dev-data}:/app/data"
       - "${DEV_OUTPUT_DIR:-./dev-output}:/app/output"

@@ -2648,14 +2648,17 @@ def test_runtime_shutdown_preserves_ambiguous_submission(tmp_path: Path):
     assert row["error_code"] == "RUNTIME_SHUTDOWN"
 
 
-def test_runtime_daemon_runs_sync_worker_outside_main_thread():
+def test_runtime_daemon_runs_sync_worker_outside_main_thread(monkeypatch):
     from job_applier.cli.runtime_daemon import RuntimeDaemon
 
+    monkeypatch.setenv("JOB_APPLIER_FILL_ONLY", "true")
     daemon = RuntimeDaemon()
     worker_threads: list[threading.Thread] = []
+    worker_options = []
 
     def fake_worker(**kwargs):
         worker_threads.append(threading.current_thread())
+        worker_options.append(kwargs)
         return 7
 
     with (
@@ -2672,6 +2675,7 @@ def test_runtime_daemon_runs_sync_worker_outside_main_thread():
 
     assert worker_threads
     assert worker_threads[0] is not threading.main_thread()
+    assert worker_options[0]["fill_only"] is True
 
 
 def test_runtime_ipc_and_active_job_challenge_states(tmp_path: Path):
