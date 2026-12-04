@@ -25,6 +25,12 @@ the gateway internally. Those service-network bindings and container-internal
 wildcard listeners are not host exposure. The `cloudflared` connector is
 outbound-only and `ntfy` remains an application service behind Caddy.
 
+The `job-applier-dev` Compose project uses a separate `compose.dev.yaml` overlay:
+`https://dev-aslan.archnet.lol/job-applier/` routes to loopback `127.0.0.1:8002`,
+with isolated `dev-data` and `dev-output` mounts and the dev `CF_ACCESS_AUD`.
+The overlay disables its `cloudflared` service so it cannot start a second
+tunnel. Never run the submission `worker` against live targets in dev.
+
 ## Handoff and rollback order
 
 For a change that affects both application behavior and host routing:
