@@ -301,6 +301,11 @@ def test_development_compose_isolated_from_production() -> None:
     }
     assert "cloudflared" not in services
     assert "dev-aslan.archnet.lol" in services["web"]["environment"]["ALLOWED_HOSTS"]
+    assert (
+        services["web"]["environment"]["PUBLIC_ORIGIN"]
+        == "https://dev-aslan.archnet.lol"
+    )
+    assert services["ntfy"]["environment"]["NTFY_BASE_URL"] == "http://ntfy:80"
     for service_name in ("web", "runtime"):
         mounts = services[service_name]["volumes"]
         targets = {mount["target"]: mount["source"] for mount in mounts}
