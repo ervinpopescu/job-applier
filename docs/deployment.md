@@ -72,8 +72,8 @@ docker compose exec -T web sh -c 'cat > /app/data/master_resume.json' < master_r
 
 The `job-applier-dev` overlay serves <https://dev-aslan.archnet.lol/job-applier/>
 through the loopback web publication at `127.0.0.1:8002`. It uses separate
-`dev-data` and `dev-output` directories and the dev Cloudflare Access audience
-(`CF_ACCESS_AUD` must be supplied for that environment). It does not run
+`dev-data` and `dev-output` directories and its own Cloudflare Access audience
+(`DEV_CF_ACCESS_AUD`, not the production `CF_ACCESS_AUD`). It does not run
 `cloudflared`; the existing tunnel is not duplicated. Use `just services-dev-config`
 to render the overlay, and `just services-dev-up` / `just services-dev-down` to
 manage it. Never run the submission `worker` against live targets in dev.

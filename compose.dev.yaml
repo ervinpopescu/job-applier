@@ -7,6 +7,7 @@ services:
       - "${DEV_OUTPUT_DIR:-./dev-output}:/app/output"
       - job-applier-viewer:/run/job-applier-viewer
     environment:
+      CF_ACCESS_AUD: ${DEV_CF_ACCESS_AUD:-}
       PUBLIC_ORIGIN: ${DEV_PUBLIC_ORIGIN:-https://dev-aslan.archnet.lol}
       ALLOWED_HOSTS: ${DEV_ALLOWED_HOSTS:-dev-aslan.archnet.lol,localhost,127.0.0.1,web,gateway}
 
