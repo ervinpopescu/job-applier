@@ -53,6 +53,18 @@ build-ui:
 services-up *args:
     {{compose}} up -d {{args}}
 
+# Start the isolated development Compose stack
+services-dev-up *args:
+    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev up -d {{args}}
+
+# Stop the isolated development Compose stack
+services-dev-down *args:
+    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev down
+
+# Render the isolated development Compose configuration without starting services
+services-dev-config:
+    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev config
+
 # Stop Docker Compose services (--volumes, --remove-orphans)
 [arg('args', pattern='|web|gateway|runtime|cloudflared|ntfy|--volumes|-v|--remove-orphans|--rmi')]
 services-down *args:

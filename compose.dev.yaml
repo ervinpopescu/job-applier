@@ -1,0 +1,28 @@
+services:
+  web:
+    ports: !override
+      - "${JOB_APPLIER_DEV_BIND_ADDRESS:-127.0.0.1}:${JOB_APPLIER_DEV_PORT:-8002}:8000"
+    volumes: !override
+      - "${DEV_DATA_DIR:-./dev-data}:/app/data"
+      - "${DEV_OUTPUT_DIR:-./dev-output}:/app/output"
+    environment:
+      PUBLIC_ORIGIN: ${DEV_PUBLIC_ORIGIN:-https://dev-aslan.archnet.lol}
+      ALLOWED_HOSTS: ${DEV_ALLOWED_HOSTS:-dev-aslan.archnet.lol,localhost,127.0.0.1,web,gateway}
+
+  gateway:
+    ports: !override
+      - "${GATEWAY_DEV_BIND_ADDRESS:-127.0.0.1}:${GATEWAY_DEV_PORT:-8090}:80"
+
+  runtime:
+    volumes: !override
+      - "${DEV_DATA_DIR:-./dev-data}:/app/data"
+      - "${DEV_OUTPUT_DIR:-./dev-output}:/app/output"
+      - job-applier-browser-profile:/app/.browser_profile
+
+  cloudflared:
+    profiles:
+      - prod-only
+
+  ntfy:
+    environment:
+      NTFY_BASE_URL: ${NTFY_DEV_BASE_URL:-http://ntfy:80}

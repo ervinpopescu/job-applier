@@ -77,25 +77,22 @@ def _require_compose_cli(env: dict[str, str]) -> str:
 
 def _render_compose_services(
     *,
-    compose_path: Path | None = None,
+    compose_path: Path | tuple[Path, ...] | None = None,
     compose_yaml: str | None = None,
     env_overrides: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     env = _sanitized_compose_env(env_overrides)
     docker_bin = _require_compose_cli(env)
-    target = str(compose_path) if compose_path is not None else "-"
+    compose_files = compose_path if isinstance(compose_path, tuple) else (compose_path,)
+    command = [docker_bin, "compose"]
+    for path in compose_files:
+        if path is not None:
+            command.extend(("-f", str(path)))
+    if compose_path is None:
+        command.extend(("-f", "-"))
+    command.extend(("--env-file", os.devnull, "config", "--format", "json"))
     result = subprocess.run(
-        [
-            docker_bin,
-            "compose",
-            "-f",
-            target,
-            "--env-file",
-            os.devnull,
-            "config",
-            "--format",
-            "json",
-        ],
+        command,
         env=env,
         input=compose_yaml,
         capture_output=True,
@@ -284,6 +281,38 @@ def test_compose_publication_contract_handles_normalized_formats_and_mutations(
     else:
         with pytest.raises(AssertionError):
             _assert_loopback_publication_contract(publications, expected)
+
+
+def test_development_compose_isolated_from_production() -> None:
+    """Render the dev overlay without a daemon and enforce its isolation contract."""
+    services = _render_compose_services(
+        compose_path=(
+            PROJECT_ROOT / "compose.yaml",
+            PROJECT_ROOT / "compose.dev.yaml",
+        )
+    )
+
+    publications = _service_publications(services)
+    assert publications == {
+        "gateway": [("127.0.0.1", "8090", 80, "tcp")],
+        "web": [("127.0.0.1", "8002", 8000, "tcp")],
+        "runtime": [],
+        "ntfy": [],
+    }
+    assert "cloudflared" not in services
+    assert "dev-aslan.archnet.lol" in services["web"]["environment"]["ALLOWED_HOSTS"]
+    assert (
+        services["web"]["environment"]["PUBLIC_ORIGIN"]
+        == "https://dev-aslan.archnet.lol"
+    )
+    assert services["ntfy"]["environment"]["NTFY_BASE_URL"] == "http://ntfy:80"
+    for service_name in ("web", "runtime"):
+        mounts = services[service_name]["volumes"]
+        targets = {mount["target"]: mount["source"] for mount in mounts}
+        assert targets["/app/data"].endswith("/dev-data")
+        assert targets["/app/output"].endswith("/dev-output")
+        assert not targets["/app/data"].endswith("/data")
+        assert not targets["/app/output"].endswith("/output")
 
 
 def test_ntfy_defaults_to_deny_all_and_worker_uses_token_auth() -> None:
