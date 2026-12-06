@@ -61,6 +61,7 @@ archive contents.
 
 ## Intentional divergences
 
+- Rust service mode refuses an explicit `CF_ACCESS_ENABLED=false` unless the operator also sets the break-glass `JOB_APPLIER_ALLOW_INSECURE_NO_ACCESS=true`, and logs an error when that insecure override is used. Python currently permits explicitly disabling Access in service mode; Rust is intentionally fail-closed here. An unset Access setting defaults to enabled in both service implementations.
 - Rust fill-only is an Offline Fill Preview, unlike Python's live form fill: the live page remains read-only and receives no candidate data or CV, and a sanitized snapshot is filled in an isolated offline browser page. Only the offline screenshot and structured field proposal report are written to application artifacts; the operator completes the real application manually or through the existing assistant snippet/bookmarklet. The job result is `filled_only` and records `offline_preview_ready`.
 - The Rust worker requires HTTPS and a proxy for live navigation. Provider redirect grants require a parsed supported ATS host and route; other originals retain exact-origin access. The offline preview page has JavaScript denied by CSP and intercepts all requests for failure. This can block ATS pages that load third-party resources.
 - `/api/auth/login` and `/api/automation/takeover/reopen-auth` return `503 Service Unavailable` until they can launch and confirm a browser through the protected runtime; the web container must not spawn local Chromium.

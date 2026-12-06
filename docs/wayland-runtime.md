@@ -4,22 +4,25 @@ The Compose runtime uses headed Chromium on an unprivileged headless Sway compos
 (1920x1080, Xwayland disabled, wlroots pixman renderer, no host input devices). The
 runtime supervises Wayland and wayvnc; wayvnc exposes unauthenticated RFB only on
 `/run/job-applier-viewer/rfb.sock`. That directory is a private named volume mounted
-only into `runtime` and `web`, both running as UID/GID 10001. The web service
-forwards RFB bytes through its authenticated viewer WebSocket and continues to apply
-the existing Access identity, origin, viewer lifetime, takeover lease, and RFB input
-filter checks. No VNC or WebSocket listener is published by the runtime.
+only into `runtime` and `web`, both running as UID/GID 10001. The web service serves
+the noVNC assets and forwards RFB bytes through its authenticated viewer WebSocket,
+continuing to apply the existing Access identity, origin, viewer lifetime, takeover
+lease, and RFB input filter checks. Caddy keeps the existing forward-auth gate and
+routes `/browser/*` to web without stripping the path. No VNC or WebSocket listener
+is published by the runtime.
 
-`JOB_APPLIER_DISPLAY_BACKEND=wayland` is the Compose default. To roll back to the
-existing Xvfb/x11vnc/websockify backend, set both values in the Compose environment:
+`JOB_APPLIER_DISPLAY_BACKEND=wayland` is the Compose default. The runtime healthcheck
+completes an RFB handshake with the shared socket; the web service's loopback-only
+internal health endpoint verifies the noVNC HTML/JS assets and configured socket path.
+Neither probe bypasses the authentication middleware or Caddy gate. End-to-end viewer
+access through Caddy must be verified with an authenticated browser session (for example,
+a HAR check). The web upstream accepts only Wayland's private Unix socket.
 
-```sh
-JOB_APPLIER_DISPLAY_BACKEND=x11
-RUNTIME_RFB_SOCKET=
-```
-
-The X backend still requires `VNC_PASSWORD`; local/standalone execution remains
-unchanged. Do not mount the viewer socket volume into other services or publish its
-RFB transport.
+X11 is intentionally disabled: selecting `JOB_APPLIER_DISPLAY_BACKEND=x11` fails
+runtime startup until websockify's upstream is private to the authenticated viewer
+relay. The prior websockify listener was reachable by peers on the shared Compose
+network, bypassing relay session-expiry, takeover, and input checks. Do not re-enable
+X11 or mount the viewer socket volume into other services or publish its RFB transport.
 
 ## Isolated preview evidence
 

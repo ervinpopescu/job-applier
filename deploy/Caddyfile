@@ -40,7 +40,7 @@
 	}
 
 	# Forward-auth gate for protected browser viewer HTTP & WebSocket upgrades
-	handle_path /browser* {
+	handle /browser* {
 		header Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' wss://jobs.archnet.lol wss://aslan.archnet.lol; frame-src 'self'; worker-src 'self' blob:; form-action 'self'; frame-ancestors 'self'"
 
 		forward_auth web:8000 {
@@ -59,12 +59,12 @@
 			header_up X-Real-IP {remote_host}
 		}
 
-		# Static viewer assets route to runtime:6080
+		# The web service serves noVNC assets for Wayland and X11.
 		@static_viewer {
 			not header_regexp ws Upgrade (?i)\bwebsocket\b
 		}
-		reverse_proxy @static_viewer runtime:6080 {
-			header_up Host {upstream_hostport}
+		reverse_proxy @static_viewer web:8000 {
+			header_up Host {host}
 			header_up X-Real-IP {remote_host}
 			header_up -Upgrade
 			header_up -Connection
