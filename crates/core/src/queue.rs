@@ -1,0 +1,1639 @@
+#![allow(clippy::too_many_arguments)]
+
+use crate::db::{get_connection, init_db, DbError};
+use crate::utils::{now_local_str, now_utc_str};
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
+
+pub static QUEUE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TAKEOVER_TRANSPORT_LOCK: TakeoverTransportLock = TakeoverTransportLock::new();
+
+pub fn queue_lock() -> &'static Mutex<()> {
+    QUEUE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn takeover_lock() -> &'static TakeoverTransportLock {
+    &TAKEOVER_TRANSPORT_LOCK
+}
+
+/// A process-wide fence whose guard may span an async transport write.
+pub struct TakeoverTransportLock(AtomicBool);
+
+#[derive(Debug)]
+pub struct TakeoverLockError;
+
+impl TakeoverTransportLock {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    pub fn lock(&self) -> Result<TakeoverTransportGuard<'_>, TakeoverLockError> {
+        loop {
+            if let Some(guard) = self.try_lock()? {
+                return Ok(guard);
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    pub fn try_lock(&self) -> Result<Option<TakeoverTransportGuard<'_>>, TakeoverLockError> {
+        if self
+            .0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Ok(Some(TakeoverTransportGuard(self)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+pub struct TakeoverTransportGuard<'a>(&'a TakeoverTransportLock);
+
+impl Drop for TakeoverTransportGuard<'_> {
+    fn drop(&mut self) {
+        self.0 .0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeControl {
+    pub is_paused: bool,
+    pub is_stopped: bool,
+    pub manual_takeover_owner: Option<String>,
+    pub manual_takeover_expires_at: Option<String>,
+    pub is_waiting_for_code: bool,
+    pub pending_verification_code: Option<String>,
+    pub browser_active: bool,
+    pub browser_url: String,
+    pub browser_page_text: String,
+    pub browser_is_closed: bool,
+    pub browser_updated_at: Option<String>,
+    pub browser_job_id: Option<String>,
+    pub browser_session_generation: Option<i64>,
+    pub browser_shutdown_generation: Option<i64>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationJob {
+    pub id: String,
+    pub app_id: String,
+    pub adapter: String,
+    pub adapter_version: String,
+    pub state: String,
+    pub priority: i64,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<String>,
+    pub fencing_generation: i64,
+    pub checkpoint: Option<String>,
+    pub attempt_count: i64,
+    pub max_retries: i64,
+    pub next_retry_at: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub is_cancelled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationRecord {
+    pub id: i64,
+    pub notification_id: String,
+    pub job_id: Option<String>,
+    pub app_id: Option<String>,
+    pub event_id: Option<i64>,
+    pub category: String,
+    pub severity: String,
+    pub title: String,
+    pub message: String,
+    pub url: Option<String>,
+    pub details_json: Option<String>,
+    pub acknowledged: bool,
+    pub acknowledged_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterControl {
+    pub adapter_name: String,
+    pub is_enabled: bool,
+    pub confirmed_canary_count: i64,
+    pub min_interval_seconds: i64,
+    pub max_daily_submissions: i64,
+    pub last_submission_at: Option<String>,
+    pub updated_at: String,
+}
+
+pub fn get_runtime_control(custom_path: Option<&Path>) -> Result<RuntimeControl, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let row = conn.query_row(
+        "SELECT is_paused, is_stopped, manual_takeover_owner, manual_takeover_expires_at,
+                is_waiting_for_code, pending_verification_code, browser_active,
+                COALESCE(browser_url, ''), COALESCE(browser_page_text, ''),
+                browser_is_closed, browser_updated_at, browser_job_id,
+                browser_session_generation, browser_shutdown_generation, updated_at
+         FROM runtime_control WHERE id = 1;",
+        [],
+        |r| {
+            Ok(RuntimeControl {
+                is_paused: r.get::<_, i64>(0)? != 0,
+                is_stopped: r.get::<_, i64>(1)? != 0,
+                manual_takeover_owner: r.get(2)?,
+                manual_takeover_expires_at: r.get(3)?,
+                is_waiting_for_code: r.get::<_, i64>(4)? != 0,
+                pending_verification_code: r.get(5)?,
+                browser_active: r.get::<_, i64>(6)? != 0,
+                browser_url: r.get(7)?,
+                browser_page_text: r.get(8)?,
+                browser_is_closed: r.get::<_, i64>(9)? != 0,
+                browser_updated_at: r.get(10)?,
+                browser_job_id: r.get(11)?,
+                browser_session_generation: r.get(12)?,
+                browser_shutdown_generation: r.get(13)?,
+                updated_at: r.get(14)?,
+            })
+        },
+    )?;
+    Ok(row)
+}
+
+pub fn worker_runtime_paused(custom_path: Option<&Path>) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    Ok(conn.query_row(
+        "SELECT is_paused != 0 OR is_stopped != 0 OR
+                (manual_takeover_owner IS NOT NULL AND manual_takeover_expires_at > datetime('now'))
+         FROM runtime_control WHERE id = 1;",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub fn worker_quiescence_acknowledged(custom_path: Option<&Path>) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    Ok(conn.query_row(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM automation_jobs j
+            WHERE j.state IN ('claimed', 'navigating', 'filling', 'validating')
+              AND NOT EXISTS (
+                  SELECT 1 FROM runtime_control rc WHERE rc.id = 1
+                    AND rc.browser_job_id = j.id
+                    AND rc.browser_session_generation = j.fencing_generation
+                    AND (rc.browser_is_closed = 1 OR EXISTS (
+                        SELECT 1 FROM worker_quiescence_acks a
+                        WHERE a.job_id = rc.browser_job_id
+                          AND a.generation = rc.browser_session_generation
+                          AND a.worker_session_id = rc.browser_worker_session_id
+                          AND a.pause_request_id = rc.pause_request_id
+                          AND rc.pause_request_id IS NOT NULL AND rc.is_paused = 1
+                    ))
+              )
+         ) AND CASE WHEN browser_is_closed = 1 THEN 1 ELSE EXISTS (
+            SELECT 1 FROM worker_quiescence_acks a
+            WHERE a.job_id = runtime_control.browser_job_id
+              AND a.generation = runtime_control.browser_session_generation
+              AND a.worker_session_id = runtime_control.browser_worker_session_id
+              AND a.pause_request_id = runtime_control.pause_request_id
+              AND runtime_control.pause_request_id IS NOT NULL
+              AND runtime_control.is_paused = 1
+         ) END
+         FROM runtime_control WHERE id = 1;",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub fn publish_worker_browser_snapshot(
+    job_id: &str,
+    worker_id: &str,
+    generation: i64,
+    url: &str,
+    title: &str,
+    quiesced: bool,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let updated = tx.execute(
+        "UPDATE runtime_control
+         SET browser_active = 1, browser_is_closed = 0, browser_url = ?1,
+             browser_page_text = ?2, browser_updated_at = datetime('now'),
+             browser_job_id = ?3, browser_session_generation = ?4,
+             browser_worker_session_id = ?5, updated_at = datetime('now')
+         WHERE id = 1 AND (?6 = 0 OR is_paused = 1) AND (
+             EXISTS (
+                 SELECT 1 FROM automation_jobs j WHERE j.id = ?3 AND j.lease_owner = ?5
+                   AND j.fencing_generation = ?4 AND j.is_cancelled = 0
+                   AND datetime(j.lease_expires_at) > datetime('now')
+             ) OR (?6 = 1 AND is_paused = 1 AND browser_job_id = ?3
+                   AND browser_session_generation = ?4 AND browser_worker_session_id = ?5)
+         );",
+        params![url, title, job_id, generation, worker_id, quiesced as i64],
+    )?;
+    if updated == 1 && quiesced {
+        tx.execute(
+            "INSERT OR IGNORE INTO worker_quiescence_acks (
+                job_id, generation, worker_session_id, pause_request_id, acknowledged_at
+             ) SELECT ?1, ?2, ?3, pause_request_id, datetime('now')
+               FROM runtime_control WHERE id = 1 AND is_paused = 1
+                 AND browser_job_id = ?1 AND browser_session_generation = ?2
+                 AND browser_worker_session_id = ?3 AND pause_request_id IS NOT NULL;",
+            params![job_id, generation, worker_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+pub fn clear_worker_browser_snapshot(
+    job_id: &str,
+    generation: i64,
+    custom_path: Option<&Path>,
+) -> Result<(), DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    conn.execute(
+        "UPDATE runtime_control
+         SET browser_active = 0, browser_is_closed = 1, browser_url = '', browser_page_text = '',
+             browser_updated_at = datetime('now'), browser_job_id = ?1,
+             browser_session_generation = ?2, updated_at = datetime('now')
+         WHERE id = 1 AND browser_job_id = ?1 AND browser_session_generation = ?2;",
+        params![job_id, generation],
+    )?;
+    Ok(())
+}
+
+pub fn renew_quiesced_job(
+    job_id: &str,
+    worker_id: &str,
+    generation: i64,
+    lease_seconds: i64,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let updated = conn.execute(
+        "UPDATE automation_jobs
+         SET lease_expires_at = datetime('now', printf('%+d seconds', ?1)),
+             updated_at = datetime('now')
+         WHERE id = ?2 AND lease_owner = ?3 AND fencing_generation = ?4
+           AND is_cancelled = 0 AND datetime(lease_expires_at) > datetime('now')
+           AND EXISTS (SELECT 1 FROM runtime_control WHERE id = 1 AND is_paused = 1 AND is_stopped = 0);",
+        params![lease_seconds, job_id, worker_id, generation],
+    )?;
+    Ok(updated == 1)
+}
+
+pub fn set_runtime_pause(paused: bool, custom_path: Option<&Path>) -> Result<(), DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let pause_request_id = paused.then(|| Uuid::new_v4().to_string());
+    conn.execute(
+        "UPDATE runtime_control
+         SET is_paused = ?1, pause_request_id = ?2, updated_at = ?3 WHERE id = 1;",
+        params![
+            if paused { 1 } else { 0 },
+            pause_request_id,
+            now_local_str()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn claim_takeover(
+    owner: &str,
+    ttl_seconds: i64,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    if !(1..=300).contains(&ttl_seconds) {
+        return Err(DbError::Coordination(
+            "takeover TTL must be between 1 and 300 seconds".into(),
+        ));
+    }
+    init_db(custom_path)?;
+    let _guard = takeover_lock().lock().unwrap();
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let expires = (Utc::now() + Duration::seconds(ttl_seconds))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let updated = tx.execute(
+        "UPDATE runtime_control
+         SET manual_takeover_owner = ?1, manual_takeover_expires_at = ?2, is_paused = 1,
+             pause_request_id = ?3, updated_at = ?4
+         WHERE id = 1
+           AND (manual_takeover_owner IS NULL
+                OR manual_takeover_expires_at IS NULL
+                OR datetime(manual_takeover_expires_at) IS NULL
+                OR datetime(manual_takeover_expires_at) <= datetime('now')
+                OR manual_takeover_owner = ?1);",
+        params![owner, expires, Uuid::new_v4().to_string(), now_local_str()],
+    )?;
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+pub fn renew_takeover(
+    owner: &str,
+    ttl_seconds: i64,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    if !(1..=300).contains(&ttl_seconds) {
+        return Err(DbError::Coordination(
+            "takeover TTL must be between 1 and 300 seconds".into(),
+        ));
+    }
+    init_db(custom_path)?;
+    let _guard = takeover_lock().lock().unwrap();
+    let conn = get_connection(custom_path)?;
+    let now_utc = now_utc_str();
+    let expires = (Utc::now() + Duration::seconds(ttl_seconds))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let updated = conn.execute(
+        "UPDATE runtime_control
+         SET manual_takeover_expires_at = ?1, updated_at = ?2
+         WHERE id = 1 AND manual_takeover_owner = ?3 AND manual_takeover_expires_at > ?4;",
+        params![expires, now_local_str(), owner, now_utc],
+    )?;
+    Ok(updated > 0)
+}
+
+pub fn release_takeover(owner: Option<&str>, custom_path: Option<&Path>) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let _guard = takeover_lock().lock().unwrap();
+    let conn = get_connection(custom_path)?;
+    let updated = if let Some(o) = owner {
+        conn.execute(
+            "UPDATE runtime_control
+             SET manual_takeover_owner = NULL, manual_takeover_expires_at = NULL, updated_at = ?1
+             WHERE id = 1 AND manual_takeover_owner = ?2;",
+            params![now_local_str(), o],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE runtime_control
+             SET manual_takeover_owner = NULL, manual_takeover_expires_at = NULL, updated_at = ?1
+             WHERE id = 1;",
+            params![now_local_str()],
+        )?
+    };
+    Ok(updated > 0)
+}
+
+pub fn record_event_on_conn(
+    conn: &Connection,
+    job_id: Option<&str>,
+    app_id: Option<&str>,
+    event_type: &str,
+    level: &str,
+    step: &str,
+    message: &str,
+    details: Option<&Value>,
+) -> Result<i64, DbError> {
+    let details_json = details.map(|d| d.to_string());
+    conn.execute(
+        "INSERT INTO automation_events (
+            job_id, app_id, event_type, level, step, message, details_json, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+        params![
+            job_id,
+            app_id,
+            event_type,
+            level,
+            step,
+            message,
+            details_json,
+            now_local_str()
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn record_event(
+    job_id: Option<&str>,
+    app_id: Option<&str>,
+    event_type: &str,
+    level: &str,
+    step: &str,
+    message: &str,
+    details: Option<&Value>,
+    custom_path: Option<&Path>,
+) -> Result<i64, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    record_event_on_conn(
+        &conn, job_id, app_id, event_type, level, step, message, details,
+    )
+}
+
+pub fn enqueue_notification_on_conn(
+    conn: &Connection,
+    category: &str,
+    title: &str,
+    message: &str,
+    urgency: &str,
+    severity: &str,
+    job_id: Option<&str>,
+    app_id: Option<&str>,
+    url: Option<&str>,
+    payload: Option<&Value>,
+) -> Result<String, DbError> {
+    let notif_id = Uuid::new_v4().to_string();
+    let now = now_local_str();
+    let payload_str = payload.map(|p| p.to_string());
+
+    conn.execute(
+        "INSERT INTO notifications (
+            notification_id, job_id, app_id, category, severity, title, message, url, details_json, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+        params![notif_id, job_id, app_id, category, severity, title, message, url, payload_str, now],
+    )?;
+
+    conn.execute(
+        "INSERT INTO notification_outbox (
+            id, status, category, urgency, title, message, url, payload_json, created_at
+        ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+        params![
+            notif_id,
+            category,
+            urgency,
+            title,
+            message,
+            url,
+            payload_str,
+            now
+        ],
+    )?;
+
+    Ok(notif_id)
+}
+
+pub fn enqueue_notification(
+    category: &str,
+    title: &str,
+    message: &str,
+    urgency: &str,
+    severity: &str,
+    job_id: Option<&str>,
+    app_id: Option<&str>,
+    url: Option<&str>,
+    payload: Option<&Value>,
+    custom_path: Option<&Path>,
+) -> Result<String, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    enqueue_notification_on_conn(
+        &conn, category, title, message, urgency, severity, job_id, app_id, url, payload,
+    )
+}
+
+pub fn list_notifications(
+    only_unacked: bool,
+    limit: i64,
+    custom_path: Option<&Path>,
+) -> Result<Vec<NotificationRecord>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let sql = if only_unacked {
+        "SELECT id, notification_id, job_id, app_id, event_id, category, severity, title, message, url, details_json, acknowledged, acknowledged_at, created_at
+         FROM notifications WHERE acknowledged = 0 ORDER BY id DESC LIMIT ?1;"
+    } else {
+        "SELECT id, notification_id, job_id, app_id, event_id, category, severity, title, message, url, details_json, acknowledged, acknowledged_at, created_at
+         FROM notifications ORDER BY id DESC LIMIT ?1;"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            Ok(NotificationRecord {
+                id: r.get(0)?,
+                notification_id: r.get(1)?,
+                job_id: r.get(2)?,
+                app_id: r.get(3)?,
+                event_id: r.get(4)?,
+                category: r.get(5)?,
+                severity: r.get(6)?,
+                title: r.get(7)?,
+                message: r.get(8)?,
+                url: r.get(9)?,
+                details_json: r.get(10)?,
+                acknowledged: r.get::<_, i64>(11)? != 0,
+                acknowledged_at: r.get(12)?,
+                created_at: r.get(13)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_notifications_after(
+    after: Option<&str>,
+    only_unacked: bool,
+    limit: i64,
+    custom_path: Option<&Path>,
+) -> Result<Vec<NotificationRecord>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let after_id = match after {
+        Some(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => value.parse().ok(),
+        Some(value) => conn
+            .query_row(
+                "SELECT id FROM notifications WHERE notification_id = ?1;",
+                [value],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let mut statement = conn.prepare(
+        "SELECT id, notification_id, job_id, app_id, event_id, category, severity, title, message, url, details_json, acknowledged, acknowledged_at, created_at
+         FROM notifications
+         WHERE (?1 IS NULL OR id > ?1) AND (?2 = 0 OR acknowledged = 0)
+         ORDER BY CASE WHEN ?1 IS NULL THEN -id ELSE id END
+         LIMIT ?3;",
+    )?;
+    let rows = statement
+        .query_map(params![after_id, only_unacked as i64, limit], |row| {
+            Ok(NotificationRecord {
+                id: row.get(0)?,
+                notification_id: row.get(1)?,
+                job_id: row.get(2)?,
+                app_id: row.get(3)?,
+                event_id: row.get(4)?,
+                category: row.get(5)?,
+                severity: row.get(6)?,
+                title: row.get(7)?,
+                message: row.get(8)?,
+                url: row.get(9)?,
+                details_json: row.get(10)?,
+                acknowledged: row.get::<_, i64>(11)? != 0,
+                acknowledged_at: row.get(12)?,
+                created_at: row.get(13)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn ack_notification(
+    notification_id: &str,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let n = conn.execute(
+        "UPDATE notifications SET acknowledged = 1, acknowledged_at = ?1 WHERE notification_id = ?2;",
+        params![now_local_str(), notification_id],
+    )?;
+    Ok(n > 0)
+}
+
+pub fn ack_all_notifications(custom_path: Option<&Path>) -> Result<usize, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let n = conn.execute(
+        "UPDATE notifications SET acknowledged = 1, acknowledged_at = ?1 WHERE acknowledged = 0;",
+        params![now_local_str()],
+    )?;
+    Ok(n)
+}
+
+pub fn delete_notification(
+    notification_id: &str,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let n = conn.execute(
+        "DELETE FROM notifications WHERE notification_id = ?1;",
+        params![notification_id],
+    )?;
+    Ok(n > 0)
+}
+
+pub fn clear_notifications(custom_path: Option<&Path>) -> Result<usize, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let n = conn.execute("DELETE FROM notifications;", [])?;
+    Ok(n)
+}
+
+pub fn enqueue_job(
+    app_id: &str,
+    adapter: &str,
+    priority: i64,
+    custom_path: Option<&Path>,
+) -> Result<String, DbError> {
+    init_db(custom_path)?;
+    let _guard = queue_lock().lock().unwrap();
+    let conn = get_connection(custom_path)?;
+    let job_id = Uuid::new_v4().to_string();
+    let now = now_local_str();
+    conn.execute(
+        "INSERT INTO automation_jobs (
+            id, app_id, adapter, state, priority, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, 'ready', ?4, ?5, ?6);",
+        params![job_id, app_id, adapter, priority, now, now],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO automation_job_status (job_id, app_id, state, step, updated_at)
+         VALUES (?1, ?2, 'ready', 'queued', ?3);",
+        params![job_id, app_id, now],
+    )?;
+    Ok(job_id)
+}
+
+fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationJob> {
+    Ok(AutomationJob {
+        id: r.get("id")?,
+        app_id: r.get("app_id")?,
+        adapter: r.get("adapter")?,
+        adapter_version: r.get("adapter_version")?,
+        state: r.get("state")?,
+        priority: r.get("priority")?,
+        lease_owner: r.get("lease_owner")?,
+        lease_expires_at: r.get("lease_expires_at")?,
+        fencing_generation: r.get("fencing_generation")?,
+        checkpoint: r.get("checkpoint")?,
+        attempt_count: r.get("attempt_count")?,
+        max_retries: r.get("max_retries")?,
+        next_retry_at: r.get("next_retry_at")?,
+        error_code: r.get("error_code")?,
+        error_message: r.get("error_message")?,
+        is_cancelled: r.get::<_, i64>("is_cancelled")? != 0,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+pub fn claim_next_job(
+    worker_id: &str,
+    lease_seconds: i64,
+    custom_path: Option<&Path>,
+) -> Result<Option<AutomationJob>, DbError> {
+    init_db(custom_path)?;
+    let _guard = queue_lock().lock().unwrap();
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let (paused, stopped, takeover_active): (i64, i64, i64) = tx.query_row(
+        "SELECT is_paused, is_stopped,
+                CASE WHEN manual_takeover_owner IS NOT NULL
+                          AND manual_takeover_expires_at > datetime('now') THEN 1 ELSE 0 END
+         FROM runtime_control WHERE id = 1;",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if paused != 0 || stopped != 0 || takeover_active != 0 {
+        return Ok(None);
+    }
+
+    let now_str = now_utc_str();
+    let retry_now_str = now_local_str();
+    let expires_str = (Utc::now() + Duration::seconds(lease_seconds))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    let candidate: Option<String> = tx
+        .query_row(
+            "SELECT j.id FROM automation_jobs j
+             JOIN applications a ON a.id = j.app_id
+             WHERE j.is_cancelled = 0
+               AND LOWER(a.status) NOT IN ('dismissed', 'applied', 'skipped')
+               AND (
+                   j.state = 'ready'
+                   OR (j.state = 'retry_wait' AND (j.next_retry_at IS NULL OR j.next_retry_at <= ?2))
+                   OR (j.state IN ('claimed','navigating','filling','validating')
+                       AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at <= ?1)
+               )
+             ORDER BY j.priority DESC, j.created_at ASC
+             LIMIT 1;",
+            params![now_str, retry_now_str],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let Some(job_id) = candidate else {
+        return Ok(None);
+    };
+
+    tx.execute(
+        "UPDATE automation_jobs
+         SET state = 'claimed',
+             lease_owner = ?1,
+             lease_expires_at = ?2,
+             fencing_generation = fencing_generation + 1,
+             attempt_count = attempt_count + 1,
+             updated_at = ?3
+         WHERE id = ?4;",
+        params![worker_id, expires_str, now_str, job_id],
+    )?;
+
+    let job = tx.query_row(
+        "SELECT * FROM automation_jobs WHERE id = ?1;",
+        params![job_id],
+        row_to_job,
+    )?;
+
+    tx.execute(
+        "UPDATE automation_job_status
+         SET state = 'claimed', worker_id = ?1, lease_generation = ?2, updated_at = ?3
+         WHERE job_id = ?4;",
+        params![worker_id, job.fencing_generation, now_str, job.id],
+    )?;
+
+    tx.commit()?;
+    Ok(Some(job))
+}
+
+pub fn heartbeat_job(
+    job_id: &str,
+    worker_id: &str,
+    generation: i64,
+    lease_seconds: i64,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let updated = conn.execute(
+        "UPDATE automation_jobs
+         SET lease_expires_at = datetime('now', printf('%+d seconds', ?1)),
+             updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now')
+         WHERE id = ?2 AND lease_owner = ?3 AND fencing_generation = ?4
+           AND state IN ('claimed', 'navigating', 'filling', 'validating')
+           AND is_cancelled = 0 AND datetime(lease_expires_at) > datetime('now')
+           AND EXISTS (SELECT 1 FROM runtime_control WHERE id = 1 AND is_stopped = 0
+             AND is_paused = 0 AND NOT (manual_takeover_owner IS NOT NULL
+               AND manual_takeover_expires_at > datetime('now')));",
+        params![lease_seconds, job_id, worker_id, generation],
+    )?;
+    Ok(updated > 0)
+}
+
+pub fn browser_job_active_on_connection(conn: &Connection) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM runtime_control WHERE id = 1 AND browser_is_closed = 0
+               AND browser_job_id IS NOT NULL
+             UNION ALL
+             SELECT 1 FROM automation_jobs WHERE is_cancelled = 0
+               AND state IN ('claimed', 'navigating', 'filling', 'validating', 'submit_intent',
+                             'verifying', 'auth_required', 'mfa_required', 'captcha_required',
+                             'unknown_question', 'ambiguous_submission')
+               AND lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL
+               AND datetime(lease_expires_at) > datetime('now')
+         );",
+        [],
+        |row| row.get::<_, i64>(0).map(|value| value != 0),
+    )?)
+}
+
+pub fn browser_job_active(custom_path: Option<&Path>) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    browser_job_active_on_connection(&conn)
+}
+
+pub fn transition_job_state(
+    job_id: &str,
+    new_state: &str,
+    worker_id: Option<&str>,
+    expected_generation: Option<i64>,
+    checkpoint: Option<&str>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_utc_str();
+    let updated = if new_state == "cancelled" && worker_id.is_none() {
+        tx.execute(
+            "UPDATE automation_jobs
+             SET state = 'cancelled', is_cancelled = 1,
+                 fencing_generation = fencing_generation + 1,
+                 lease_owner = NULL, lease_expires_at = NULL,
+                 checkpoint = COALESCE(?1, checkpoint),
+                 error_code = COALESCE(?2, error_code),
+                 error_message = COALESCE(?3, error_message), updated_at = ?4
+             WHERE id = ?5 AND is_cancelled = 0;",
+            params![checkpoint, error_code, error_message, now, job_id],
+        )?
+    } else if let (Some(w), Some(g)) = (worker_id, expected_generation) {
+        tx.execute(
+            "UPDATE automation_jobs
+             SET state = ?1, checkpoint = COALESCE(?2, checkpoint),
+                 error_code = COALESCE(?3, error_code),
+                 error_message = COALESCE(?4, error_message),
+                 updated_at = ?5
+             WHERE id = ?6 AND lease_owner = ?7 AND fencing_generation = ?8
+               AND state IN ('claimed', 'navigating', 'filling', 'validating')
+               AND is_cancelled = 0 AND datetime(lease_expires_at) > datetime('now');",
+            params![
+                new_state,
+                checkpoint,
+                error_code,
+                error_message,
+                now,
+                job_id,
+                w,
+                g
+            ],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE automation_jobs
+             SET state = ?1, checkpoint = COALESCE(?2, checkpoint),
+                 error_code = COALESCE(?3, error_code),
+                 error_message = COALESCE(?4, error_message),
+                 updated_at = ?5
+             WHERE id = ?6;",
+            params![
+                new_state,
+                checkpoint,
+                error_code,
+                error_message,
+                now,
+                job_id
+            ],
+        )?
+    };
+    if updated > 0 {
+        tx.execute(
+            "UPDATE automation_job_status SET state = ?1, step = COALESCE(?2, step), updated_at = ?3 WHERE job_id = ?4;",
+            params![new_state, checkpoint, now, job_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(updated > 0)
+}
+
+pub fn complete_worker_job(
+    job_id: &str,
+    app_id: &str,
+    worker_id: &str,
+    generation: i64,
+    new_state: &str,
+    checkpoint: &str,
+    application_status: Option<&str>,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_utc_str();
+    let updated = tx.execute(
+        "UPDATE automation_jobs SET state = ?1, checkpoint = ?2, updated_at = ?3
+         WHERE id = ?4 AND app_id = ?5 AND lease_owner = ?6 AND fencing_generation = ?7
+           AND state IN ('claimed', 'navigating', 'filling', 'validating')
+           AND is_cancelled = 0 AND datetime(lease_expires_at) > datetime('now');",
+        params![new_state, checkpoint, now, job_id, app_id, worker_id, generation],
+    )?;
+    if updated == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE automation_job_status SET state = ?1, step = ?2, updated_at = ?3 WHERE job_id = ?4;",
+        params![new_state, checkpoint, now, job_id],
+    )?;
+    if let Some(status) = application_status {
+        tx.execute(
+            "UPDATE applications SET status = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![status, now, app_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn resolve_job(
+    job_id: &str,
+    resolution_type: &str,
+    answer_value: &str,
+    question_key: &str,
+    approved_scope: &str,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, String, String, i64)> = tx
+        .query_row(
+            "SELECT id, app_id, state, fencing_generation FROM automation_jobs
+             WHERE id = ?1 OR app_id = ?1 ORDER BY created_at DESC LIMIT 1;",
+            [job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((actual_id, app_id, previous_state, generation)) = row else {
+        return Ok(false);
+    };
+    if !matches!(
+        previous_state.as_str(),
+        "auth_required"
+            | "mfa_required"
+            | "captcha_required"
+            | "unknown_question"
+            | "site_changed"
+            | "ambiguous_submission"
+            | "skipped"
+    ) {
+        return Ok(false);
+    }
+    let now = now_local_str();
+    let updated = tx.execute(
+        "UPDATE automation_jobs SET state = 'ready', is_cancelled = 0, lease_owner = NULL,
+             lease_expires_at = NULL, fencing_generation = fencing_generation + 1,
+             error_code = NULL, error_message = NULL, next_retry_at = NULL, updated_at = ?1
+         WHERE id = ?2 AND state = ?3 AND fencing_generation = ?4;",
+        params![now, actual_id, previous_state, generation],
+    )?;
+    if updated != 1 {
+        return Ok(false);
+    }
+    if resolution_type == "answer" {
+        let answer_id = format!("ans_{}", Uuid::new_v4().simple());
+        tx.execute(
+            "INSERT INTO approved_answers (
+                 id, question_key, answer_value, provenance, sensitivity_class, scope,
+                 approval_status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'manual_approval', 'standard', ?4, 'approved', ?5, ?5)
+             ON CONFLICT(question_key, scope) DO UPDATE SET
+                 answer_value = excluded.answer_value, revision = approved_answers.revision + 1,
+                 updated_at = excluded.updated_at;",
+            params![
+                answer_id,
+                question_key.trim().to_lowercase(),
+                answer_value.trim(),
+                approved_scope,
+                now
+            ],
+        )?;
+    }
+    tx.execute(
+        "UPDATE automation_job_status SET state = 'ready', step = 'resolved', updated_at = ?1 WHERE job_id = ?2;",
+        params![now, actual_id],
+    )?;
+    if matches!(
+        previous_state.as_str(),
+        "ambiguous_submission" | "failed" | "skipped"
+    ) {
+        tx.execute(
+            "UPDATE applications SET status = 'pending', updated_at = ?1
+             WHERE id = ?2 AND status IN ('ambiguous', 'failed', 'skipped');",
+            params![now, app_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn operator_transition_job_state(
+    job_id: &str,
+    new_state: &str,
+    checkpoint: Option<&str>,
+    application_status: Option<&str>,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let app_id: Option<String> = tx
+        .query_row(
+            "SELECT app_id FROM automation_jobs WHERE id = ?1;",
+            [job_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(app_id) = app_id else {
+        return Ok(false);
+    };
+    let now = now_local_str();
+    let updated = tx.execute(
+        "UPDATE automation_jobs
+         SET state = ?1, lease_owner = NULL, lease_expires_at = NULL,
+             fencing_generation = fencing_generation + 1,
+             checkpoint = COALESCE(?2, checkpoint), updated_at = ?3
+         WHERE id = ?4 AND is_cancelled = 0;",
+        params![new_state, checkpoint, now, job_id],
+    )?;
+    if updated == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE automation_job_status
+         SET state = ?1, step = COALESCE(?2, step), updated_at = ?3
+         WHERE job_id = ?4;",
+        params![new_state, checkpoint, now, job_id],
+    )?;
+    if let Some(status) = application_status {
+        tx.execute(
+            "UPDATE applications SET status = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![status, now, app_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn dismiss_application(app_id: &str, custom_path: Option<&Path>) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_local_str();
+    let updated = tx.execute(
+        "UPDATE applications
+         SET status = 'dismissed',
+             notes = CASE WHEN notes = '' THEN 'Dismissed from Web Dashboard'
+                          ELSE notes || ' | Dismissed from Web Dashboard' END,
+             updated_at = ?1
+         WHERE id = ?2;",
+        params![now, app_id],
+    )?;
+    if updated == 0 {
+        return Ok(false);
+    }
+    let job_ids = {
+        let mut statement = tx.prepare(
+            "SELECT id FROM automation_jobs WHERE app_id = ?1 AND is_cancelled = 0
+             AND (lease_owner IS NOT NULL OR state IN (
+                 'ready', 'retry_wait', 'claimed', 'navigating', 'filling', 'validating',
+                 'submit_intent', 'verifying', 'auth_required', 'mfa_required',
+                 'captcha_required', 'unknown_question', 'site_changed', 'ambiguous_submission'
+             ));",
+        )?;
+        let rows = statement.query_map([app_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for id in job_ids {
+        tx.execute(
+            "UPDATE automation_jobs
+             SET state = 'cancelled', is_cancelled = 1,
+                 fencing_generation = fencing_generation + 1,
+                 lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1
+             WHERE id = ?2;",
+            params![now, id],
+        )?;
+        tx.execute(
+            "UPDATE automation_job_status
+             SET state = 'cancelled', step = 'dismissed', updated_at = ?1
+             WHERE job_id = ?2;",
+            params![now, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn get_adapter_control(
+    adapter_name: &str,
+    custom_path: Option<&Path>,
+) -> Result<Option<AdapterControl>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let ctrl = conn
+        .query_row(
+            "SELECT adapter_name, is_enabled, confirmed_canary_count, min_interval_seconds,
+                    max_daily_submissions, last_submission_at, updated_at
+             FROM adapter_controls WHERE adapter_name = ?1;",
+            params![adapter_name],
+            |r| {
+                Ok(AdapterControl {
+                    adapter_name: r.get(0)?,
+                    is_enabled: r.get::<_, i64>(1)? != 0,
+                    confirmed_canary_count: r.get(2)?,
+                    min_interval_seconds: r.get(3)?,
+                    max_daily_submissions: r.get(4)?,
+                    last_submission_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(ctrl)
+}
+
+pub fn get_automation_funnel(custom_path: Option<&Path>) -> Result<HashMap<String, i64>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM automation_jobs GROUP BY state;")?;
+    let mut out = HashMap::new();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for r in rows {
+        let (k, v) = r?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+pub fn get_queue_stats(custom_path: Option<&Path>) -> Result<Value, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let mut statement =
+        conn.prepare("SELECT state, COUNT(*) FROM automation_jobs GROUP BY state")?;
+    let counts = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<HashMap<_, _>, _>>()?;
+    let count = |state: &str| counts.get(state).copied().unwrap_or(0);
+    let exceptions = [
+        "auth_required",
+        "mfa_required",
+        "captcha_required",
+        "unknown_question",
+        "site_changed",
+        "ambiguous_submission",
+    ]
+    .iter()
+    .map(|state| count(state))
+    .sum::<i64>();
+    let in_progress = [
+        "claimed",
+        "navigating",
+        "filling",
+        "validating",
+        "submit_intent",
+        "verifying",
+    ]
+    .iter()
+    .map(|state| count(state))
+    .sum::<i64>();
+    Ok(serde_json::json!({
+        "ready": count("ready"),
+        "claimed": count("claimed"),
+        "in_progress": in_progress,
+        "retry_wait": count("retry_wait"),
+        "applied": count("applied"),
+        "exceptions": exceptions,
+        "total_jobs": counts.values().sum::<i64>()
+    }))
+}
+
+const EVENT_COLUMNS: &str = "id, job_id, app_id, event_type, level, step, message, details_json, created_at, attempt_id, event_key, attempt_number, worker_id, lease_generation, browser_job_id, from_state, to_state, outcome_code, redaction_version";
+
+fn sanitize_event_message(message: &str, event_type: &str, limit: usize) -> String {
+    static SECRET: OnceLock<regex::Regex> = OnceLock::new();
+    static URL: OnceLock<regex::Regex> = OnceLock::new();
+    static EMAIL: OnceLock<regex::Regex> = OnceLock::new();
+    static WHITESPACE: OnceLock<regex::Regex> = OnceLock::new();
+    let value = SECRET
+        .get_or_init(|| {
+            regex::Regex::new(r"(?i)(?:bearer\s+|token|password|passwd|cookie|secret|api[_ -]?key|authorization)\s*[:=]\s*[^,;\s]+")
+                .unwrap()
+        })
+        .replace_all(message, "[redacted]");
+    let value = URL
+        .get_or_init(|| regex::Regex::new(r"(?i)https?://[^\s]+").unwrap())
+        .replace_all(&value, "[url]");
+    let value = EMAIL
+        .get_or_init(|| {
+            regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
+        })
+        .replace_all(&value, "[email]");
+    let value = WHITESPACE
+        .get_or_init(|| regex::Regex::new(r"\s+").unwrap())
+        .replace_all(&value, " ")
+        .trim()
+        .to_owned();
+    let value = if value.is_empty() {
+        format!("Automation event: {event_type}.")
+    } else {
+        value
+    };
+    value.chars().take(limit).collect()
+}
+
+fn automation_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let event_type: String = row.get(3)?;
+    let message = sanitize_event_message(&row.get::<_, String>(6)?, &event_type, 512);
+    let raw_details = row
+        .get::<_, Option<String>>(7)?
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut details = serde_json::Map::new();
+    if let Some(raw) = raw_details.as_object() {
+        for (key, value) in raw {
+            if !matches!(
+                key.as_str(),
+                "checkpoint"
+                    | "error_code"
+                    | "reason"
+                    | "outcome"
+                    | "from_state"
+                    | "to_state"
+                    | "retry_count"
+                    | "attempt_number"
+                    | "confirmation_type"
+            ) {
+                continue;
+            }
+            match value {
+                Value::Bool(_) | Value::Number(_) => {
+                    details.insert(key.clone(), value.clone());
+                }
+                Value::String(value) => {
+                    details.insert(
+                        key.clone(),
+                        Value::String(sanitize_event_message(value, "detail", 256)),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let details = Value::Object(details);
+    let details_json = serde_json::to_string(&details).unwrap_or_else(|_| "{}".into());
+    Ok(serde_json::json!({
+        "id": row.get::<_, i64>(0)?,
+        "job_id": row.get::<_, Option<String>>(1)?,
+        "app_id": row.get::<_, Option<String>>(2)?,
+        "event_type": event_type,
+        "level": row.get::<_, String>(4)?,
+        "step": row.get::<_, String>(5)?,
+        "message": message,
+        "details_json": details_json,
+        "details": details,
+        "created_at": row.get::<_, String>(8)?,
+        "attempt_id": row.get::<_, Option<String>>(9)?,
+        "event_key": row.get::<_, Option<String>>(10)?,
+        "attempt_number": row.get::<_, Option<i64>>(11)?,
+        "worker_id": row.get::<_, Option<String>>(12)?,
+        "lease_generation": row.get::<_, Option<i64>>(13)?,
+        "browser_job_id": row.get::<_, Option<String>>(14)?,
+        "from_state": row.get::<_, Option<String>>(15)?,
+        "to_state": row.get::<_, Option<String>>(16)?,
+        "outcome_code": row.get::<_, Option<String>>(17)?,
+        "redaction_version": row.get::<_, i64>(18)?,
+    }))
+}
+
+pub fn list_events_after(
+    after_id: i64,
+    limit: i64,
+    custom_path: Option<&Path>,
+) -> Result<Vec<Value>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT {EVENT_COLUMNS} FROM automation_events WHERE id > ?1 ORDER BY id ASC LIMIT ?2"
+    ))?;
+    let rows = statement
+        .query_map(params![after_id, limit], automation_event_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_events(
+    job_id: Option<&str>,
+    app_id: Option<&str>,
+    limit: i64,
+    custom_path: Option<&Path>,
+) -> Result<Vec<Value>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    if let Some(jid) = job_id {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {EVENT_COLUMNS} FROM automation_events WHERE job_id = ?1 ORDER BY id DESC LIMIT ?2;"
+        ))?;
+        let rows = stmt
+            .query_map(params![jid, limit], automation_event_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(rows);
+    }
+    if let Some(aid) = app_id {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {EVENT_COLUMNS} FROM automation_events WHERE app_id = ?1 ORDER BY id DESC LIMIT ?2;"
+        ))?;
+        let rows = stmt
+            .query_map(params![aid, limit], automation_event_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(rows);
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {EVENT_COLUMNS} FROM automation_events ORDER BY id DESC LIMIT ?1;"
+    ))?;
+    let rows = stmt
+        .query_map(params![limit], automation_event_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod takeover_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Duration as StdDuration;
+
+    #[test]
+    fn takeover_ttl_is_bounded_in_the_queue_layer() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("ttl.db");
+        assert!(claim_takeover("operator", 0, Some(&db_path)).is_err());
+        assert!(claim_takeover("operator", 301, Some(&db_path)).is_err());
+        assert!(renew_takeover("operator", 0, Some(&db_path)).is_err());
+        assert!(renew_takeover("operator", 301, Some(&db_path)).is_err());
+        assert!(claim_takeover("operator", 1, Some(&db_path)).unwrap());
+        let renewal_path = temp.path().join("renewal.db");
+        assert!(claim_takeover("operator", 300, Some(&renewal_path)).unwrap());
+        assert!(renew_takeover("operator", 300, Some(&renewal_path)).unwrap());
+    }
+
+    #[test]
+    fn worker_completion_fences_all_status_projections_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("completion.db");
+        let now = now_local_str();
+        crate::db::upsert_application(
+            &crate::db::ApplicationRecord {
+                id: "completion-app".into(),
+                company: "Example".into(),
+                title: "Engineer".into(),
+                job_url: "https://example.test/jobs/2".into(),
+                platform: "Generic".into(),
+                status: "pending".into(),
+                submission_type: "manual".into(),
+                folder_name: "completion-app".into(),
+                cv_filename: String::new(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            Some(&db_path),
+        )
+        .unwrap();
+        let job_id = enqueue_job("completion-app", "generic", 0, Some(&db_path)).unwrap();
+        let job = claim_next_job("worker", 60, Some(&db_path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.id, job_id);
+        assert!(complete_worker_job(
+            &job.id,
+            &job.app_id,
+            "worker",
+            job.fencing_generation,
+            "skipped",
+            "fill_only_completed",
+            Some("filled_only"),
+            Some(&db_path)
+        )
+        .unwrap());
+        let conn = get_connection(Some(&db_path)).unwrap();
+        let job_state: String = conn
+            .query_row(
+                "SELECT state FROM automation_jobs WHERE id = ?1",
+                [&job.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let status_state: String = conn
+            .query_row(
+                "SELECT state FROM automation_job_status WHERE job_id = ?1",
+                [&job.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let app_state: String = conn
+            .query_row(
+                "SELECT status FROM applications WHERE id = ?1",
+                [&job.app_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                job_state.as_str(),
+                status_state.as_str(),
+                app_state.as_str()
+            ),
+            ("skipped", "skipped", "filled_only")
+        );
+        assert!(operator_transition_job_state(
+            &job.id,
+            "skipped",
+            Some("skipped"),
+            Some("skipped"),
+            Some(&db_path)
+        )
+        .unwrap());
+        assert!(!complete_worker_job(
+            &job.id,
+            &job.app_id,
+            "worker",
+            job.fencing_generation,
+            "skipped",
+            "late",
+            Some("filled_only"),
+            Some(&db_path)
+        )
+        .unwrap());
+        let app_state: String = conn
+            .query_row(
+                "SELECT status FROM applications WHERE id = ?1",
+                [&job.app_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(app_state, "skipped");
+    }
+
+    #[test]
+    fn resolve_requeues_and_saves_answer_without_marking_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("resolve.db");
+        let now = now_local_str();
+        crate::db::upsert_application(
+            &crate::db::ApplicationRecord {
+                id: "resolve-app".into(),
+                company: "Example".into(),
+                title: "Engineer".into(),
+                job_url: "https://example.test/jobs/3".into(),
+                platform: "Generic".into(),
+                status: "pending".into(),
+                submission_type: "manual".into(),
+                folder_name: "resolve-app".into(),
+                cv_filename: String::new(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            Some(&db_path),
+        )
+        .unwrap();
+        let job_id = enqueue_job("resolve-app", "generic", 0, Some(&db_path)).unwrap();
+        assert!(operator_transition_job_state(
+            &job_id,
+            "unknown_question",
+            None,
+            None,
+            Some(&db_path)
+        )
+        .unwrap());
+        assert!(resolve_job(
+            &job_id,
+            "answer",
+            "Yes",
+            "Authorized",
+            "global",
+            Some(&db_path)
+        )
+        .unwrap());
+        let conn = get_connection(Some(&db_path)).unwrap();
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM automation_jobs WHERE id = ?1",
+                [&job_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let answer: String = conn
+            .query_row(
+                "SELECT answer_value FROM approved_answers WHERE question_key = 'authorized'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let app_state: String = conn
+            .query_row(
+                "SELECT status FROM applications WHERE id = 'resolve-app'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "ready");
+        assert_eq!(answer, "Yes");
+        assert_eq!(app_state, "pending");
+    }
+
+    #[test]
+    fn job_claim_is_blocked_by_an_active_takeover_even_if_not_paused() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("queue.db");
+        let now = now_local_str();
+        crate::db::upsert_application(
+            &crate::db::ApplicationRecord {
+                id: "takeover-test-app".into(),
+                company: "Example".into(),
+                title: "Engineer".into(),
+                job_url: "https://example.test/jobs/1".into(),
+                platform: "Generic".into(),
+                status: "pending".into(),
+                submission_type: "manual".into(),
+                folder_name: "takeover-test-app".into(),
+                cv_filename: String::new(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            Some(&db_path),
+        )
+        .unwrap();
+        enqueue_job("takeover-test-app", "generic", 0, Some(&db_path)).unwrap();
+        let conn = get_connection(Some(&db_path)).unwrap();
+        conn.execute(
+            "UPDATE runtime_control SET is_paused = 0, manual_takeover_owner = 'viewer',
+             manual_takeover_expires_at = datetime('now', '+5 minutes') WHERE id = 1;",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(claim_next_job("worker", 60, Some(&db_path))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn takeover_claim_race_child() {
+        let Ok(db_path) = std::env::var("JOB_APPLIER_TAKEOVER_RACE_DB") else {
+            return;
+        };
+        let owner = std::env::var("JOB_APPLIER_TAKEOVER_RACE_OWNER").unwrap();
+        let ready_path = std::env::var("JOB_APPLIER_TAKEOVER_RACE_READY").unwrap();
+        let start_path = std::env::var("JOB_APPLIER_TAKEOVER_RACE_START").unwrap();
+        std::fs::write(ready_path, b"ready").unwrap();
+        while !Path::new(&start_path).exists() {
+            std::thread::sleep(StdDuration::from_millis(1));
+        }
+        let claimed = claim_takeover(&owner, 300, Some(Path::new(&db_path))).unwrap();
+        println!("CLAIMED={claimed}");
+    }
+
+    #[test]
+    fn takeover_claim_is_exclusive_across_processes() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("race.db");
+        init_db(Some(&db_path)).unwrap();
+        let test_binary = std::env::current_exe().unwrap();
+        let start_path = temp.path().join("start-race");
+        let ready_paths = [
+            temp.path().join("first-ready"),
+            temp.path().join("second-ready"),
+        ];
+        let children = ["first", "second"]
+            .into_iter()
+            .zip(&ready_paths)
+            .map(|(owner, ready)| {
+                Command::new(&test_binary)
+                    .args([
+                        "--exact",
+                        "queue::takeover_tests::takeover_claim_race_child",
+                        "--nocapture",
+                    ])
+                    .env("JOB_APPLIER_TAKEOVER_RACE_DB", &db_path)
+                    .env("JOB_APPLIER_TAKEOVER_RACE_OWNER", owner)
+                    .env("JOB_APPLIER_TAKEOVER_RACE_READY", ready)
+                    .env("JOB_APPLIER_TAKEOVER_RACE_START", &start_path)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let wait_until = std::time::Instant::now() + StdDuration::from_secs(10);
+        while ready_paths.iter().any(|path| !path.exists()) {
+            assert!(
+                std::time::Instant::now() < wait_until,
+                "claim race children did not become ready"
+            );
+            std::thread::sleep(StdDuration::from_millis(1));
+        }
+        std::fs::write(start_path, b"go").unwrap();
+        let outputs = children
+            .into_iter()
+            .map(|child| child.wait_with_output().unwrap())
+            .collect::<Vec<_>>();
+        for output in &outputs {
+            assert!(output.status.success());
+        }
+        let winners = outputs
+            .iter()
+            .filter(|output| String::from_utf8_lossy(&output.stdout).contains("CLAIMED=true"))
+            .count();
+        assert_eq!(winners, 1);
+    }
+}

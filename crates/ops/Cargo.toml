@@ -1,0 +1,20 @@
+[package]
+name = "job-applier-ops"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+age.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+job-applier-core.workspace = true
+libc.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+zip.workspace = true
