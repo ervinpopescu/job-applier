@@ -54,6 +54,7 @@ services:
       JOB_APPLIER_DB_PATH: /app/data/job_applier.db
       JOB_APPLIER_TRACKER_PATH: /app/data/applications_tracker.csv
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://jobs.archnet.lol}
+      JOB_APPLIER_RUNTIME_MODE: service
       NTFY_URL: ${NTFY_URL:-http://ntfy:80}
       NTFY_TOPIC: ${NTFY_TOPIC:-job-alerts}
       NTFY_TOKEN: ${NTFY_TOKEN:-}

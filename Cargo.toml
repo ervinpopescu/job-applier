@@ -6,6 +6,7 @@ members = [
     "crates/resume",
     "crates/scrapers",
     "crates/automation",
+    "crates/web",
     "crates/cli",
 ]
 
@@ -59,3 +60,4 @@ job-applier-ops = { path = "crates/ops" }
 job-applier-resume = { path = "crates/resume" }
 job-applier-scrapers = { path = "crates/scrapers" }
 job-applier-automation = { path = "crates/automation" }
+job-applier-web = { path = "crates/web" }

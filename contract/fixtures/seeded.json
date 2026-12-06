@@ -1,0 +1,23 @@
+{
+  "seed": {
+    "applications": [
+      {"id":"app_one","company":"Company app_one","title":"Rust Engineer","job_url":"https://example.test/jobs/app_one","platform":"Generic","status":"filled_only","submission_type":"manual","folder_name":"app_one","cv_filename":"resume.pdf","has_cover_letter":false},
+      {"id":"app_two","company":"Company app_two","title":"Rust Engineer","job_url":"https://example.test/jobs/app_two","platform":"Generic","status":"dismissed","submission_type":"manual","folder_name":"app_two","cv_filename":"resume.pdf","has_cover_letter":false}
+    ]
+  },
+  "fixtures": [
+    {"name":"applications_all","method":"GET","path":"/api/applications?filter=all","status":200,"keys":["items","total","offset","limit","scope","counts"],"values":{"total":1,"scope":"all"}},
+    {"name":"applications_default_queue","method":"GET","path":"/api/applications","status":200,"keys":["items","total","offset","limit","scope","counts"],"values":{"total":0,"scope":"queue"}},
+    {"name":"applications_search","method":"GET","path":"/api/applications?filter=all&search=app_one","status":200,"keys":["items","total","offset","limit","scope","counts"],"values":{"total":1}},
+    {"name":"applications_paging","method":"GET","path":"/api/applications?filter=all&limit=1&offset=0","status":200,"keys":["items","total","offset","limit","scope","counts"],"values":{"total":1,"limit":1,"offset":0}},
+    {"name":"application_detail","method":"GET","path":"/api/applications/app_one","status":200,"keys":["id","company","title","job_url","cv_filename","cv_pdf_url","cover_letter","tailored_resume","bookmarklet","proof_screenshot_url","fail_screenshot_url","has_artifacts"],"values":{"id":"app_one","has_artifacts":false}},
+    {"name":"stats","method":"GET","path":"/api/stats","status":200,"keys":["pending","applied_folders","applied","tracker","db","queue","pipeline"]},
+    {"name":"automation_status","method":"GET","path":"/api/automation/status","status":200,"keys":["active_job","app_id","browser_active","browser_is_closed","browser_job_id","company","details","is_active","is_paused","is_stopped","is_waiting_for_code","level","message","progress_pct","queue","started_at","step","title","updated_at"]},
+    {"name":"automation_funnel","method":"GET","path":"/api/automation/funnel","status":200,"keys":["jobs_tracked","verified_autonomous_submissions","runnable_jobs"]},
+    {"name":"automation_events","method":"GET","path":"/api/automation/events?replay=true","status":200,"mediaType":"text/event-stream","firstEvent":"snapshot"},
+    {"name":"notifications","method":"GET","path":"/api/notifications","status":200,"keys":["notifications"]},
+    {"name":"tracker","method":"GET","path":"/api/tracker","status":200,"keys":["records","total","stats"]},
+    {"name":"file_missing","method":"GET","path":"/files/applications/missing/resume.pdf","status":404},
+    {"name":"application_missing","method":"GET","path":"/api/applications/not-found","status":404,"detail":"Application not found"}
+  ]
+}
