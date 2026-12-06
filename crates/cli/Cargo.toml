@@ -1,0 +1,5 @@
+[package]
+name = "job-applier"
+version.workspace = true
+edition.workspace = true
+
