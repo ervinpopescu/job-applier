@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/ops",
     "crates/resume",
+    "crates/scrapers",
     "crates/cli",
 ]
 
@@ -54,3 +55,4 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 job-applier-core = { path = "crates/core" }
 job-applier-ops = { path = "crates/ops" }
 job-applier-resume = { path = "crates/resume" }
+job-applier-scrapers = { path = "crates/scrapers" }
