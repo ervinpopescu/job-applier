@@ -1,0 +1,46 @@
+{
+  "divergences": [
+    {
+      "fixture": "get_/api/export",
+      "zip_member": "data/job_applier.db",
+      "reason": "Rust schema migration 9 adds worker-owned, session- and pause-request-bound quiescence acknowledgements.",
+      "migration_version": 9,
+      "migration_name": "worker_quiescence_acknowledgements",
+      "added_table": "worker_quiescence_acks",
+      "added_table_sql": "create table worker_quiescence_acks ( job_id text not null, generation integer not null, worker_session_id text not null, pause_request_id text not null, acknowledged_at text not null, primary key (job_id, generation, worker_session_id, pause_request_id) )",
+      "added_runtime_columns": ["browser_worker_session_id", "pause_request_id"],
+      "runtime_sql_suffix": ", browser_worker_session_id text, pause_request_id text)"
+    },
+    {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.cv_pdf_url",
+      "reason": "Rust application detail serves the persisted selected CV file; Python's directory-order lookup misses it in this captured fixture.",
+      "expected": {
+        "starts_with": "/files/applications/app_one/resume.pdf",
+        "does_not_contain": []
+      }
+    },
+    {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.cv_filename",
+      "reason": "Rust application detail honors the persisted cv_filename; Python's folder-order scan reports a different or missing CV when directory order differs.",
+      "expected": {
+        "starts_with": "resume.pdf",
+        "does_not_contain": []
+      }
+    },
+    {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.bookmarklet",
+      "reason": "Security review ee43a434 P0-2: Python's bookmarklet clicks a text-matched Apply control; Rust must not retain that click path.",
+      "expected": {
+        "starts_with": "javascript:(function() { const data = ",
+        "does_not_contain": [
+          "applyBtn.click()",
+          "querySelectorAll(\"button, a\")",
+          "Opening Form"
+        ]
+      }
+    }
+  ]
+}
