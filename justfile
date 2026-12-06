@@ -1,92 +1,53 @@
 # JobApplier Command Runner (justfile)
 # See available commands by running `just`
 
-# Default recipe: list all commands
 default:
     @just --list
 
-# Determine docker compose runner (uses sudo if non-root lacks daemon socket access)
 compose := if `docker info >/dev/null 2>&1 && echo 1 || echo 0` == "1" { "docker compose" } else { "sudo docker compose" }
 
 # --- Environment & Setup ---
 
-# Install Python & Node dependencies, configure environment
 setup:
-    uv sync
+    cargo fetch
     cd frontend && npm install
     just init-data
-    uv run pre-commit install
 
-# Create private runtime data from public examples without overwriting existing files
 init-data:
     @test -e data/candidate_profile.json || cp data/candidate_profile.example.json data/candidate_profile.json
     @test -e data/master_resume.json || cp data/master_resume.example.json data/master_resume.json
 
-# Install Python dependencies only
-install:
-    uv sync
-
-# Install enhanced shell completions for just (service names, platforms, arguments)
-completions:
-    @mkdir -p ~/.local/share/zsh/completions
-    @cp deploy/completions/zsh/_just ~/.local/share/zsh/completions/_just
-    @echo "Zsh completions installed to ~/.local/share/zsh/completions/_just"
+build:
+    cargo build --release --bin job-applier
 
 # --- Running Web App & Frontend ---
 
-# Run the FastAPI web dashboard server on port 8000
 web:
-    DISPLAY="${DISPLAY:-:20}" uv run python src/job_applier/cli/web_app.py
+    DISPLAY="${DISPLAY:-:20}" cargo run --bin job-applier -- web --host 127.0.0.1 --port 8000
 
-# Run the Angular frontend development server on port 4200 (with proxy to port 8000)
 ui:
     cd frontend && npm start
 
-# Compile production Angular single-page application bundle
 build-ui:
     cd frontend && npx --yes --package=node@22.12.0 node node_modules/@angular/cli/bin/ng.js build
 
 # --- Docker Services & Orchestration ---
 
-# Start Docker Compose services in detached mode (web, gateway, runtime, cloudflared, ntfy)
-[arg('args', pattern='|web|gateway|runtime|cloudflared|ntfy|--build|--no-build|--force-recreate|-d')]
 services-up *args:
     {{compose}} up -d {{args}}
 
-# Start the isolated development Compose stack
-services-dev-up *args:
-    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev up -d {{args}}
-
-# Stop the isolated development Compose stack
-services-dev-down *args:
-    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev down
-
-# Render the isolated development Compose configuration without starting services
-services-dev-config:
-    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev config
-
-# Stop Docker Compose services (--volumes, --remove-orphans)
-[arg('args', pattern='|web|gateway|runtime|cloudflared|ntfy|--volumes|-v|--remove-orphans|--rmi')]
 services-down *args:
     {{compose}} down {{args}}
 
-# Restart all services or a targeted service (web, gateway, runtime, cloudflared, ntfy)
-[arg('services', pattern='|web|gateway|runtime|cloudflared|ntfy')]
 services-restart *services:
     {{compose}} restart {{services}}
 
-# Recreate containers to apply .env or config changes without restarting dependencies (e.g. `just services-reload web`)
-[arg('services', pattern='|web|gateway|runtime|cloudflared|ntfy')]
 services-reload *services:
     {{compose}} up -d --no-deps {{services}}
 
-# Stream logs for all services or a specific container (e.g. `just services-logs web`)
-[arg('services', pattern='|web|gateway|runtime|cloudflared|ntfy')]
 services-logs *services:
     {{compose}} logs --tail=100 -f {{services}}
 
-# Show container status, exposed ports, and healthcheck states
-[arg('services', pattern='|web|gateway|runtime|cloudflared|ntfy')]
 services-status *services:
     {{compose}} ps {{services}}
 
@@ -96,163 +57,107 @@ alias down := services-down
 alias reload := services-reload
 alias logs := services-logs
 
-# Pull latest container images for Compose stack
-[arg('services', pattern='|web|gateway|runtime|cloudflared|ntfy')]
-services-pull *services:
-    {{compose}} pull {{services}}
-
-# Build or rebuild Compose service images
-[arg('services', pattern='|web|gateway|runtime|cloudflared|ntfy')]
 services-build *services:
     {{compose}} build {{services}}
 
-# Execute a command inside a running service container (e.g. `just services-exec web bash`)
-[arg('service', pattern='web|gateway|runtime|cloudflared|ntfy')]
-services-exec service *cmd:
-    {{compose}} exec {{service}} {{cmd}}
+services-dev-up *args:
+    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev up -d {{args}}
 
-# --- Systemd User Services ---
+services-dev-down *args:
+    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev down {{args}}
 
-# Show status of host systemd user service (`job-applier.service`)
-systemd-status:
-    systemctl --user status job-applier.service
+services-dev-config:
+    {{compose}} -f compose.yaml -f compose.dev.yaml -p job-applier-dev config
 
-# Restart host systemd user service (`job-applier.service`)
-systemd-restart:
-    systemctl --user restart job-applier.service
+# --- Pipeline & Automation ---
 
-# Stream journal logs for host systemd user service
-systemd-logs *args:
-    journalctl --user -u job-applier.service -n 100 -f {{args}}
-
-# Start host systemd user service (`job-applier.service`)
-systemd-start:
-    systemctl --user start job-applier.service
-
-# Stop host systemd user service (`job-applier.service`)
-systemd-stop:
-    systemctl --user stop job-applier.service
-
-
-# --- Pipeline & Scraping ---
-
-# Run the autonomous application queue worker
 worker *args:
-    uv run python -m job_applier.cli.worker {{args}}
+    cargo run --bin job-applier -- worker {{args}}
 
-# Run the end-to-end scraping, tailoring, and PDF generation pipeline
 pipeline *args:
-    uv run python src/job_applier/cli/orchestrator.py {{args}}
+    cargo run --bin job-applier -- pipeline {{args}}
 
-# Run pipeline targeting remote/telework positions specifically
 pipeline-remote *args:
-    uv run python src/job_applier/cli/orchestrator.py --remote {{args}}
+    cargo run --bin job-applier -- pipeline --remote {{args}}
 
-# Launch the interactive terminal application assistant
-assistant *args:
-    uv run python src/job_applier/cli/apply_assistant.py {{args}}
+assistant:
+    cargo run --bin job-applier -- assistant
 
-# --- Resume & Documents ---
-
-# Compile resume JSON into styled PDF format (default: data/master_resume.json -> output/)
-resume *ARGS:
-    uv run python src/job_applier/resume/resume.py {{ARGS}}
+resume *args:
+    cargo run --bin job-applier -- resume {{args}}
 
 alias resume-pdf := resume
 
 # --- Authentication & Sessions ---
 
-# Check connected accounts and cookie status
 auth-status:
-    uv run python src/job_applier/cli/auth_cli.py status
+    cargo run --bin job-applier -- auth status
 
-# Launch native Chrome on DISPLAY to log in and save cookies permanently (linkedin, bestjobs, ejobs, google)
-[arg('platform', pattern='linkedin|bestjobs|ejobs|google')]
 login platform="linkedin":
-    DISPLAY="${DISPLAY:-:20}" uv run python src/job_applier/cli/auth_cli.py login {{platform}}
+    DISPLAY="${DISPLAY:-:20}" cargo run --bin job-applier -- auth login {{platform}}
 
-# 1-click sync cookies from desktop Chrome (Profile 5 & Default) into .browser_profile/
 sync-chrome:
-    curl -s -X POST http://127.0.0.1:8000/api/auth/sync-chrome
+    cargo run --bin job-applier -- auth sync-chrome
 
 # --- Database & Backups ---
 
-# Export all applications, resumes, and SQLite database to a portable .zip backup
 export output="job_applier_backup.zip":
-    uv run python src/job_applier/cli/sync_cli.py export --output {{output}}
+    cargo run --bin job-applier -- sync export --output {{output}}
 
-# Import and merge a portable backup .zip bundle into local SQLite database
 import input="job_applier_backup.zip":
-    uv run python src/job_applier/cli/sync_cli.py import --input {{input}}
+    cargo run --bin job-applier -- sync import --input {{input}}
 
-# Create an atomic, consistent online backup with optional age encryption
 ops-backup *args:
-    uv run python -m job_applier.cli.ops_cli backup {{args}}
+    cargo run --bin job-applier -- ops backup {{args}}
 
-# Restore system from a backup archive with schema downgrade protection
 ops-restore archive *args:
-    uv run python -m job_applier.cli.ops_cli restore {{archive}} {{args}}
+    cargo run --bin job-applier -- ops restore {{archive}} {{args}}
 
-# Apply 7 daily / 4 weekly retention policy to backup archives
 ops-retention *args:
-    uv run python -m job_applier.cli.ops_cli retention {{args}}
+    cargo run --bin job-applier -- ops retention {{args}}
 
-# Check storage volume headroom and fail-closed disk guard
 ops-disk-guard *args:
-    uv run python -m job_applier.cli.ops_cli disk-guard {{args}}
+    cargo run --bin job-applier -- ops disk-guard {{args}}
 
-# Immediately engage emergency stop and revoke active worker leases
 ops-emergency-stop *args:
-    uv run python -m job_applier.cli.ops_cli emergency-stop {{args}}
+    cargo run --bin job-applier -- ops emergency-stop {{args}}
 
-# Clear emergency stop flag (automation remains paused awaiting safe resume)
 ops-unstop *args:
-    uv run python -m job_applier.cli.ops_cli unstop {{args}}
+    cargo run --bin job-applier -- ops unstop {{args}}
 
 # --- Queue & Data Hygiene ---
 
-# Scan queue and prune duplicate applications (matching canonical URLs or identical roles)
 prune-dupes:
     curl -s -X POST http://127.0.0.1:8000/api/applications/prune-duplicates
 
-# Scan queue and purge closed or expired job postings
 prune-expired:
     curl -s -X POST http://127.0.0.1:8000/api/applications/prune-inactive
 
-# Filter queue strictly for EMEA, Europe, and Romania positions
 prune-non-emea:
     curl -s -X POST http://127.0.0.1:8000/api/applications/prune-by-region -H "Content-Type: application/json" -d '{"region": "EMEA", "strict": true}'
 
 # --- Testing & Quality ---
 
-# Run the full pytest test suite
 test *args:
-    uv run pytest {{args}}
+    cargo test --workspace {{args}}
 
-# Run Angular unit tests (Vitest)
+contract-check:
+    cargo test -p job-applier-web --test contract_parity
+
 test-ui:
     cd frontend && npx --yes --package=node@22.12.0 node node_modules/@angular/cli/bin/ng.js test --watch=false
 
-# Run linter checks (pre-commit ruff hook + mypy)
 lint:
-    uv run pre-commit run ruff --all-files
-    uv run mypy src/ --ignore-missing-imports
+    cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all pre-commit git hooks
-pre-commit:
-    uv run pre-commit run --all-files
-
-# Format Python code via pre-commit ruff-format hook and frontend with Prettier
 format:
-    uv run pre-commit run ruff-format --all-files || true
+    cargo fmt --all
     cd frontend && npm run format
 
-# Verify code formatting via the pinned pre-commit ruff hook without modifying files
 format-check:
-    uv run pre-commit run ruff-format-check --all-files
+    cargo fmt --all -- --check
     cd frontend && npm run format:check
 
-# Run all quality checks: format, lint, tests, and frontend build
 check:
     just format-check
     just lint

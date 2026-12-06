@@ -46,8 +46,7 @@ services:
       - ALL
     environment:
       LOCAL_GATEWAY_VIEWER_TOKEN: ${LOCAL_GATEWAY_VIEWER_TOKEN:-}
-      VNC_PASSWORD: ${VNC_PASSWORD:-}
-      RUNTIME_RFB_SOCKET: ${RUNTIME_RFB_SOCKET-/run/job-applier-viewer/rfb.sock}
+      JOB_APPLIER_DISPLAY_BACKEND: ${JOB_APPLIER_DISPLAY_BACKEND:-wayland}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
       JOOBLE_API_KEY: ${JOOBLE_API_KEY:-}
@@ -72,13 +71,7 @@ services:
     networks:
       - internal-net
     healthcheck:
-      test:
-        [
-          "CMD",
-          "/app/.venv/bin/python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/internal', timeout=5)",
-        ]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health/internal"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -98,7 +91,6 @@ services:
       - ALL
     shm_size: "1gb"
     environment:
-      VNC_PASSWORD: ${VNC_PASSWORD:-}
       JOB_APPLIER_DB_PATH: /app/data/job_applier.db
       JOB_APPLIER_TRACKER_PATH: /app/data/applications_tracker.csv
       JOB_APPLIER_PROFILE_DIR: /app/.browser_profile
@@ -106,10 +98,7 @@ services:
       JOB_APPLIER_DISPLAY_BACKEND: ${JOB_APPLIER_DISPLAY_BACKEND:-wayland}
       WAYLAND_DISPLAY: wayland-1
       XDG_RUNTIME_DIR: /tmp/job-applier-runtime
-      RUNTIME_RFB_SOCKET: ${RUNTIME_RFB_SOCKET-/run/job-applier-viewer/rfb.sock}
       HOME: /tmp
-      VNC_PORT: "5900"
-      WEBSOCKIFY_PORT: "6080"
       PROXY_PORT: "8899"
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       JOOBLE_API_KEY: ${JOOBLE_API_KEY:-}
@@ -123,11 +112,10 @@ services:
       - job-applier-viewer:/run/job-applier-viewer
     networks:
       - internal-net
-    command: ["/app/.venv/bin/python", "-m", "job_applier.cli.runtime_daemon"]
+    command: ["/usr/local/bin/job-applier", "runtime-daemon"]
     healthcheck:
-      # Fail closed unless noVNC serves an asset and websockify completes an
-      # actual WebSocket-to-RFB handshake with the local x11vnc server.
-      test: ["CMD", "/app/.venv/bin/python", "-m", "job_applier.cli.runtime_healthcheck"]
+      # Fail closed unless the private Wayland RFB socket completes its handshake.
+      test: ["CMD", "/usr/local/bin/job-applier", "runtime-healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 5

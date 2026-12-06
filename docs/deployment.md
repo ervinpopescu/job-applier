@@ -22,6 +22,10 @@ curl -fsSL https://raw.githubusercontent.com/ervinpopescu/job-applier/main/.env.
 ```
 
 Edit `.env` and set at least `GOOGLE_API_KEY` and `VNC_PASSWORD`.
+Cloudflare Access is enabled by default in service mode; do not set
+`CF_ACCESS_ENABLED=false` for a deployment. Disabling it in service mode is
+refused unless the explicit break-glass
+`JOB_APPLIER_ALLOW_INSECURE_NO_ACCESS=true` is set, which emits a loud error log.
 `VNC_PASSWORD` must be 1–8 ASCII bytes for classic VNC; use a
 deployment secret/file rather than committing it. Set `NTFY_TOKEN` to the
 topic-restricted publisher token used by the worker; do not commit its value.

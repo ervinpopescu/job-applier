@@ -168,8 +168,8 @@ python -m job_applier.cli.ops_cli <SUBCOMMAND> [OPTIONS]
   - `--no-quiesce`: Skip pausing the worker during snapshot.
   - `--no-profile`: Omit the browser profile directory.
 - `restore`: Restores database and artifacts from a backup archive with schema downgrade refusal protection.
-  - `--identity-file`: Path to age secret key file for encrypted archives.
-  - `--identity`: Secret key string directly.
+  - `--identity-file`: Path to age secret key file for encrypted archives; the Rust CLI reads the key from this file rather than argv.
+  - `--identity`: Secret key string directly (supported, but exposes the key in argv).
 - `retention`: Applies the 7 daily / 4 weekly rotation policy, purging expired archives.
   - `--dry-run`: Preview files to be pruned without deleting.
 - `disk-guard`: Checks available filesystem headroom against minimum safety thresholds.
