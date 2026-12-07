@@ -2,7 +2,7 @@
   "app": {
     "repo": "ghcr.io/ervinpopescu/job-applier",
     "tag": "rust-rewrite",
-    "digest": "UNPUBLISHED"
+    "digest": "sha256:f2dc1138a06c68f5cd1178c07e5b45d22c2ff12332c2de4416b420a8c2ed008e"
   },
   "gateway": {
     "repo": "caddy",
