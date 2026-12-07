@@ -29,6 +29,7 @@ data/_imported*
 !data/master_resume.example.json
 !data/candidate_profile.example.json
 !deploy/defaults/**/*.json
+!deploy/images.lock.json
 !pyproject.toml
 !uv.lock
 !pyrightconfig.json

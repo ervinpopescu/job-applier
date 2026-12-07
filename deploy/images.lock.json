@@ -1,0 +1,22 @@
+{
+  "app": {
+    "repo": "ghcr.io/ervinpopescu/job-applier",
+    "tag": "rust-rewrite",
+    "digest": "UNPUBLISHED"
+  },
+  "gateway": {
+    "repo": "caddy",
+    "tag": "2.9-alpine",
+    "digest": "sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0"
+  },
+  "ntfy": {
+    "repo": "binwiederhier/ntfy",
+    "tag": "latest",
+    "digest": "sha256:874299b207a9815e7a0cf551b3a094241db7604fa2d274bbd86f569154b6ea51"
+  },
+  "cloudflared": {
+    "repo": "cloudflare/cloudflared",
+    "tag": "latest",
+    "digest": "sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254"
+  }
+}
