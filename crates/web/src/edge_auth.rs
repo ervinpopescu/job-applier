@@ -236,11 +236,20 @@ impl Default for JwksCache {
 
 impl JwksCache {
     pub fn new() -> Self {
+        Self::with_keys(HashMap::new(), false)
+    }
+
+    fn with_keys(keys: HashMap<String, DecodingKey>, loaded: bool) -> Self {
+        let now = Instant::now();
         Self {
             keys: Arc::new(RwLock::new(JwksKeys {
-                keys: HashMap::new(),
-                fetched_at: Instant::now() - Duration::from_secs(3600),
-                last_refresh: Instant::now() - Duration::from_secs(3600),
+                keys,
+                fetched_at: if loaded {
+                    now
+                } else {
+                    now - Duration::from_secs(3600)
+                },
+                last_refresh: now - Duration::from_secs(3600),
             })),
             refresh_lock: Arc::new(Mutex::new(())),
             http: reqwest::Client::builder()
@@ -248,6 +257,37 @@ impl JwksCache {
                 .build()
                 .expect("jwks http client"),
         }
+    }
+
+    fn parse_keys(payload: &Value) -> Result<HashMap<String, DecodingKey>> {
+        let mut new_map = HashMap::new();
+        if let Some(arr) = payload.get("keys").and_then(Value::as_array) {
+            for key in arr {
+                let key_kid = key.get("kid").and_then(Value::as_str).unwrap_or("");
+                let n = key.get("n").and_then(Value::as_str).unwrap_or("");
+                let e = key.get("e").and_then(Value::as_str).unwrap_or("");
+                if key.get("kty").and_then(Value::as_str) == Some("RSA")
+                    && key.get("alg").and_then(Value::as_str) == Some("RS256")
+                    && !key_kid.is_empty()
+                    && !n.is_empty()
+                    && !e.is_empty()
+                {
+                    if let Ok(decoding_key) = DecodingKey::from_rsa_components(n, e) {
+                        new_map.insert(key_kid.to_string(), decoding_key);
+                    }
+                }
+            }
+        }
+        if new_map.is_empty() {
+            bail!("JWKS response contained no valid RSA keys");
+        }
+        Ok(new_map)
+    }
+
+    #[cfg(feature = "test-jwks")]
+    fn from_test_file(path: &std::path::Path) -> Result<Self> {
+        let payload: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        Ok(Self::with_keys(Self::parse_keys(&payload)?, true))
     }
 
     pub async fn get_key(&self, certs_url: &str, kid: &str) -> Result<DecodingKey> {
@@ -276,27 +316,7 @@ impl JwksCache {
 
         let resp = self.http.get(certs_url).send().await?;
         let payload: Value = resp.error_for_status()?.json().await?;
-        let mut new_map = HashMap::new();
-        if let Some(arr) = payload.get("keys").and_then(Value::as_array) {
-            for key in arr {
-                let key_kid = key.get("kid").and_then(Value::as_str).unwrap_or("");
-                let n = key.get("n").and_then(Value::as_str).unwrap_or("");
-                let e = key.get("e").and_then(Value::as_str).unwrap_or("");
-                if key.get("kty").and_then(Value::as_str) == Some("RSA")
-                    && key.get("alg").and_then(Value::as_str) == Some("RS256")
-                    && !key_kid.is_empty()
-                    && !n.is_empty()
-                    && !e.is_empty()
-                {
-                    if let Ok(decoding_key) = DecodingKey::from_rsa_components(n, e) {
-                        new_map.insert(key_kid.to_string(), decoding_key);
-                    }
-                }
-            }
-        }
-        if new_map.is_empty() {
-            bail!("JWKS response contained no valid RSA keys");
-        }
+        let new_map = Self::parse_keys(&payload)?;
         let found = new_map.get(kid).cloned();
         let mut guard = self.keys.write().await;
         guard.keys = new_map;
@@ -313,9 +333,17 @@ pub struct EdgeAuthState {
 
 impl EdgeAuthState {
     pub fn from_env() -> Self {
+        #[cfg(feature = "test-jwks")]
+        let jwks = match std::env::var_os("JOB_APPLIER_TEST_JWKS_FILE") {
+            Some(path) => JwksCache::from_test_file(std::path::Path::new(&path))
+                .expect("JOB_APPLIER_TEST_JWKS_FILE must contain a valid JWKS"),
+            None => JwksCache::new(),
+        };
+        #[cfg(not(feature = "test-jwks"))]
+        let jwks = JwksCache::new();
         Self {
             config: Arc::new(EdgeAuthConfig::from_env()),
-            jwks: JwksCache::new(),
+            jwks,
         }
     }
 
@@ -803,6 +831,23 @@ mod tests {
             &headers("cookie", "CF_Authorization=session"),
             &config
         ));
+    }
+
+    #[cfg(feature = "test-jwks")]
+    #[tokio::test]
+    async fn test_jwks_file_preloads_keys_for_normal_jwt_verification() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"{"keys":[{"kid":"test-key","kty":"RSA","alg":"RS256","n":"sjvhtO7zI5Nl2XJU1GFepU087xdbFW7-MZzb_QEPaku5CMO-VWQLsAUX-B5fOGHHrQIWwnc2CG0mIqO2SuYp4b8yFfl9dsFCjkgJKDtCh-fzp0cyByH32Bx7mTTQhVwW4oiaXe-VrLftF6MZ8HAOpzYF83HEVqRlE2Ie8aDzVVzTR2qo19dOmdglYJI-wgKIFpNDGIQMSCXenvdVFha2X2V3c00ZnkFu4q0Luo9OOUhPTSnnodpBEdNNquGTD6sMbJljjrX-XCh_JYxzKBML31NnUvkRVT3wfusqKa777oYsey9qAOflow8buE8cVXp7Dn7ZxeAZ3urLikyoFdEYqQ","e":"AQAB"}]}"#,
+        )
+        .unwrap();
+        let mut state = test_auth_state().await;
+        state.jwks = JwksCache::from_test_file(file.path()).unwrap();
+        assert_eq!(
+            state.verify_cf_jwt(&jwt(&valid_claims())).await.unwrap().0,
+            "user@example.test"
+        );
     }
 
     #[tokio::test]

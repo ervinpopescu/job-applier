@@ -3,6 +3,10 @@ name = "job-applier-cli"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+test-jwks = ["job-applier-web/test-jwks"]
+
 [[bin]]
 name = "job-applier"
 path = "src/main.rs"
