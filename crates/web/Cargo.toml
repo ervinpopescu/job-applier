@@ -3,6 +3,10 @@ name = "job-applier-web"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+test-jwks = []
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
