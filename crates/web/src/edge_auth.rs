@@ -507,12 +507,25 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const TEST_PRIVATE_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsjvhtO7zI5Nl2XJU1GFepU087xdbFW7+MZzb/QEPaku5CMO+\nVWQLsAUX+B5fOGHHrQIWwnc2CG0mIqO2SuYp4b8yFfl9dsFCjkgJKDtCh+fzp0cy\nByH32Bx7mTTQhVwW4oiaXe+VrLftF6MZ8HAOpzYF83HEVqRlE2Ie8aDzVVzTR2qo\n19dOmdglYJI+wgKIFpNDGIQMSCXenvdVFha2X2V3c00ZnkFu4q0Luo9OOUhPTSnn\nodpBEdNNquGTD6sMbJljjrX+XCh/JYxzKBML31NnUvkRVT3wfusqKa777oYsey9q\nAOflow8buE8cVXp7Dn7ZxeAZ3urLikyoFdEYqQIDAQABAoIBADqmlelyUDQ+xt89\nTkjtGbYPqqOK7gApnCA7W/DvrmDuNh96OmHjIC12H6MYa4EkPA7khxTLIc64DDqN\n4OjYwKN2xUaR6QVxJzOm5MyGY6hRXc6IESBjvykwhkOuK4gW+7jj9tg+hORnSe/j\nTh/e4BOKJX8sys0wH8q3GTOuISTPbxDD33gHHz58k6C91hZo16m4MjFkj3lPH8LH\nxwbP+9fbKTm1eni/OGp7sIfVETz92HxlQYa1oQE/J4zO6ZAW8lWJ3lEVuNtYmcom\neeu7VQ2svSAkhyhEJq7pMSwQ29PqPJmhGF2en+SxQKmPpumJ8Ods3K5GsGlavh+A\nxHkc5XkCgYEA9U04MGJvwWEOnRo3kUiH9qJYjSBgrwjcUcFRgfxC9V/Y9EvC6oFu\nycezCC9GXVxXl2F1DZgIwc+MYlxqelCC9AvgOfhcjN1lKECF+jq3MlFgw1k9Asnm\nwoSSs/5oSKs7uYyN7uu44bPTmBVU84zHmvV9QY2Ju8irGW4etwXyuMMCgYEAugHa\nuINhh7HebFDgu8+r7M2RlJgey7E2r+ilNaq0+kmPxpevK6TKp3WSQNll2EQ/o9U6\nCkHDKS/mSJXrnQs3i6611yWgVbqrEATDkbXcbBKLT1QAlPTy9Q7V6I/2Mg4D3FID\nuK6ugr5iLB4MFAUoOOWV+Z2+M+wYPokd3oWJciMCgYEAyyvHE0Qkve1uli6lwZ5q\nhpuWbmVXzwGuwcQ1h0zyBJv7bPPnICZOJbBSl7/YLvGR1t8wfS7kaepGox1aT66p\nmArSEBGmTkH9S+aNUWEaZQHD/GjIQKwLhicZ/x0DMNUqpZdF45K30bEI21knwIVk\nufMEaKwbXT5qgKiVpg+2JtMCgYEAk5M9EP9Ltfks2wsgAmI1qV8/jYFTjZBALziJ\nOxcBF0Kdy5Y06I+KKWpiawkQgJFFXJqjvdeHG3phXl1z3dk0bKJkqxmzJ9E+PytI\nbqa3Bxd/Z6TiAUyGJl9q32S4k+YCsh5vzWrqEdky0oXUV13wF5QvdSft7Av5AESR\naibQcbkCgYBTeB8rdvqH27nPUS88Z4FV/1v26k03RIdHZjf3BL/KbfP/Yf8RGmCa\nrD6oeQ9mTblriVECCNYisc8JdTLoeiKIOt2TcM2bGaNj1NX/Hj5A8nGCXAqhuBOH\nWLbpQkxH/1Q7ddp0Z8k5bv5ZIFvjXsEM29mspqIFRcmWgVn1GfrAzg==\n-----END RSA PRIVATE KEY-----\n";
-    const TEST_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsjvhtO7zI5Nl2XJU1GFepU087xdbFW7+MZzb/QEPaku5CMO+VWQLsAUX+B5fOGHHrQIWwnc2CG0mIqO2SuYp4b8yFfl9dsFCjkgJKDtCh+fzp0cyByH32Bx7mTTQhVwW4oiaXe+VrLftF6MZ8HAOpzYF83HEVqRlE2Ie8aDzVVzTR2qo19dOmdglYJI+wgKIFpNDGIQMSCXenvdVFha2X2V3c00ZnkFu4q0Luo9OOUhPTSnnodpBEdNNquGTD6sMbJljjrX+XCh/JYxzKBML31NnUvkRVT3wfusqKa777oYsey9qAOflow8buE8cVXp7Dn7ZxeAZ3urLikyoFdEYqQIDAQAB\n-----END PUBLIC KEY-----\n";
+    fn test_key_pair() -> &'static (String, String) {
+        static KEYS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+        KEYS.get_or_init(|| {
+            use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+            let private_key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+            let public_key = private_key.to_public_key();
+            (
+                private_key
+                    .to_pkcs8_pem(LineEnding::LF)
+                    .unwrap()
+                    .to_string(),
+                public_key.to_public_key_pem(LineEnding::LF).unwrap(),
+            )
+        })
+    }
 
     async fn test_auth_state() -> EdgeAuthState {
         let cache = JwksCache::new();
-        let key = DecodingKey::from_rsa_pem(TEST_PUBLIC_KEY.as_bytes()).unwrap();
+        let key = DecodingKey::from_rsa_pem(test_key_pair().1.as_bytes()).unwrap();
         {
             let mut keys = cache.keys.write().await;
             keys.keys.insert("test-key".into(), key);
@@ -540,7 +553,7 @@ mod tests {
         encode(
             &header,
             claims,
-            &EncodingKey::from_rsa_pem(TEST_PRIVATE_KEY.as_bytes()).unwrap(),
+            &EncodingKey::from_rsa_pem(test_key_pair().0.as_bytes()).unwrap(),
         )
         .unwrap()
     }
@@ -886,7 +899,7 @@ mod tests {
             let mut keys = cache.keys.write().await;
             keys.keys.insert(
                 "healthy".into(),
-                DecodingKey::from_rsa_pem(TEST_PUBLIC_KEY.as_bytes()).unwrap(),
+                DecodingKey::from_rsa_pem(test_key_pair().1.as_bytes()).unwrap(),
             );
             keys.fetched_at = Instant::now() - Duration::from_secs(3_601);
             keys.last_refresh = Instant::now() - Duration::from_secs(3_601);
