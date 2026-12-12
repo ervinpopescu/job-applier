@@ -2,7 +2,7 @@ name: CI/CD
 
 on:
   push:
-    branches: [main, feat/rust-rewrite]
+    branches: [main]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -22,6 +22,9 @@ jobs:
         uses: taiki-e/install-action@7b8d4719ee4aaa279bdf55df38dacb9ebfe12a6c # v2
         with:
           tool: just
+
+      - name: Set up Nix
+        uses: DeterminateSystems/nix-installer-action@786fff0690178f1234e4e1fe9b536e94f5433196 # v20
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -48,6 +51,13 @@ jobs:
 
       - name: Verify Angular frontend
         run: just test-ui && just build-ui
+
+      - name: Verify Nix flake
+        run: |
+          nix flake check --no-write-lock-file --no-update-lock-file
+          nix build --no-link --no-write-lock-file --no-update-lock-file \
+            .#checks.x86_64-linux.compose-stack \
+            .#checks.x86_64-linux.compose-stack-digest-validation
 
   publish:
     if: github.event_name != 'pull_request'
@@ -90,8 +100,6 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=sha-${{ github.sha }}
-            # Branch-only tag for feat/rust-rewrite validation before main merge.
-            type=raw,value=rust-rewrite-${{ github.sha }},enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/feat/rust-rewrite' }}
             type=ref,event=tag
 
       - name: Build and publish image

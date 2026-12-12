@@ -10,7 +10,8 @@ for deployment orchestrators such as `archnet-cfg`.
   `compose.dev.yaml`, `deploy/Caddyfile`, and `images.json` mapping `app`,
   `gateway`, `ntfy`, and `cloudflared` to pinned `repo@sha256:digest` image
   references read from `deploy/images.lock.json`. Fails the build if any image
-  digest in `deploy/images.lock.json` is missing or `UNPUBLISHED`.
+  digest in `deploy/images.lock.json` is missing, `UNPUBLISHED`, or not exactly
+  `sha256:` followed by 64 lowercase hexadecimal characters.
 - `packages.x86_64-linux.compose-stack-fixture`: Overrides `allowUnpublished` to
   `true` and substitutes `sha256:000...` for any unpublished digest, for
   deployer tests prior to publishing a branch/release `app` image.

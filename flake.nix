@@ -29,13 +29,32 @@
         || entry.digest == null
         || entry.digest == ""
         || entry.digest == "UNPUBLISHED";
+      isValidDigest = digest:
+        builtins.isString digest
+        && builtins.match "^sha256:[0-9a-f]{64}$" digest != null
+        && digest != fakeDigest;
+      isValidImageRef = ref:
+        if !builtins.isString ref then false else
+        let parts = lib.splitString "@" ref;
+        in builtins.length parts == 2
+          && builtins.elemAt parts 0 != ""
+          && isValidDigest (builtins.elemAt parts 1);
+      hasInvalidDigest = entry:
+        !isUnpublished entry && !(entry ? digest && isValidDigest entry.digest);
+      invalidDigestServices = builtins.filter (
+        name: hasInvalidDigest lockData.${name}
+      ) (builtins.attrNames lockData);
 
       unpublishedServices =
         builtins.filter (name: isUnpublished lockData.${name}) (builtins.attrNames lockData);
+      invalidDigestError =
+        "deploy/images.lock.json contains invalid sha256 digest(s) for: ${lib.concatStringsSep ", " invalidDigestServices}";
 
       mkComposeStack = lib.makeOverridable (
         { allowUnpublished ? false }:
-        if unpublishedServices != [ ] && !allowUnpublished then
+        if invalidDigestServices != [ ] then
+          throw invalidDigestError
+        else if unpublishedServices != [ ] && !allowUnpublished then
           pkgs.runCommand "job-applier-compose-stack-unpublished" { } ''
             echo "ERROR: deploy/images.lock.json contains UNPUBLISHED or missing digest(s) for: ${lib.concatStringsSep ", " unpublishedServices}" >&2
             echo "Update deploy/images.lock.json with published sha256 digests, or build .#compose-stack-fixture (allowUnpublished = true)." >&2
@@ -75,7 +94,9 @@
       };
       # Pure env-var-name -> repo@sha256 attrset (no IFD); throws on UNPUBLISHED unless allowUnpublished.
       mkImages = { allowUnpublished ? false }:
-        if unpublishedServices != [ ] && !allowUnpublished then
+        if invalidDigestServices != [ ] then
+          throw invalidDigestError
+        else if unpublishedServices != [ ] && !allowUnpublished then
           throw "deploy/images.lock.json has UNPUBLISHED or missing digest(s) for: ${lib.concatStringsSep ", " unpublishedServices}"
         else
           lib.mapAttrs' (name: entry: {
@@ -98,17 +119,54 @@
         default = composeStack;
       };
 
-      checks.${system}.compose-stack =
+      checks.${system} = {
+        compose-stack-digest-validation =
+        let
+          validDigest = "sha256:${lib.concatStrings (builtins.genList (_: "a") 64)}";
+          invalidDigest = "sha256:${lib.concatStrings (builtins.genList (_: "g") 64)}";
+          testCases = [
+            { value = validDigest; expected = true; }
+            { value = "sha256:${lib.concatStrings (builtins.genList (_: "a") 63)}"; expected = false; }
+            { value = invalidDigest; expected = false; }
+            { value = fakeDigest; expected = false; }
+            { value = "SHA256:${lib.concatStrings (builtins.genList (_: "a") 64)}"; expected = false; }
+            { value = "sha256:unpublished"; expected = false; }
+            { value = null; expected = false; }
+            { value = 42; expected = false; }
+          ];
+          entryCases = [
+            { value = { digest = validDigest; }; expected = false; }
+            { value = { digest = invalidDigest; }; expected = true; }
+            { value = { digest = fakeDigest; }; expected = true; }
+            { value = { }; expected = false; }
+            { value = { digest = "UNPUBLISHED"; }; expected = false; }
+            { value = { digest = null; }; expected = false; }
+          ];
+        in
+        assert builtins.all (case: isValidDigest case.value == case.expected) testCases;
+        assert builtins.all (case: hasInvalidDigest case.value == case.expected) entryCases;
+        assert invalidDigestServices == [ ];
+        assert builtins.all isValidImageRef (builtins.attrValues (mkImages { }));
+          pkgs.runCommand "check-job-applier-compose-stack-digests" { } "touch $out";
+
+        compose-stack =
         let
           python = pkgs.python3.withPackages (ps: [ ps.pyyaml ]);
+          expectedImagesJson = builtins.toJSON (lib.mapAttrs (
+            _name: entry:
+            "${entry.repo}@${if isUnpublished entry then fakeDigest else entry.digest}"
+          ) lockData);
         in
         pkgs.runCommand "check-job-applier-compose-stack"
           {
+            inherit expectedImagesJson;
             nativeBuildInputs = [ python ];
+            passAsFile = [ "expectedImagesJson" ];
           }
           ''
             python3 - <<'PY'
             import json
+            import os
             import pathlib
             import re
             import yaml
@@ -159,6 +217,8 @@
             images_path = stack / "images.json"
             assert images_path.is_file(), "Missing images.json"
             images = json.loads(images_path.read_text(encoding="utf-8"))
+            expected_images = json.loads(pathlib.Path(os.environ["expectedImagesJsonPath"]).read_text(encoding="utf-8"))
+            assert images == expected_images, "images.json differs from the real flake image output"
             expected_keys = {"app", "gateway", "ntfy", "cloudflared"}
             assert set(images.keys()) == expected_keys, (
                 f"images.json keys mismatch: got {sorted(images.keys())}, expected {sorted(expected_keys)}"
@@ -173,5 +233,6 @@
             PY
             touch "$out"
           '';
+      };
     };
 }
