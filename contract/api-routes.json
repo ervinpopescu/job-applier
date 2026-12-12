@@ -1,0 +1,5243 @@
+{
+  "source": "captured from Python app.openapi() and app.routes",
+  "openapi": {
+    "openapi": "3.1.0",
+    "info": {
+      "title": "Job Applier Web Dashboard",
+      "description": "Unified Web App for Scraping, AI Tailoring, and Automated Job Application",
+      "version": "1.0.0"
+    },
+    "paths": {
+      "/": {
+        "get": {
+          "summary": "Get Dashboard",
+          "description": "Render the dashboard with mandatory HTML revalidation headers.",
+          "operationId": "get_dashboard__get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "text/html": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/stats": {
+        "get": {
+          "summary": "Get Stats",
+          "description": "Returns aggregated pipeline and application metrics from the SQLite database.",
+          "operationId": "get_stats_api_stats_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Get Stats Api Stats Get"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications": {
+        "get": {
+          "summary": "List Applications",
+          "description": "Lists applications with unified scope filtering and queue state directly from SQLite.",
+          "operationId": "list_applications_api_applications_get",
+          "parameters": [
+            {
+              "name": "search",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Search keyword",
+                "title": "Search"
+              },
+              "description": "Search keyword"
+            },
+            {
+              "name": "status",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Filter by status (e.g. pending, applied)",
+                "title": "Status"
+              },
+              "description": "Filter by status (e.g. pending, applied)"
+            },
+            {
+              "name": "filter",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Unified status/scope filter: all, queued, action_required, pending, applied, skipped, failed",
+                "title": "Filter"
+              },
+              "description": "Unified status/scope filter: all, queued, action_required, pending, applied, skipped, failed"
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "maximum": 500,
+                "minimum": 1,
+                "default": 50,
+                "title": "Limit"
+              }
+            },
+            {
+              "name": "offset",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "title": "Offset"
+              }
+            },
+            {
+              "name": "queue_only",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "boolean",
+                "description": "Return only applications backed by an automation queue job",
+                "default": true,
+                "title": "Queue Only"
+              },
+              "description": "Return only applications backed by an automation queue job"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response List Applications Api Applications Get"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/{app_id}": {
+        "get": {
+          "summary": "Get Application",
+          "description": "Retrieves full details and file contents for a specific application.",
+          "operationId": "get_application_api_applications__app_id__get",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Get Application Api Applications  App Id  Get"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "delete": {
+          "summary": "Delete Application",
+          "description": "Persists an explicit queue dismissal and removes its generated folder when present.",
+          "operationId": "delete_application_api_applications__app_id__delete",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "title": "Response Delete Application Api Applications  App Id  Delete"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/{app_id}/update-cover-letter": {
+        "post": {
+          "summary": "Update Cover Letter",
+          "description": "Updates the cover letter text for an application.",
+          "operationId": "update_cover_letter_api_applications__app_id__update_cover_letter_post",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoverLetterUpdate"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "title": "Response Update Cover Letter Api Applications  App Id  Update Cover Letter Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/{app_id}/regenerate-cv": {
+        "post": {
+          "summary": "Regenerate Application Cv",
+          "description": "Re-triggers AI resume tailoring and PDF generation for an application package.",
+          "operationId": "regenerate_application_cv_api_applications__app_id__regenerate_cv_post",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Regenerate Application Cv Api Applications  App Id  Regenerate Cv Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/{app_id}/apply": {
+        "post": {
+          "summary": "Run Auto Apply For Job",
+          "description": "Enqueues an application for the durable automation worker (returns 202 Accepted).",
+          "operationId": "run_auto_apply_for_job_api_applications__app_id__apply_post",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "202": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Run Auto Apply For Job Api Applications  App Id  Apply Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/{app_id}/mark-done": {
+        "post": {
+          "summary": "Mark Application Done",
+          "description": "Moves an application package and commits its applied state with compensation.",
+          "operationId": "mark_application_done_api_applications__app_id__mark_done_post",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "title": "Response Mark Application Done Api Applications  App Id  Mark Done Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/cleanup": {
+        "post": {
+          "summary": "Cleanup Applications",
+          "description": "Archives and cleans up old pending applications from output/applications/.",
+          "operationId": "cleanup_applications_api_applications_cleanup_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Cleanup Applications Api Applications Cleanup Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/clear-failed": {
+        "post": {
+          "summary": "Clear Failed Applications",
+          "description": "Removes all application packages that failed submission from the queue and SQLite.",
+          "operationId": "clear_failed_applications_api_applications_clear_failed_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Clear Failed Applications Api Applications Clear Failed Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/prune-inactive": {
+        "post": {
+          "summary": "Prune Inactive Applications",
+          "description": "Scans all queued applications, verifies live active status, and removes expired/closed jobs.",
+          "operationId": "prune_inactive_applications_api_applications_prune_inactive_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Prune Inactive Applications Api Applications Prune Inactive Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/prune-by-region": {
+        "post": {
+          "summary": "Prune By Region",
+          "description": "Prunes queued applications that do not match the specified region or country scope.",
+          "operationId": "prune_by_region_api_applications_prune_by_region_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PruneRegionRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Prune By Region Api Applications Prune By Region Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/prune-duplicates": {
+        "post": {
+          "summary": "Prune Duplicates Endpoint",
+          "description": "Scans pending applications and removes duplicate packages matching canonical URLs or identical roles.",
+          "operationId": "prune_duplicates_endpoint_api_applications_prune_duplicates_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Prune Duplicates Endpoint Api Applications Prune Duplicates Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/status": {
+        "get": {
+          "summary": "Get Automation Status",
+          "description": "Returns real-time browser automation HUD monitoring status, queue metrics, and runtime controls.",
+          "operationId": "get_automation_status_api_automation_status_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Get Automation Status Api Automation Status Get"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/notifications": {
+        "get": {
+          "summary": "Get Notifications Endpoint",
+          "description": "Retrieves durable notifications with monotonic ordering, unread filtering,\nand aggregate stats.",
+          "operationId": "get_notifications_endpoint_api_notifications_get",
+          "parameters": [
+            {
+              "name": "after",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Notification ID or integer ID to fetch after",
+                "title": "After"
+              },
+              "description": "Notification ID or integer ID to fetch after"
+            },
+            {
+              "name": "unread_only",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "boolean",
+                "description": "Filter for unacknowledged notifications only",
+                "default": false,
+                "title": "Unread Only"
+              },
+              "description": "Filter for unacknowledged notifications only"
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "maximum": 200,
+                "minimum": 1,
+                "description": "Max notifications to return",
+                "default": 50,
+                "title": "Limit"
+              },
+              "description": "Max notifications to return"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Get Notifications Endpoint Api Notifications Get"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "delete": {
+          "summary": "Clear All Notifications Endpoint",
+          "description": "Clears all notifications.",
+          "operationId": "clear_all_notifications_endpoint_api_notifications_delete",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Clear All Notifications Endpoint Api Notifications Delete"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/notifications/{notification_id}/ack": {
+        "post": {
+          "summary": "Ack Notification Endpoint",
+          "description": "Idempotently acknowledges a notification.\nDistinct from job resolution/resumption: acknowledging never resumes automation.",
+          "operationId": "ack_notification_endpoint_api_notifications__notification_id__ack_post",
+          "parameters": [
+            {
+              "name": "notification_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Notification Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Ack Notification Endpoint Api Notifications  Notification Id  Ack Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/notifications/ack-all": {
+        "post": {
+          "summary": "Ack All Notifications Endpoint",
+          "description": "Idempotently acknowledges all unacknowledged notifications.",
+          "operationId": "ack_all_notifications_endpoint_api_notifications_ack_all_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/AckAllNotificationsRequest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Body"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Ack All Notifications Endpoint Api Notifications Ack All Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/notifications/{notification_id}": {
+        "delete": {
+          "summary": "Delete Notification Endpoint",
+          "description": "Deletes a single notification.",
+          "operationId": "delete_notification_endpoint_api_notifications__notification_id__delete",
+          "parameters": [
+            {
+              "name": "notification_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Notification Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Delete Notification Endpoint Api Notifications  Notification Id  Delete"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/notifications/clear": {
+        "post": {
+          "summary": "Clear All Notifications Endpoint",
+          "description": "Clears all notifications.",
+          "operationId": "clear_all_notifications_endpoint_api_notifications_clear_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Clear All Notifications Endpoint Api Notifications Clear Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/notifications/dispatch": {
+        "post": {
+          "summary": "Dispatch Notifications Endpoint",
+          "description": "Triggers delivery of pending notifications from outbox to mobile/ntfy push channel.",
+          "operationId": "dispatch_notifications_endpoint_api_notifications_dispatch_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Dispatch Notifications Endpoint Api Notifications Dispatch Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/takeover/status": {
+        "get": {
+          "summary": "Takeover Status Endpoint",
+          "description": "Returns takeover status and whether this authenticated viewer owns the lease.",
+          "operationId": "takeover_status_endpoint_api_automation_takeover_status_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Takeover Status Endpoint Api Automation Takeover Status Get"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/takeover/claim": {
+        "post": {
+          "summary": "Claim Takeover Endpoint",
+          "description": "Claims exclusive operator takeover lease.\nAtomically pauses the worker and enables write/input transport.",
+          "operationId": "claim_takeover_endpoint_api_automation_takeover_claim_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverClaimRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Claim Takeover Endpoint Api Automation Takeover Claim Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/takeover/renew": {
+        "post": {
+          "summary": "Renew Takeover Endpoint",
+          "description": "Renews the still-valid lease held by the verified current viewer.",
+          "operationId": "renew_takeover_endpoint_api_automation_takeover_renew_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/TakeoverRenewRequest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Body"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Renew Takeover Endpoint Api Automation Takeover Renew Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/takeover/release": {
+        "post": {
+          "summary": "Release Takeover Endpoint",
+          "description": "Releases operator takeover lease.\nWorker remains paused awaiting safe resume revalidation.",
+          "operationId": "release_takeover_endpoint_api_automation_takeover_release_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverReleaseRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Release Takeover Endpoint Api Automation Takeover Release Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/takeover/reopen-auth": {
+        "post": {
+          "summary": "Reopen Auth Session Endpoint",
+          "description": "Reopens an auth-paused job only for the current takeover owner.",
+          "operationId": "reopen_auth_session_endpoint_api_automation_takeover_reopen_auth_post",
+          "parameters": [
+            {
+              "name": "job_id",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Job Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Reopen Auth Session Endpoint Api Automation Takeover Reopen Auth Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/takeover/resume": {
+        "post": {
+          "summary": "Resume From Takeover Endpoint",
+          "description": "Performs safe resume revalidation (domain check, completion check, challenge check)\nbefore clearing takeover and unpausing automation for the current owner.",
+          "operationId": "resume_from_takeover_endpoint_api_automation_takeover_resume_post",
+          "parameters": [
+            {
+              "name": "job_id",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Job Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Resume From Takeover Endpoint Api Automation Takeover Resume Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/pause": {
+        "post": {
+          "summary": "Pause Automation Endpoint",
+          "description": "Sets global automation pause, enforcing takeover ownership if a lease is active.",
+          "operationId": "pause_automation_endpoint_api_automation_pause_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Pause Automation Endpoint Api Automation Pause Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/resume": {
+        "post": {
+          "summary": "Resume Automation Endpoint",
+          "description": "Resumes global automation after safe resume revalidation.",
+          "operationId": "resume_automation_endpoint_api_automation_resume_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Resume Automation Endpoint Api Automation Resume Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/stop": {
+        "post": {
+          "summary": "Stop Automation Endpoint",
+          "description": "Engages emergency stop for automation workers, revoking leases and emitting alert.",
+          "operationId": "stop_automation_endpoint_api_automation_stop_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Stop Automation Endpoint Api Automation Stop Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/clear-state": {
+        "post": {
+          "summary": "Clear Automation State Endpoint",
+          "description": "Fully clears automation state, enforcing takeover ownership if a lease is active.",
+          "operationId": "clear_automation_state_endpoint_api_automation_clear_state_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Clear Automation State Endpoint Api Automation Clear State Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/jobs/{job_id}/cancel": {
+        "post": {
+          "summary": "Cancel Job Endpoint",
+          "description": "Cancels a specific automation job.",
+          "operationId": "cancel_job_endpoint_api_automation_jobs__job_id__cancel_post",
+          "parameters": [
+            {
+              "name": "job_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Job Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Cancel Job Endpoint Api Automation Jobs  Job Id  Cancel Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/jobs/{job_id}/skip": {
+        "post": {
+          "summary": "Skip Job Endpoint",
+          "description": "Skips a specific automation job.",
+          "operationId": "skip_job_endpoint_api_automation_jobs__job_id__skip_post",
+          "parameters": [
+            {
+              "name": "job_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Job Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Skip Job Endpoint Api Automation Jobs  Job Id  Skip Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/jobs/{job_id}/resolve": {
+        "post": {
+          "summary": "Resolve Job Endpoint",
+          "description": "Resolves an exception (e.g. provides approved screening answer or confirms manual login) and resumes job.",
+          "operationId": "resolve_job_endpoint_api_automation_jobs__job_id__resolve_post",
+          "parameters": [
+            {
+              "name": "job_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Job Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveJobRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Resolve Job Endpoint Api Automation Jobs  Job Id  Resolve Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/applications/{app_id}/status": {
+        "get": {
+          "summary": "Application Automation Status Endpoint",
+          "description": "Returns durable, sanitized automation status for an application.",
+          "operationId": "application_automation_status_endpoint_api_automation_applications__app_id__status_get",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            },
+            {
+              "name": "job_id",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Job Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Application Automation Status Endpoint Api Automation Applications  App Id  Status Get"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/applications/{app_id}/events": {
+        "get": {
+          "summary": "Application Automation Events Endpoint",
+          "description": "Returns bounded, ordered, sanitized event history for an application.",
+          "operationId": "application_automation_events_endpoint_api_automation_applications__app_id__events_get",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            },
+            {
+              "name": "job_id",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Job Id"
+              }
+            },
+            {
+              "name": "after",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "title": "After"
+              }
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "maximum": 100,
+                "minimum": 1,
+                "default": 100,
+                "title": "Limit"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Application Automation Events Endpoint Api Automation Applications  App Id  Events Get"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/funnel": {
+        "get": {
+          "summary": "Automation Funnel Endpoint",
+          "description": "Returns accurate durable automation funnel metrics, separate from artifacts.",
+          "operationId": "automation_funnel_endpoint_api_automation_funnel_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Automation Funnel Endpoint Api Automation Funnel Get"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/events": {
+        "get": {
+          "summary": "Stream Automation Events",
+          "description": "Streams server-sent events (SSE) for real-time automation progress and audit replay.",
+          "operationId": "stream_automation_events_api_automation_events_get",
+          "parameters": [
+            {
+              "name": "after",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Event ID to resume streaming from",
+                "title": "After"
+              },
+              "description": "Event ID to resume streaming from"
+            },
+            {
+              "name": "replay",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "boolean",
+                "description": "Replay historical events from beginning",
+                "default": false,
+                "title": "Replay"
+              },
+              "description": "Replay historical events from beginning"
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/auth/viewer-gate": {
+        "get": {
+          "summary": "Viewer Gate Endpoint",
+          "description": "Gateway authorization endpoint for noVNC HTTP and WebSocket upgrade requests.\nValidates Cloudflare Access assertion, exact identity allowlist, and Origin header.\nReturns HTTP 200 with X-Viewer-Expires-In header if authorized, or 401/403 if rejected.",
+          "operationId": "viewer_gate_endpoint_api_auth_viewer_gate_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            }
+          }
+        },
+        "head": {
+          "summary": "Viewer Gate Endpoint",
+          "description": "Gateway authorization endpoint for noVNC HTTP and WebSocket upgrade requests.\nValidates Cloudflare Access assertion, exact identity allowlist, and Origin header.\nReturns HTTP 200 with X-Viewer-Expires-In header if authorized, or 401/403 if rejected.",
+          "operationId": "viewer_gate_endpoint_api_auth_viewer_gate_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            }
+          }
+        }
+      },
+      "/browser/{asset_path}": {
+        "get": {
+          "summary": "Browser Asset Endpoint",
+          "description": "Serves noVNC static assets with fallback to runtime websockify.",
+          "operationId": "browser_asset_endpoint_browser__asset_path__get",
+          "parameters": [
+            {
+              "name": "asset_path",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Asset Path"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/browser": {
+        "get": {
+          "summary": "Browser Root Endpoint",
+          "description": "Redirects or serves vnc_lite.html for /browser.",
+          "operationId": "browser_root_endpoint_browser_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/automation/submit-code": {
+        "post": {
+          "summary": "Submit Verification Code",
+          "description": "Submits a verification code only for the current takeover owner.",
+          "operationId": "submit_verification_code_api_automation_submit_code_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmitCodeRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Submit Verification Code Api Automation Submit Code Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/auth/status": {
+        "get": {
+          "summary": "Get Auth Status",
+          "description": "Returns platform authentication status for LinkedIn, BestJobs, eJobs, and Google.",
+          "operationId": "get_auth_status_api_auth_status_get",
+          "parameters": [
+            {
+              "name": "browser",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Browser"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Get Auth Status Api Auth Status Get"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/auth/login": {
+        "post": {
+          "summary": "Launch Auth Login",
+          "description": "Launches an interactive headed browser session to log in to a platform and save cookies.",
+          "operationId": "launch_auth_login_api_auth_login_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthLoginRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Launch Auth Login Api Auth Login Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/auth/sync-chrome": {
+        "post": {
+          "summary": "Sync Chrome Cookies",
+          "description": "Syncs existing authenticated sessions from desktop Chrome into the persistent profile.",
+          "operationId": "sync_chrome_cookies_api_auth_sync_chrome_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Sync Chrome Cookies Api Auth Sync Chrome Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/applications/{app_id}/diagnostics": {
+        "get": {
+          "summary": "Get Application Diagnostics",
+          "description": "Retrieves full diagnostic logs, failure screenshots, and DOM inspection for an application.",
+          "operationId": "get_application_diagnostics_api_applications__app_id__diagnostics_get",
+          "parameters": [
+            {
+              "name": "app_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "App Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Get Application Diagnostics Api Applications  App Id  Diagnostics Get"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/batch-apply": {
+        "post": {
+          "summary": "Batch Apply",
+          "description": "Enqueues multiple applications into the durable automation queue (returns 202 Accepted).",
+          "operationId": "batch_apply_api_batch_apply_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchApplyRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "202": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Batch Apply Api Batch Apply Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/tracker": {
+        "get": {
+          "summary": "Get Tracker Data",
+          "description": "Returns applications from the tracker CSV with optional status filtering and folders in applied/.",
+          "operationId": "get_tracker_data_api_tracker_get",
+          "parameters": [
+            {
+              "name": "status",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Status"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Response Get Tracker Data Api Tracker Get"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/tracker/export": {
+        "get": {
+          "summary": "Export Tracker Csv Endpoint",
+          "description": "Streams a dynamically generated CSV export of all applications directly from SQLite.",
+          "operationId": "export_tracker_csv_endpoint_api_tracker_export_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/tracker/update-status": {
+        "post": {
+          "summary": "Update Tracker Job Status",
+          "description": "Updates status for a tracked job (e.g. interviewing, offered, rejected).",
+          "operationId": "update_tracker_job_status_api_tracker_update_status_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusUpdateRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "type": "object",
+                    "title": "Response Update Tracker Job Status Api Tracker Update Status Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/export": {
+        "get": {
+          "summary": "Export Applications Bundle",
+          "description": "Creates and downloads a portable .zip backup containing all applications, database mappings, and profile.",
+          "operationId": "export_applications_bundle_api_export_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/import": {
+        "post": {
+          "summary": "Import Applications Bundle",
+          "description": "Uploads and merges a portable backup .zip bundle from another machine.",
+          "operationId": "import_applications_bundle_api_import_post",
+          "requestBody": {
+            "content": {
+              "multipart/form-data": {
+                "schema": {
+                  "$ref": "#/components/schemas/Body_import_applications_bundle_api_import_post"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "title": "Response Import Applications Bundle Api Import Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/tracker/requeue": {
+        "post": {
+          "summary": "Requeue Application",
+          "description": "Moves an application from output/applied back to output/applications, syncs SQLite & CSV, and enqueues to automation_jobs.",
+          "operationId": "requeue_application_api_tracker_requeue_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequeueRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Requeue Application Api Tracker Requeue Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/tracker/batch-requeue": {
+        "post": {
+          "summary": "Batch Requeue Applications",
+          "description": "Batch requeues multiple applications, moves applied folders, updates tracker & SQLite, and enqueues to automation_jobs.",
+          "operationId": "batch_requeue_applications_api_tracker_batch_requeue_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchRequeueRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Batch Requeue Applications Api Tracker Batch Requeue Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/resume/main": {
+        "get": {
+          "summary": "Get Main Resume",
+          "description": "Returns a sanitized main resume and starts locked PDF generation when needed.",
+          "operationId": "get_main_resume_api_resume_main_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Get Main Resume Api Resume Main Get"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/resume/main.pdf": {
+        "get": {
+          "summary": "Get Main Resume Pdf",
+          "description": "Serves the generated main resume PDF only after a current artifact exists.",
+          "operationId": "get_main_resume_pdf_api_resume_main_pdf_get",
+          "parameters": [
+            {
+              "name": "download",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "boolean",
+                "default": false,
+                "title": "Download"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/profile": {
+        "get": {
+          "summary": "Get Profile",
+          "description": "Returns candidate profile data.",
+          "operationId": "get_profile_api_profile_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Get Profile Api Profile Get"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "post": {
+          "summary": "Update Profile",
+          "description": "Updates candidate profile in data/candidate_profile.json preserving unmentioned fields.",
+          "operationId": "update_profile_api_profile_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Body"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Update Profile Api Profile Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/pipeline/run": {
+        "post": {
+          "summary": "Trigger Pipeline",
+          "description": "Triggers scraping + tailoring pipeline in background.",
+          "operationId": "trigger_pipeline_api_pipeline_run_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineRunRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Trigger Pipeline Api Pipeline Run Post"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/pipeline/status": {
+        "get": {
+          "summary": "Get Pipeline Status",
+          "description": "Returns live status and log output of the scraping/tailoring pipeline.",
+          "operationId": "get_pipeline_status_api_pipeline_status_get",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "title": "Response Get Pipeline Status Api Pipeline Status Get"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/logs/clear": {
+        "post": {
+          "summary": "Clear System Logs",
+          "description": "Clears in-memory log buffer.",
+          "operationId": "clear_system_logs_api_logs_clear_post",
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "type": "object",
+                    "title": "Response Clear System Logs Api Logs Clear Post"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "components": {
+      "schemas": {
+        "AckAllNotificationsRequest": {
+          "properties": {
+            "up_to_id": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Up To Id"
+            }
+          },
+          "type": "object",
+          "title": "AckAllNotificationsRequest"
+        },
+        "ApplyRequest": {
+          "properties": {
+            "mode": {
+              "type": "string",
+              "title": "Mode",
+              "default": "assisted"
+            },
+            "headless": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Headless"
+            },
+            "browser": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Browser"
+            }
+          },
+          "type": "object",
+          "title": "ApplyRequest"
+        },
+        "AuthLoginRequest": {
+          "properties": {
+            "platform": {
+              "type": "string",
+              "title": "Platform"
+            },
+            "timeout": {
+              "type": "integer",
+              "title": "Timeout",
+              "default": 180
+            },
+            "browser": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Browser"
+            }
+          },
+          "type": "object",
+          "required": [
+            "platform"
+          ],
+          "title": "AuthLoginRequest"
+        },
+        "BatchApplyRequest": {
+          "properties": {
+            "app_ids": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "App Ids"
+            },
+            "count": {
+              "type": "integer",
+              "maximum": 100.0,
+              "minimum": 1.0,
+              "title": "Count",
+              "default": 5
+            },
+            "mode": {
+              "type": "string",
+              "title": "Mode",
+              "default": "assisted"
+            },
+            "headless": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Headless"
+            },
+            "browser": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Browser"
+            }
+          },
+          "type": "object",
+          "title": "BatchApplyRequest"
+        },
+        "BatchRequeueRequest": {
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/components/schemas/RequeueRequest"
+              },
+              "type": "array",
+              "title": "Items"
+            },
+            "requeue_all": {
+              "type": "boolean",
+              "title": "Requeue All",
+              "default": false
+            },
+            "status_filter": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status Filter"
+            }
+          },
+          "type": "object",
+          "title": "BatchRequeueRequest"
+        },
+        "Body_import_applications_bundle_api_import_post": {
+          "properties": {
+            "file": {
+              "type": "string",
+              "format": "binary",
+              "contentMediaType": "application/octet-stream",
+              "title": "File"
+            }
+          },
+          "type": "object",
+          "required": [
+            "file"
+          ],
+          "title": "Body_import_applications_bundle_api_import_post"
+        },
+        "CleanupRequest": {
+          "properties": {
+            "older_than_days": {
+              "type": "integer",
+              "title": "Older Than Days",
+              "default": 1
+            },
+            "archive": {
+              "type": "boolean",
+              "title": "Archive",
+              "default": true
+            }
+          },
+          "type": "object",
+          "title": "CleanupRequest"
+        },
+        "CoverLetterUpdate": {
+          "properties": {
+            "cover_letter": {
+              "type": "string",
+              "title": "Cover Letter"
+            }
+          },
+          "type": "object",
+          "required": [
+            "cover_letter"
+          ],
+          "title": "CoverLetterUpdate"
+        },
+        "HTTPValidationError": {
+          "properties": {
+            "detail": {
+              "items": {
+                "$ref": "#/components/schemas/ValidationError"
+              },
+              "type": "array",
+              "title": "Detail"
+            }
+          },
+          "type": "object",
+          "title": "HTTPValidationError"
+        },
+        "PipelineRunRequest": {
+          "properties": {
+            "terms": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "title": "Terms"
+            },
+            "locations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "title": "Locations"
+            },
+            "limit": {
+              "type": "integer",
+              "title": "Limit",
+              "default": 20
+            },
+            "sites": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "title": "Sites"
+            },
+            "auto_apply": {
+              "type": "boolean",
+              "title": "Auto Apply",
+              "default": false
+            },
+            "is_remote": {
+              "type": "boolean",
+              "title": "Is Remote",
+              "default": false
+            },
+            "region": {
+              "type": "string",
+              "title": "Region",
+              "default": "EMEA"
+            },
+            "countries": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "title": "Countries"
+            },
+            "strict_region": {
+              "type": "boolean",
+              "title": "Strict Region",
+              "default": true
+            }
+          },
+          "type": "object",
+          "title": "PipelineRunRequest"
+        },
+        "PruneRegionRequest": {
+          "properties": {
+            "region": {
+              "type": "string",
+              "title": "Region",
+              "default": "EMEA"
+            },
+            "countries": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "title": "Countries"
+            },
+            "strict": {
+              "type": "boolean",
+              "title": "Strict",
+              "default": true
+            }
+          },
+          "type": "object",
+          "title": "PruneRegionRequest"
+        },
+        "RequeueRequest": {
+          "properties": {
+            "job_url": {
+              "type": "string",
+              "title": "Job Url",
+              "default": ""
+            },
+            "folder_name": {
+              "type": "string",
+              "title": "Folder Name",
+              "default": ""
+            }
+          },
+          "type": "object",
+          "title": "RequeueRequest"
+        },
+        "ResolveJobRequest": {
+          "properties": {
+            "resolution_type": {
+              "type": "string",
+              "title": "Resolution Type",
+              "default": "continue"
+            },
+            "answer_value": {
+              "type": "string",
+              "title": "Answer Value",
+              "default": ""
+            },
+            "question_key": {
+              "type": "string",
+              "title": "Question Key",
+              "default": ""
+            },
+            "approved_scope": {
+              "type": "string",
+              "title": "Approved Scope",
+              "default": "global"
+            },
+            "force": {
+              "type": "boolean",
+              "title": "Force",
+              "default": false
+            }
+          },
+          "type": "object",
+          "title": "ResolveJobRequest"
+        },
+        "StatusUpdateRequest": {
+          "properties": {
+            "job_url": {
+              "type": "string",
+              "title": "Job Url"
+            },
+            "status": {
+              "type": "string",
+              "title": "Status"
+            },
+            "notes": {
+              "type": "string",
+              "title": "Notes",
+              "default": ""
+            }
+          },
+          "type": "object",
+          "required": [
+            "job_url",
+            "status"
+          ],
+          "title": "StatusUpdateRequest"
+        },
+        "SubmitCodeRequest": {
+          "properties": {
+            "code": {
+              "type": "string",
+              "title": "Code"
+            }
+          },
+          "type": "object",
+          "required": [
+            "code"
+          ],
+          "title": "SubmitCodeRequest"
+        },
+        "TakeoverClaimRequest": {
+          "properties": {
+            "owner": {
+              "type": "string",
+              "title": "Owner",
+              "default": "operator"
+            },
+            "lease_seconds": {
+              "type": "integer",
+              "maximum": 300.0,
+              "minimum": 1.0,
+              "title": "Lease Seconds",
+              "description": "Takeover lease duration in seconds (1-300).",
+              "default": 300
+            }
+          },
+          "type": "object",
+          "title": "TakeoverClaimRequest"
+        },
+        "TakeoverReleaseRequest": {
+          "properties": {
+            "owner": {
+              "type": "string",
+              "title": "Owner",
+              "default": "operator"
+            },
+            "force": {
+              "type": "boolean",
+              "title": "Force",
+              "default": false
+            }
+          },
+          "type": "object",
+          "title": "TakeoverReleaseRequest"
+        },
+        "TakeoverRenewRequest": {
+          "properties": {
+            "owner": {
+              "type": "string",
+              "title": "Owner",
+              "default": "operator"
+            },
+            "lease_seconds": {
+              "type": "integer",
+              "maximum": 300.0,
+              "minimum": 1.0,
+              "title": "Lease Seconds",
+              "description": "Takeover lease duration in seconds (1-300).",
+              "default": 300
+            }
+          },
+          "type": "object",
+          "title": "TakeoverRenewRequest"
+        },
+        "ValidationError": {
+          "properties": {
+            "loc": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "type": "array",
+              "title": "Location"
+            },
+            "msg": {
+              "type": "string",
+              "title": "Message"
+            },
+            "type": {
+              "type": "string",
+              "title": "Error Type"
+            },
+            "input": {
+              "title": "Input"
+            },
+            "ctx": {
+              "type": "object",
+              "title": "Context"
+            }
+          },
+          "type": "object",
+          "required": [
+            "loc",
+            "msg",
+            "type"
+          ],
+          "title": "ValidationError"
+        }
+      }
+    }
+  },
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/",
+      "operationId": "get_dashboard__get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "text/html": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/stats",
+      "operationId": "get_stats_api_stats_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Get Stats Api Stats Get"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/applications",
+      "operationId": "list_applications_api_applications_get",
+      "parameters": [
+        {
+          "name": "search",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Search keyword",
+            "title": "Search"
+          },
+          "description": "Search keyword"
+        },
+        {
+          "name": "status",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Filter by status (e.g. pending, applied)",
+            "title": "Status"
+          },
+          "description": "Filter by status (e.g. pending, applied)"
+        },
+        {
+          "name": "filter",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unified status/scope filter: all, queued, action_required, pending, applied, skipped, failed",
+            "title": "Filter"
+          },
+          "description": "Unified status/scope filter: all, queued, action_required, pending, applied, skipped, failed"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "maximum": 500,
+            "minimum": 1,
+            "default": 50,
+            "title": "Limit"
+          }
+        },
+        {
+          "name": "offset",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "title": "Offset"
+          }
+        },
+        {
+          "name": "queue_only",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "boolean",
+            "description": "Return only applications backed by an automation queue job",
+            "default": true,
+            "title": "Queue Only"
+          },
+          "description": "Return only applications backed by an automation queue job"
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response List Applications Api Applications Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/applications/{app_id}",
+      "operationId": "get_application_api_applications__app_id__get",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Get Application Api Applications  App Id  Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/applications/{app_id}",
+      "operationId": "delete_application_api_applications__app_id__delete",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Response Delete Application Api Applications  App Id  Delete"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/{app_id}/update-cover-letter",
+      "operationId": "update_cover_letter_api_applications__app_id__update_cover_letter_post",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/CoverLetterUpdate"
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Response Update Cover Letter Api Applications  App Id  Update Cover Letter Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/{app_id}/regenerate-cv",
+      "operationId": "regenerate_application_cv_api_applications__app_id__regenerate_cv_post",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Regenerate Application Cv Api Applications  App Id  Regenerate Cv Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/{app_id}/apply",
+      "operationId": "run_auto_apply_for_job_api_applications__app_id__apply_post",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApplyRequest"
+            }
+          }
+        }
+      },
+      "responses": {
+        "202": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Run Auto Apply For Job Api Applications  App Id  Apply Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/{app_id}/mark-done",
+      "operationId": "mark_application_done_api_applications__app_id__mark_done_post",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Response Mark Application Done Api Applications  App Id  Mark Done Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/cleanup",
+      "operationId": "cleanup_applications_api_applications_cleanup_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/CleanupRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Cleanup Applications Api Applications Cleanup Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/clear-failed",
+      "operationId": "clear_failed_applications_api_applications_clear_failed_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Clear Failed Applications Api Applications Clear Failed Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/prune-inactive",
+      "operationId": "prune_inactive_applications_api_applications_prune_inactive_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Prune Inactive Applications Api Applications Prune Inactive Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/prune-by-region",
+      "operationId": "prune_by_region_api_applications_prune_by_region_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/PruneRegionRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Prune By Region Api Applications Prune By Region Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/applications/prune-duplicates",
+      "operationId": "prune_duplicates_endpoint_api_applications_prune_duplicates_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Prune Duplicates Endpoint Api Applications Prune Duplicates Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/automation/status",
+      "operationId": "get_automation_status_api_automation_status_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Get Automation Status Api Automation Status Get"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/notifications",
+      "operationId": "get_notifications_endpoint_api_notifications_get",
+      "parameters": [
+        {
+          "name": "after",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Notification ID or integer ID to fetch after",
+            "title": "After"
+          },
+          "description": "Notification ID or integer ID to fetch after"
+        },
+        {
+          "name": "unread_only",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "boolean",
+            "description": "Filter for unacknowledged notifications only",
+            "default": false,
+            "title": "Unread Only"
+          },
+          "description": "Filter for unacknowledged notifications only"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "description": "Max notifications to return",
+            "default": 50,
+            "title": "Limit"
+          },
+          "description": "Max notifications to return"
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Get Notifications Endpoint Api Notifications Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/notifications",
+      "operationId": "clear_all_notifications_endpoint_api_notifications_delete",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Clear All Notifications Endpoint Api Notifications Delete"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/notifications/{notification_id}/ack",
+      "operationId": "ack_notification_endpoint_api_notifications__notification_id__ack_post",
+      "parameters": [
+        {
+          "name": "notification_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Notification Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Ack Notification Endpoint Api Notifications  Notification Id  Ack Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/notifications/ack-all",
+      "operationId": "ack_all_notifications_endpoint_api_notifications_ack_all_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AckAllNotificationsRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Body"
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Ack All Notifications Endpoint Api Notifications Ack All Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/notifications/{notification_id}",
+      "operationId": "delete_notification_endpoint_api_notifications__notification_id__delete",
+      "parameters": [
+        {
+          "name": "notification_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Notification Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Delete Notification Endpoint Api Notifications  Notification Id  Delete"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/notifications/clear",
+      "operationId": "clear_all_notifications_endpoint_api_notifications_clear_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Clear All Notifications Endpoint Api Notifications Clear Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/notifications/dispatch",
+      "operationId": "dispatch_notifications_endpoint_api_notifications_dispatch_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Dispatch Notifications Endpoint Api Notifications Dispatch Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/automation/takeover/status",
+      "operationId": "takeover_status_endpoint_api_automation_takeover_status_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Takeover Status Endpoint Api Automation Takeover Status Get"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/takeover/claim",
+      "operationId": "claim_takeover_endpoint_api_automation_takeover_claim_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/TakeoverClaimRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Claim Takeover Endpoint Api Automation Takeover Claim Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/takeover/renew",
+      "operationId": "renew_takeover_endpoint_api_automation_takeover_renew_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/TakeoverRenewRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Body"
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Renew Takeover Endpoint Api Automation Takeover Renew Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/takeover/release",
+      "operationId": "release_takeover_endpoint_api_automation_takeover_release_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/TakeoverReleaseRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Release Takeover Endpoint Api Automation Takeover Release Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/takeover/reopen-auth",
+      "operationId": "reopen_auth_session_endpoint_api_automation_takeover_reopen_auth_post",
+      "parameters": [
+        {
+          "name": "job_id",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Reopen Auth Session Endpoint Api Automation Takeover Reopen Auth Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/takeover/resume",
+      "operationId": "resume_from_takeover_endpoint_api_automation_takeover_resume_post",
+      "parameters": [
+        {
+          "name": "job_id",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Resume From Takeover Endpoint Api Automation Takeover Resume Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/pause",
+      "operationId": "pause_automation_endpoint_api_automation_pause_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Pause Automation Endpoint Api Automation Pause Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/resume",
+      "operationId": "resume_automation_endpoint_api_automation_resume_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Resume Automation Endpoint Api Automation Resume Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/stop",
+      "operationId": "stop_automation_endpoint_api_automation_stop_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Stop Automation Endpoint Api Automation Stop Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/clear-state",
+      "operationId": "clear_automation_state_endpoint_api_automation_clear_state_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Clear Automation State Endpoint Api Automation Clear State Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/jobs/{job_id}/cancel",
+      "operationId": "cancel_job_endpoint_api_automation_jobs__job_id__cancel_post",
+      "parameters": [
+        {
+          "name": "job_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Job Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Cancel Job Endpoint Api Automation Jobs  Job Id  Cancel Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/jobs/{job_id}/skip",
+      "operationId": "skip_job_endpoint_api_automation_jobs__job_id__skip_post",
+      "parameters": [
+        {
+          "name": "job_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Job Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Skip Job Endpoint Api Automation Jobs  Job Id  Skip Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/jobs/{job_id}/resolve",
+      "operationId": "resolve_job_endpoint_api_automation_jobs__job_id__resolve_post",
+      "parameters": [
+        {
+          "name": "job_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Job Id"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ResolveJobRequest"
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Resolve Job Endpoint Api Automation Jobs  Job Id  Resolve Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/automation/applications/{app_id}/status",
+      "operationId": "application_automation_status_endpoint_api_automation_applications__app_id__status_get",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        },
+        {
+          "name": "job_id",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Application Automation Status Endpoint Api Automation Applications  App Id  Status Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/automation/applications/{app_id}/events",
+      "operationId": "application_automation_events_endpoint_api_automation_applications__app_id__events_get",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        },
+        {
+          "name": "job_id",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          }
+        },
+        {
+          "name": "after",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "title": "After"
+          }
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "maximum": 100,
+            "minimum": 1,
+            "default": 100,
+            "title": "Limit"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Application Automation Events Endpoint Api Automation Applications  App Id  Events Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/automation/funnel",
+      "operationId": "automation_funnel_endpoint_api_automation_funnel_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Automation Funnel Endpoint Api Automation Funnel Get"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/automation/events",
+      "operationId": "stream_automation_events_api_automation_events_get",
+      "parameters": [
+        {
+          "name": "after",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Event ID to resume streaming from",
+            "title": "After"
+          },
+          "description": "Event ID to resume streaming from"
+        },
+        {
+          "name": "replay",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "boolean",
+            "description": "Replay historical events from beginning",
+            "default": false,
+            "title": "Replay"
+          },
+          "description": "Replay historical events from beginning"
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/viewer-gate",
+      "operationId": "viewer_gate_endpoint_api_auth_viewer_gate_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/browser/{asset_path}",
+      "operationId": "browser_asset_endpoint_browser__asset_path__get",
+      "parameters": [
+        {
+          "name": "asset_path",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Asset Path"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/browser",
+      "operationId": "browser_root_endpoint_browser_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/automation/submit-code",
+      "operationId": "submit_verification_code_api_automation_submit_code_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/SubmitCodeRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Submit Verification Code Api Automation Submit Code Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/status",
+      "operationId": "get_auth_status_api_auth_status_get",
+      "parameters": [
+        {
+          "name": "browser",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Browser"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Get Auth Status Api Auth Status Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/login",
+      "operationId": "launch_auth_login_api_auth_login_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AuthLoginRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Launch Auth Login Api Auth Login Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/sync-chrome",
+      "operationId": "sync_chrome_cookies_api_auth_sync_chrome_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Sync Chrome Cookies Api Auth Sync Chrome Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/applications/{app_id}/diagnostics",
+      "operationId": "get_application_diagnostics_api_applications__app_id__diagnostics_get",
+      "parameters": [
+        {
+          "name": "app_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "App Id"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Get Application Diagnostics Api Applications  App Id  Diagnostics Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/batch-apply",
+      "operationId": "batch_apply_api_batch_apply_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/BatchApplyRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "202": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Batch Apply Api Batch Apply Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/tracker",
+      "operationId": "get_tracker_data_api_tracker_get",
+      "parameters": [
+        {
+          "name": "status",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Get Tracker Data Api Tracker Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/tracker/export",
+      "operationId": "export_tracker_csv_endpoint_api_tracker_export_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/tracker/update-status",
+      "operationId": "update_tracker_job_status_api_tracker_update_status_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StatusUpdateRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object",
+                "title": "Response Update Tracker Job Status Api Tracker Update Status Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/export",
+      "operationId": "export_applications_bundle_api_export_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/import",
+      "operationId": "import_applications_bundle_api_import_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "multipart/form-data": {
+            "schema": {
+              "$ref": "#/components/schemas/Body_import_applications_bundle_api_import_post"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Response Import Applications Bundle Api Import Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/tracker/requeue",
+      "operationId": "requeue_application_api_tracker_requeue_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/RequeueRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Requeue Application Api Tracker Requeue Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/tracker/batch-requeue",
+      "operationId": "batch_requeue_applications_api_tracker_batch_requeue_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/BatchRequeueRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Batch Requeue Applications Api Tracker Batch Requeue Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/resume/main",
+      "operationId": "get_main_resume_api_resume_main_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Get Main Resume Api Resume Main Get"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/resume/main.pdf",
+      "operationId": "get_main_resume_pdf_api_resume_main_pdf_get",
+      "parameters": [
+        {
+          "name": "download",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "boolean",
+            "default": false,
+            "title": "Download"
+          }
+        }
+      ],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/profile",
+      "operationId": "get_profile_api_profile_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Get Profile Api Profile Get"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/profile",
+      "operationId": "update_profile_api_profile_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": true,
+              "type": "object",
+              "title": "Body"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Update Profile Api Profile Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/pipeline/run",
+      "operationId": "trigger_pipeline_api_pipeline_run_post",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/PipelineRunRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Trigger Pipeline Api Pipeline Run Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/pipeline/status",
+      "operationId": "get_pipeline_status_api_pipeline_status_get",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Get Pipeline Status Api Pipeline Status Get"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/logs/clear",
+      "operationId": "clear_system_logs_api_logs_clear_post",
+      "parameters": [],
+      "requestBody": null,
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object",
+                "title": "Response Clear System Logs Api Logs Clear Post"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/openapi.json",
+      "openapi": false,
+      "routeType": "Route"
+    },
+    {
+      "method": "HEAD",
+      "path": "/openapi.json",
+      "openapi": false,
+      "routeType": "Route"
+    },
+    {
+      "method": "GET",
+      "path": "/docs",
+      "openapi": false,
+      "routeType": "Route"
+    },
+    {
+      "method": "HEAD",
+      "path": "/docs",
+      "openapi": false,
+      "routeType": "Route"
+    },
+    {
+      "method": "GET",
+      "path": "/docs/oauth2-redirect",
+      "openapi": false,
+      "routeType": "Route"
+    },
+    {
+      "method": "HEAD",
+      "path": "/docs/oauth2-redirect",
+      "openapi": false,
+      "routeType": "Route"
+    },
+    {
+      "method": "GET",
+      "path": "/redoc",
+      "openapi": false,
+      "routeType": "Route"
+    },
+    {
+      "method": "HEAD",
+      "path": "/redoc",
+      "openapi": false,
+      "routeType": "Route"
+    },
+    {
+      "method": "GET",
+      "path": "/api/health",
+      "openapi": false,
+      "routeType": "APIRoute"
+    },
+    {
+      "method": "GET",
+      "path": "/api/health/internal",
+      "openapi": false,
+      "routeType": "APIRoute"
+    },
+    {
+      "method": "GET",
+      "path": "/api/automation/takeover/vnc-credentials",
+      "openapi": false,
+      "routeType": "APIRoute"
+    },
+    {
+      "method": "GET",
+      "path": "/index.html",
+      "openapi": false,
+      "routeType": "APIRoute"
+    },
+    {
+      "method": "GET",
+      "path": "/favicon.ico",
+      "openapi": false,
+      "routeType": "APIRoute"
+    },
+    {
+      "method": "GET",
+      "path": "/favicon.svg",
+      "openapi": false,
+      "routeType": "APIRoute"
+    },
+    {
+      "method": "HEAD",
+      "path": "/api/auth/viewer-gate",
+      "openapi": false,
+      "routeType": "APIRoute"
+    },
+    {
+      "method": "WEBSOCKET",
+      "path": "/api/auth/viewer-gate",
+      "openapi": false,
+      "routeType": "APIWebSocketRoute"
+    },
+    {
+      "method": "GET",
+      "path": "/browser/{asset_path:path}",
+      "openapi": false,
+      "routeType": "APIRoute"
+    },
+    {
+      "method": "WEBSOCKET",
+      "path": "/api/browser/ws",
+      "openapi": false,
+      "routeType": "APIWebSocketRoute"
+    },
+    {
+      "method": "WEBSOCKET",
+      "path": "/websockify",
+      "openapi": false,
+      "routeType": "APIWebSocketRoute"
+    },
+    {
+      "method": "WEBSOCKET",
+      "path": "/browser/websockify",
+      "openapi": false,
+      "routeType": "APIWebSocketRoute"
+    }
+  ]
+}

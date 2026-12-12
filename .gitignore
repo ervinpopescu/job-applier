@@ -33,6 +33,7 @@ data/_imported*
 !uv.lock
 !pyrightconfig.json
 !src/job_applier/config/*.json
+!config/*.json
 !frontend/**/*.json
 !frontend/**/tsconfig*.json
 !frontend/package.json
@@ -64,3 +65,5 @@ htmlcov/
 
 # Logs
 *.log
+*.har
+/target
