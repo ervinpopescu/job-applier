@@ -2088,7 +2088,8 @@ async fn api_prune_by_region(
     let apps = list_applications(Some("pending"), state.db_path.as_deref()).unwrap_or_default();
     let mut removed = Vec::new();
     for app in apps {
-        if !scope.matches(&app.title, &app.notes) {
+        // ApplicationRecord has no location, so strict filtering must preserve unknowns.
+        if !scope.matches_optional_location(None, "") {
             let _ = delete_application(&app.id, state.db_path.as_deref());
             removed.push(app.id);
         }
@@ -3882,5 +3883,106 @@ mod takeover_quiescence_tests {
         assert!(control.manual_takeover_owner.is_none());
         assert!(control.is_paused);
         assert!(!worker_quiescence_acknowledged(Some(&db)).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod region_prune_tests {
+    use super::*;
+    use job_applier_core::db::{init_db, list_applications, upsert_application, ApplicationRecord};
+    use job_applier_core::utils::now_local_str;
+    use std::ffi::OsString;
+    use tempfile::tempdir;
+
+    struct TrackerPathGuard(Option<OsString>);
+
+    impl TrackerPathGuard {
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("JOB_APPLIER_TRACKER_PATH");
+            std::env::set_var("JOB_APPLIER_TRACKER_PATH", path);
+            Self(previous)
+        }
+    }
+
+    impl Drop for TrackerPathGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                std::env::set_var("JOB_APPLIER_TRACKER_PATH", path);
+            } else {
+                std::env::remove_var("JOB_APPLIER_TRACKER_PATH");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn region_prune_preserves_pending_record_without_location() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("applications.db");
+        let tracker = dir.path().join("tracker.csv");
+        let _tracker_path = TrackerPathGuard::set(&tracker);
+        init_db(Some(&db)).unwrap();
+        let now = now_local_str();
+        upsert_application(
+            &ApplicationRecord {
+                id: "unknown-region-job".into(),
+                company: "Example Corp".into(),
+                title: "Austin, Texas Engineer".into(),
+                job_url: "https://example.test/jobs/1".into(),
+                platform: "Generic".into(),
+                status: "pending".into(),
+                submission_type: "manual".into(),
+                folder_name: "unknown-region-job".into(),
+                cv_filename: String::new(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: "Must reside in the US".into(),
+                has_artifacts: false,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            Some(&db),
+        )
+        .unwrap();
+
+        let state = AppState {
+            db_path: Some(db.clone()),
+            output_dir: dir.path().join("output"),
+            project_root: dir.path().to_path_buf(),
+            auth: EdgeAuthState {
+                config: Arc::new(crate::edge_auth::EdgeAuthConfig {
+                    cf_access_enabled: false,
+                    cf_access_aud: String::new(),
+                    cf_access_team_domain: String::new(),
+                    cf_access_allowed_identities: HashSet::new(),
+                    public_origin: "http://localhost:8000".into(),
+                    allowed_origins: HashSet::new(),
+                    allowed_hosts: HashSet::new(),
+                    trusted_proxies: Vec::new(),
+                    local_gateway_viewer_token: String::new(),
+                }),
+                jwks: crate::edge_auth::JwksCache::new(),
+            },
+            pipeline_status: Arc::new(RwLock::new(json!({"running": false}))),
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+        };
+
+        let response = api_prune_by_region(
+            State(state),
+            Json(json!({"region": "EMEA", "strict": true})),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"removed": 0, "ids": []})
+        );
+        let pending = list_applications(Some("pending"), Some(&db)).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "unknown-region-job");
+        assert!(tracker.is_file());
     }
 }
