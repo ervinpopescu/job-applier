@@ -29,6 +29,8 @@ In the top navbar of the web dashboard (`http://127.0.0.1:8000`):
 - Click **`Export`** to download a portable `.zip` archive through your browser.
 - On your other machine, click **`Import`** and select the `.zip` file. The server extracts the artifacts and merges the SQLite records atomically.
 
+Import accepts a multipart request body and compressed ZIP up to 100 MiB, at most 10,000 archive members, and at most 500 MiB expanded total with a 100 MiB per-member limit. These limits are enforced while reading member data, not only from ZIP metadata.
+
 ---
 
 ## 3. CLI Export & Import
@@ -65,3 +67,7 @@ just ops-backup --recipient "age1..."
 # Restore from backup with downgrade verification:
 just ops-restore backup.zip --identity-file /path/to/key.txt
 ```
+
+Service-mode backups require `BACKUP_AGE_RECIPIENT` (or `AGE_RECIPIENT`). To deliberately allow a plaintext backup, explicitly set `JOB_APPLIER_ALLOW_UNENCRYPTED_BACKUP=true` for that process; do not use this override for routine service backups.
+
+No-profile backups (`--no-profile`) omit `.browser_profile`, `candidate_profile.json`, `master_resume.json`, and all application artifacts except `APPLY_HERE.txt`, regenerate `data/applications_tracker.csv` from the redacted snapshot, and redact candidate/operator free-text, notification/browser URLs, and worker/session identity columns before `VACUUM`. Job URLs (`applications.job_url`, `processed_jobs.job_url`, `data/processed_jobs.txt`, `data/applications_tracker.csv`, and `APPLY_HERE.txt`) retain their query strings because `sync import` and `ops restore` enforce URL ownership equality via `canonicalize_url` (which preserves non-tracking query parameters such as job IDs).

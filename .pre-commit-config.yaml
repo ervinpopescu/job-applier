@@ -1,33 +1,23 @@
 repos:
-  - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.6.0
+  - repo: local
     hooks:
-      - id: trailing-whitespace
-      - id: end-of-file-fixer
-      - id: check-yaml
-        exclude: ^compose\.dev\.yaml$
-      - id: check-added-large-files
-      - id: check-merge-conflict
-      - id: debug-statements
-      - id: name-tests-test
-        args: ["--pytest-test-first"]
-
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.0
-    hooks:
-      # Run the linter.
-      - id: ruff
-        args: [--fix]
-      # Run the formatter.
-      - id: ruff-format
-      # Check formatting without modifying files.
-      - id: ruff-format
-        alias: ruff-format-check
-        args: [--check]
-
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.10.0
-    hooks:
-      - id: mypy
-        additional_dependencies: ["types-requests"]
-        args: ["--ignore-missing-imports"]
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets -- -D warnings
+        language: system
+        pass_filenames: false
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --workspace
+        language: system
+        pass_filenames: false
+      - id: job-applier-cli
+        name: job-applier binary
+        entry: cargo run --bin job-applier -- --help
+        language: system
+        pass_filenames: false
