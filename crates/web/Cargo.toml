@@ -33,4 +33,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rand = "0.8"
+rsa = { version = "0.9", features = ["pem"] }
 zip.workspace = true

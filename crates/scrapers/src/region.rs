@@ -61,6 +61,10 @@ impl RegionScope {
         }
     }
 
+    pub fn matches_optional_location(&self, location: Option<&str>, description: &str) -> bool {
+        location.is_none_or(|location| self.matches(location, description))
+    }
+
     pub fn matches(&self, location: &str, description: &str) -> bool {
         let loc_l = location.to_lowercase();
         let desc_l = description.to_lowercase();
@@ -89,5 +93,13 @@ mod tests {
         let scope = RegionScope::new("EMEA", true);
         assert!(scope.matches("Bucharest, Romania", "Cloud role"));
         assert!(!scope.matches("Remote - US Only", "Must reside in the US"));
+    }
+
+    #[test]
+    fn unknown_location_is_preserved_by_strict_filter() {
+        let scope = RegionScope::new("EMEA", true);
+        assert!(scope.matches_optional_location(None, ""));
+        assert!(scope.matches_optional_location(Some("Bucharest, Romania"), ""));
+        assert!(!scope.matches_optional_location(Some("Austin, Texas"), ""));
     }
 }
