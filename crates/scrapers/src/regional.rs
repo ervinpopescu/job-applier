@@ -1,5 +1,5 @@
 use crate::models::JobPosting;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use job_applier_core::utils::get_secret;
 use reqwest::Client;
 use scraper::{Html, Selector};
@@ -21,11 +21,15 @@ pub async fn scrape_jooble(
         .post(&url)
         .json(&json!({ "keywords": search_term, "location": location }))
         .send()
-        .await?;
+        .await
+        .map_err(|_| anyhow!("Jooble API request failed"))?;
     if !resp.status().is_success() {
         return Ok(Vec::new());
     }
-    let payload: Value = resp.json().await?;
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|_| anyhow!("Jooble API response could not be decoded"))?;
     let mut out = Vec::new();
     if let Some(jobs) = payload.get("jobs").and_then(|v| v.as_array()) {
         for j in jobs.iter().take(limit) {
