@@ -1,12 +1,41 @@
 use anyhow::{bail, Context, Result};
 use job_applier_core::utils::get_secret;
-use reqwest::Client;
+use reqwest::{redirect::Policy, Client, StatusCode};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tracing::warn;
 
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.8-flash";
 const FALLBACK_MODEL: &str = "gemini-2.5-flash";
+
+fn should_stop_gemini_redirect(status: StatusCode) -> bool {
+    status.is_redirection()
+}
+
+fn gemini_redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if should_stop_gemini_redirect(attempt.status()) {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+fn build_gemini_request(
+    http: &Client,
+    api_key: &str,
+    model: &str,
+    body: &Value,
+) -> Result<reqwest::Request> {
+    Ok(http
+        .post(format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        ))
+        .header("x-goog-api-key", api_key)
+        .json(body)
+        .build()?)
+}
 
 #[derive(Clone)]
 pub struct GeminiClient {
@@ -30,6 +59,7 @@ impl GeminiClient {
 
     pub fn new(api_key: String, model: String) -> Self {
         let http = Client::builder()
+            .redirect(gemini_redirect_policy())
             .timeout(Duration::from_secs(60))
             .build()
             .expect("reqwest client");
@@ -64,11 +94,6 @@ impl GeminiClient {
     }
 
     async fn call_once(&self, model: &str, prompt: &str, json_mode: bool) -> Result<String> {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={}",
-            self.api_key
-        );
-
         let mut body = json!({
             "contents": [{
                 "parts": [{ "text": prompt }]
@@ -80,11 +105,10 @@ impl GeminiClient {
             });
         }
 
+        let request = build_gemini_request(&self.http, &self.api_key, model, &body)?;
         let resp = self
             .http
-            .post(&url)
-            .json(&body)
-            .send()
+            .execute(request)
             .await
             .context("sending Gemini request")?;
 
@@ -100,5 +124,36 @@ impl GeminiClient {
             .and_then(|v| v.as_str())
             .context("Gemini response missing text part")?;
         Ok(text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_gemini_request, should_stop_gemini_redirect};
+    use reqwest::{Client, StatusCode};
+    use serde_json::json;
+
+    #[test]
+    fn gemini_api_key_is_sent_in_header_not_url() {
+        let key = "synthetic-test-key";
+        let request = build_gemini_request(&Client::new(), key, "test-model", &json!({})).unwrap();
+        assert!(request.url().query().is_none());
+        assert!(!request.url().as_str().contains(key));
+        assert_eq!(request.headers()["x-goog-api-key"], key);
+    }
+
+    #[test]
+    fn gemini_redirect_policy_stops_on_synthetic_redirect_response() {
+        let mut responses = [StatusCode::TEMPORARY_REDIRECT, StatusCode::OK].into_iter();
+        let mut observed = Vec::new();
+        for status in responses.by_ref() {
+            observed.push(status);
+            if should_stop_gemini_redirect(status) {
+                break;
+            }
+        }
+
+        assert_eq!(observed, [StatusCode::TEMPORARY_REDIRECT]);
+        assert_eq!(responses.next(), Some(StatusCode::OK));
     }
 }
