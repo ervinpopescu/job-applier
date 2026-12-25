@@ -4,7 +4,9 @@ use job_applier_core::db::{
     backup_db, canonicalize_url, get_db_path, get_schema_version, list_applications,
     run_migrations, validate_supported_schema, CURRENT_SCHEMA_VERSION,
 };
-use job_applier_core::locks::{ProfileOwnershipLock, RuntimeSingletonLock};
+use job_applier_core::locks::{
+    ProfileOwnershipLock, RuntimeSingletonLock, CHROMIUM_SINGLETON_LOCKS,
+};
 use job_applier_core::queue::record_event;
 use job_applier_core::sync::{
     cleanup_stale_destination_staging, ensure_no_symlink_components, safe_join_zip_path,
@@ -29,13 +31,11 @@ thread_local! {
     static FAIL_RESTORE_ROLLBACK_RENAME_TO: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-const PROFILE_EXCLUDES: &[&str] = &[
-    ".profile_ownership.lock",
-    "SingletonLock",
-    "SingletonCookie",
-    "SingletonSocket",
-    "lockfile",
-];
+const PROFILE_EXCLUDES: &[&str] = &[".profile_ownership.lock", "lockfile"];
+
+fn is_profile_excluded(name: &str) -> bool {
+    PROFILE_EXCLUDES.contains(&name) || CHROMIUM_SINGLETON_LOCKS.contains(&name)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifest {
@@ -310,7 +310,7 @@ pub fn create_backup(
         for entry in WalkDir::new(&profile_dir).into_iter().flatten() {
             if entry.file_type().is_file() {
                 let fname = entry.file_name().to_string_lossy();
-                if PROFILE_EXCLUDES.contains(&fname.as_ref()) {
+                if is_profile_excluded(&fname) {
                     continue;
                 }
                 let rel = entry.path().strip_prefix(&profile_dir)?;
@@ -860,7 +860,7 @@ pub fn restore_backup(
                 && target
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| PROFILE_EXCLUDES.contains(&name))
+                    .is_some_and(is_profile_excluded)
             {
                 bail!("Backup contains reserved profile member: {name}");
             }
