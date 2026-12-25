@@ -7,7 +7,7 @@ networks:
 
 services:
   gateway:
-    image: caddy:2.9-alpine
+    image: ${GATEWAY_IMAGE:-caddy:2.9-alpine}
     restart: unless-stopped
     user: "10001:10001"
     read_only: true
@@ -61,6 +61,7 @@ services:
       CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
       CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
       CF_ACCESS_ALLOWED_IDENTITIES: ${CF_ACCESS_ALLOWED_IDENTITIES:-ervin.popescu10@gmail.com}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-jobs.archnet.lol,jobs.aslan.net,aslan.archnet.lol,localhost,127.0.0.1,web,gateway}
     ports:
       - "${JOB_APPLIER_BIND_ADDRESS:-127.0.0.1}:${JOB_APPLIER_PORT:-8001}:8000"
@@ -122,7 +123,7 @@ services:
       start_period: 10s
 
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
     restart: unless-stopped
     user: "10001:10001"
     security_opt:
@@ -136,7 +137,7 @@ services:
       - internal-net
 
   ntfy:
-    image: binwiederhier/ntfy:latest
+    image: ${NTFY_IMAGE:-binwiederhier/ntfy:latest}
     restart: unless-stopped
     user: "10001:10001"
     command: serve
