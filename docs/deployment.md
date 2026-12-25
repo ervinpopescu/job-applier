@@ -152,22 +152,92 @@ For the Hetzner Nginx alias `aslan.archnet.lol/job-applier/`, proxy to the Docke
 
 Do not proxy the dashboard publicly without access control. It can expose resumes, contact details, generated documents, and authenticated browser state.
 
+## Safe Compose cutover (manual production procedure)
+
+Use this procedure when cutting over or reconciling a Docker Compose host, especially if containers were started from different worktrees or a legacy native `job-applier.service` still exists. Automated CI does not perform Compose cutovers.
+
+1. **Inspect current containers, working directories, and native units (read-only)**:
+
+   ```bash
+   docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Label "com.docker.compose.project.working_dir"}}'
+   systemctl --user status job-applier.service || true
+   ```
+
+2. **Create a pre-cutover backup**:
+
+   ```bash
+   curl -f http://127.0.0.1:8001/api/export -o job-applier-pre-cutover.zip
+   ```
+
+3. **Quiesce legacy native service and split-worktree containers**:
+
+   - If `job-applier.service` is active or enabled, stop and disable it so it cannot compete with Compose on data files or ports:
+
+     ```bash
+     systemctl --user disable --now job-applier.service
+     ```
+
+   - If any container (such as `gateway`) has a `com.docker.compose.project.working_dir` label from another worktree, bring it down from that worktree (or stop and remove only the stray container). **Never** pass `--volumes` during cutover:
+
+     ```bash
+     docker compose -f /path/to/other-worktree/compose.yaml down
+     ```
+
+4. **Cut over from the canonical deployment directory**:
+
+   Ensure `.env` sets `JOB_APPLIER_PORT=8001` (matching `compose.yaml` and the host Nginx upstream contract), validate the rendered config, pull the exact published `sha-<full commit>` image, and reconcile the stack:
+
+   ```bash
+   cd /path/to/canonical/deploy
+   export JOB_APPLIER_IMAGE=ghcr.io/ervinpopescu/job-applier:sha-<full commit>
+   docker compose config -q
+   docker compose pull web runtime
+   docker compose up -d --remove-orphans
+   ```
+
+5. **Verify health on loopback**:
+
+   ```bash
+   docker compose ps
+   curl -fsS http://127.0.0.1:8001/api/health/internal
+   ```
+
+   Confirm `web` reports healthy on `127.0.0.1:8001`, `runtime` is running and healthy, and `gateway` is listening on `127.0.0.1:8089`. Do not edit `/etc/nginx` or reload host Nginx from this repository; see [host-config-ownership.md](host-config-ownership.md).
+
+## Staged rollback
+
+1. **Quiesce automation and preserve data**: Pause or trigger emergency stop (`cargo run --bin job-applier -- ops emergency-stop` or via the dashboard) before rolling back. Never pass `docker compose down --volumes` and never delete `${DATA_DIR}` or `${OUTPUT_DIR}`.
+2. **Coordinate host routes first if the route contract changed**: Follow [host-config-ownership.md](host-config-ownership.md) so the host owner restores the previous `archnet-cfg` Nginx configuration before rolling back the application container.
+3. **Roll back the Docker Compose stack**:
+
+   ```bash
+   cd /path/to/canonical/deploy
+   export JOB_APPLIER_IMAGE=ghcr.io/ervinpopescu/job-applier:sha-<previous commit>
+   docker compose pull web runtime
+   docker compose up -d --remove-orphans
+   curl -fsS http://127.0.0.1:8001/api/health/internal
+   ```
+
+   If `compose.yaml` or `deploy/Caddyfile` also changed, restore their previous release revisions before running `docker compose up -d --remove-orphans`.
+4. **Roll back an opt-in native `systemd` host**: Check out a clean previous known-good commit or tag (do not use `git reset --hard` over local changes), rebuild with `cargo build --release --bin job-applier` and `(cd frontend && npm ci && npm run build)`, run `systemctl --user restart job-applier.service`, and verify `curl -fsS http://127.0.0.1:8000/api/health/internal`.
+5. **Re-verify before resuming automation**: Confirm `/api/health/internal`, `runtime` container health, and Access-gated endpoints succeed before clearing any emergency stop or pause.
+
 ## Automatic private-host deployment
 
-The CI/CD workflow supports updating a host either through containerized Docker Compose or through a native systemd user service via an internal runner (such as Actions Runner Controller). Host details are read exclusively from GitHub Secrets and Variables, keeping the repository completely anonymous.
+The CI/CD workflow supports **opt-in** updates to a native `systemd` user-service host over SSH via an internal runner (such as Actions Runner Controller). Host details are read exclusively from GitHub Secrets and Variables, keeping the repository anonymous.
 
 ### 1. Host Target Models
 
-- **Systemd User Service (default in CI)**: Runs directly on the server (e.g. `systemctl --user restart job-applier.service`), pulling the latest code, rebuilding the Angular frontend, and verifying `/api/health`.
-- **Docker Compose**: Pulls the published container image and updates the Compose service stack.
+- **Docker Compose (production default, manual cutover)**: Runs `web` (`127.0.0.1:8001`), `gateway` (`127.0.0.1:8089`), `runtime`, `cloudflared`, and `ntfy` from published GHCR images. CI builds and publishes the immutable `sha-<full commit>` image but does **not** automatically deploy Compose.
+- **Native Systemd User Service (opt-in CI target)**: Requires both `DEPLOY_ENABLED=true` and `DEPLOY_TARGET=systemd`. Runs `deploy/remote-deploy.sh` over SSH: verifies preflight checks (clean `main` checkout, loaded `job-applier.service`) before mutating the checkout, fast-forwards strictly to `${{ github.sha }}` without `git reset`, rebuilds the Rust binary and Angular frontend, restarts `job-applier.service`, and probes internal loopback health at `http://127.0.0.1:8000/api/health/internal`.
 
 ### 2. Prepare the server
 
 Deploy once using the steps above. The deployment user must:
 
 - own the deployment directory;
-- have access to Docker Compose, preferably through rootless Docker;
-- be able to pull the GHCR image.
+- have access to Docker Compose (preferably through rootless Docker) for manual Compose deployments, or have `job-applier.service` loaded for opt-in native `systemd` deploys;
+- be able to pull the GHCR image when using Compose.
 
 For a private GHCR package, authenticate once on the server using a read-only package token:
 
@@ -175,7 +245,7 @@ For a private GHCR package, authenticate once on the server using a read-only pa
 echo "$GHCR_TOKEN" | docker login ghcr.io -u USERNAME --password-stdin
 ```
 
-### 2. Create a dedicated SSH key
+### 3. Create a dedicated SSH key
 
 Generate a deployment-only key locally and add its public half to the deployment user's `~/.ssh/authorized_keys`:
 
@@ -192,7 +262,7 @@ ssh-keygen -H -f known_hosts
 
 Verify the fingerprint out of band before trusting it. Store the hashed contents of `known_hosts`, not the generated `.old` file.
 
-### 3. Configure GitHub
+### 4. Configure GitHub
 
 Create a GitHub Environment named `production`. Add these **Environment secrets**:
 
@@ -201,19 +271,22 @@ Create a GitHub Environment named `production`. Add these **Environment secrets*
 | `DEPLOY_HOST` | DNS name or address |
 | `DEPLOY_USER` | Dedicated deployment user |
 | `DEPLOY_PORT` | SSH port |
-| `DEPLOY_PATH` | Directory containing `compose.yaml` and `.env` |
+| `DEPLOY_PATH` | Git checkout directory for opt-in native `systemd` deploys |
 | `DEPLOY_SSH_KEY` | Entire private deployment key |
 | `DEPLOY_KNOWN_HOSTS` | Verified, preferably hashed, known-hosts entry |
 
-Add this repository **Actions variable** (job-level conditions are evaluated before Environment variables become available):
+Add these repository **Actions variables** (job-level conditions are evaluated before Environment variables become available):
 
 ```text
 DEPLOY_ENABLED=true
+DEPLOY_TARGET=systemd
 ```
+
+Both variables are required for the `deploy` job to run. Leaving `DEPLOY_TARGET` unset (or set to any value other than `systemd`) skips the automated host deploy so production Compose hosts are never overwritten by CI.
 
 The workflow contains only secret names. It never contains the host, username, port, or deployment path. Do not enable verbose SSH logging because a resolved IP address may not be covered by GitHub's exact-value masking.
 
-The deploy job runs only for pushes to `main`, pulls the immutable `sha-<full commit>` image, restarts the Compose service, and waits for a loopback health response. The Compose web healthcheck uses `/api/health/internal`; the native systemd deployment check uses `/api/health` on loopback, while the public `/api/health` route remains Access-protected. Protect the `production` Environment with required reviewers if deployments need approval.
+The `deploy` job runs only for pushes to `main` when both `DEPLOY_ENABLED=true` and `DEPLOY_TARGET=systemd` are set. Protect the `production` Environment with required reviewers if deployments need approval. The Compose web healthcheck and the native `systemd` deploy verification both probe `/api/health/internal` on loopback, while the public `/api/health` route remains Access-protected.
 
 ## Publishing from a fork
 

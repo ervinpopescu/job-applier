@@ -123,16 +123,24 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
-      vars.DEPLOY_ENABLED == 'true'
+      vars.DEPLOY_ENABLED == 'true' &&
+      vars.DEPLOY_TARGET == 'systemd'
     needs: [verify]
     runs-on: job-applier
-    permissions: {}
+    environment: production
+    permissions:
+      contents: read
     concurrency:
       group: production-deployment
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
       - name: Validate deployment configuration
         env:
+          DEPLOY_TARGET: ${{ vars.DEPLOY_TARGET }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
@@ -146,6 +154,10 @@ jobs:
           : "${DEPLOY_PATH:?Missing DEPLOY_PATH secret}"
           : "${DEPLOY_SSH_KEY:?Missing DEPLOY_SSH_KEY secret}"
           : "${DEPLOY_KNOWN_HOSTS:?Missing DEPLOY_KNOWN_HOSTS secret}"
+          if [ "${DEPLOY_TARGET:-}" != "systemd" ]; then
+            echo "::error::DEPLOY_TARGET must be explicitly set to 'systemd' for automated host deploy." >&2
+            exit 1
+          fi
 
       - name: Configure SSH
         env:
@@ -163,29 +175,20 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
-      - name: Deploy to systemd service on host
+      - name: Deploy to opt-in native systemd host
         env:
+          DEPLOY_TARGET: ${{ vars.DEPLOY_TARGET }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_SHA: ${{ github.sha }}
         run: |
           {
-            printf 'set -eu\n'
-            printf 'cd -- %q\n' "$DEPLOY_PATH"
-            cat <<'REMOTE_SCRIPT'
-          git fetch origin main
-          git reset --hard origin/main
-          cargo build --release --bin job-applier
-          cd frontend
-          npm ci
-          npm run build
-          cd ..
-          systemctl --user restart job-applier.service
-          sleep 2
-          systemctl --user is-active job-applier.service
-          curl -fsS http://127.0.0.1:8000/api/health
-          REMOTE_SCRIPT
+            printf 'export DEPLOY_TARGET=%q\n' "$DEPLOY_TARGET"
+            printf 'export DEPLOY_PATH=%q\n' "$DEPLOY_PATH"
+            printf 'export DEPLOY_SHA=%q\n' "$DEPLOY_SHA"
+            cat deploy/remote-deploy.sh
           } | ssh \
             -i ~/.ssh/deploy_key \
             -o BatchMode=yes \
