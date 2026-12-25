@@ -41,6 +41,16 @@ browser process level: on live navigation, browser- and page-session auto-attach
 guards pause child targets before they execute and close them; offline preview
 uses the separately described page-session guard plus polling backstop. The
 live page itself remains GET-only and never receives candidate data or the CV.
+
+The policy blocks every request that it does not allow, but only some blocks
+reject the job (`POLICY_REJECTED`): a page navigation away from the job
+destination, a form submission in any frame, a data request to a submit
+endpoint, and an unexpected popup or worker. A blocked subresource, such as a
+favicon, font, script, tracker or embedded frame, does not stop the job. The
+worker records one `request_blocked` event for each host and request type.
+Chromium reports a blocked cross-site iframe as a new paused target. The worker
+leaves it paused: it never runs, and closing it closes the complete job page.
+
 A disposable live-Chromium
 test with a form that tries to submit on field changes and a receiving server
 is still required before rollout; unit tests do not replace that verification.

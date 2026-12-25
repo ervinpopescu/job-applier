@@ -230,11 +230,35 @@ where
     close.await
 }
 
+fn is_browser_owned_target(target: &TargetInfo) -> bool {
+    matches!(target.r#type.as_str(), "browser" | "browser_ui")
+        || target.url.starts_with("chrome://")
+        || target.url.starts_with("chrome-untrusted://")
+}
+
+/// Targets that cannot do work outside the request policy, so they do not
+/// reject the job:
+/// - Chrome's own start-up targets, which exist before the guard is installed.
+///   A target that the page opens is always paused first.
+/// - Paused iframes. Chromium reports a blocked cross-site iframe as a new
+///   target. It never runs, because nothing resumes it. Do not close it:
+///   `Target.closeTarget` on an iframe closes the complete job page.
+fn is_contained_target(event: &EventAttachedToTarget) -> bool {
+    if event.waiting_for_debugger {
+        event.target_info.r#type == "iframe"
+    } else {
+        is_browser_owned_target(&event.target_info)
+    }
+}
+
 async fn close_unguarded_target(
     browser: &Browser,
     event: Arc<EventAttachedToTarget>,
     violation: &Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
+    if is_contained_target(&event) {
+        return Ok(());
+    }
     let reason = format!(
         "unguarded browser target: type={}, url={}",
         event.target_info.r#type, event.target_info.url
@@ -325,6 +349,35 @@ fn request_allowed_for_job(
         }
         _ => false,
     }
+}
+
+/// The policy blocks every request that `request_allowed_for_job` refuses. Only
+/// some of them also reject the job: the page tried to leave the job
+/// destination, or something tried to submit. A blocked subresource, such as a
+/// favicon, font, tracker or embedded frame, cannot do either.
+fn blocked_request_rejects_job(
+    is_main_frame: bool,
+    resource_type: &str,
+    method: &str,
+    has_post_data: Option<bool>,
+    target_url: &str,
+) -> bool {
+    let is_document = resource_type == "Document";
+    let is_static = matches!(
+        resource_type,
+        "Image" | "Stylesheet" | "Font" | "Media" | "Script"
+    );
+    let sends_data = !matches!(method, "GET" | "HEAD") || has_post_data == Some(true);
+    (is_document && (is_main_frame || sends_data)) || (!is_static && is_submit_endpoint(target_url))
+}
+
+/// Host and path of a blocked URL. Queries of trackers can hold identifiers.
+fn url_without_query(target_url: &str) -> String {
+    target_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn form_submit_guard_script() -> &'static str {
@@ -785,13 +838,16 @@ async fn install_request_policy(
     let job_id = audit.job_id.to_string();
     let app_id = audit.app_id.to_string();
     let custom_db_path = audit.custom_db_path.map(Path::to_path_buf);
+    let main_frame_id = page.target_id().inner().clone();
     Ok(tokio::spawn(async move {
+        let mut recorded_blocks = HashSet::new();
         while let Some(event) = events.next().await {
             let method = event.request.method.as_str();
+            let resource_type = event.resource_type.as_ref();
             let allowed = request_allowed_for_job(
                 &expected_url,
                 &adapter,
-                Some(event.resource_type.as_ref()),
+                Some(resource_type),
                 method,
                 event.request.has_post_data,
                 &event.request.url,
@@ -801,23 +857,60 @@ async fn install_request_policy(
                     .await
                     .map(|_| ())
             } else {
-                *violation.lock().unwrap() = Some(event.request.url.clone());
-                if is_blocked_submission_request(method, &event.request.url) {
-                    let details = serde_json::json!({"method": method, "url": event.request.url});
-                    if record_event(
-                        Some(&job_id),
-                        Some(&app_id),
-                        "blocked_submit_attempt",
-                        "WARN",
-                        "blocked_submit_attempt",
-                        "Blocked a browser submission request under the Rust fill-only policy.",
-                        Some(&details),
-                        custom_db_path.as_deref(),
-                    )
-                    .is_err()
-                    {
-                        *violation.lock().unwrap() =
-                            Some("blocked submission audit event could not be recorded".into());
+                let rejects_job = blocked_request_rejects_job(
+                    event.frame_id.inner() == &main_frame_id,
+                    resource_type,
+                    method,
+                    event.request.has_post_data,
+                    &event.request.url,
+                );
+                if rejects_job {
+                    *violation.lock().unwrap() = Some(event.request.url.clone());
+                    if is_blocked_submission_request(method, &event.request.url) {
+                        let details =
+                            serde_json::json!({"method": method, "url": event.request.url});
+                        if record_event(
+                            Some(&job_id),
+                            Some(&app_id),
+                            "blocked_submit_attempt",
+                            "WARN",
+                            "blocked_submit_attempt",
+                            "Blocked a browser submission request under the Rust fill-only policy.",
+                            Some(&details),
+                            custom_db_path.as_deref(),
+                        )
+                        .is_err()
+                        {
+                            *violation.lock().unwrap() =
+                                Some("blocked submission audit event could not be recorded".into());
+                        }
+                    }
+                } else {
+                    let host = url::Url::parse(&event.request.url)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .unwrap_or_else(|| "an unknown host".into());
+                    // One event for each host and type: a page can repeat a tracker request often.
+                    if recorded_blocks.insert((host.clone(), resource_type.to_owned())) {
+                        let details = serde_json::json!({
+                            "method": method,
+                            "resource_type": resource_type,
+                            "url": url_without_query(&event.request.url),
+                        });
+                        if let Err(error) = record_event(
+                            Some(&job_id),
+                            Some(&app_id),
+                            "request_blocked",
+                            "INFO",
+                            "request_blocked",
+                            &format!(
+                                "Blocked a {resource_type} request to {host}; the job continues."
+                            ),
+                            Some(&details),
+                            custom_db_path.as_deref(),
+                        ) {
+                            warn!(%error, %job_id, "Could not record a blocked browser request");
+                        }
                     }
                 }
                 page.execute(FailRequestParams::new(
@@ -954,12 +1047,7 @@ fn offline_baseline_allowed_target_ids(
     allowed_ids.extend(
         targets
             .iter()
-            .filter(|target| {
-                target.r#type == "browser"
-                    || target.r#type == "browser_ui"
-                    || target.url.starts_with("chrome://")
-                    || target.url.starts_with("chrome-untrusted://")
-            })
+            .filter(|target| is_browser_owned_target(target))
             .map(|target| target.target_id.clone()),
     );
     allowed_ids
@@ -2463,6 +2551,239 @@ mod tests {
             None,
             asset
         ));
+    }
+
+    #[test]
+    fn only_page_navigation_and_submission_reject_the_job() {
+        use super::blocked_request_rejects_job as rejects;
+        let site = "https://job-boards.greenhouse.io/favicon.ico";
+        // Chromium reports a favicon as "Other".
+        for kind in ["Other", "Image", "Font", "Script", "Stylesheet", "Prefetch"] {
+            assert!(!rejects(true, kind, "GET", None, site), "{kind}");
+        }
+        let beacon = "https://tracker.example/collect";
+        for kind in ["XHR", "Fetch", "Ping"] {
+            assert!(!rejects(true, kind, "POST", Some(true), beacon), "{kind}");
+        }
+        let static_apply = "https://cdn.example/apply/form.js";
+        assert!(!rejects(true, "Script", "GET", None, static_apply));
+
+        let page = "https://wrong.example/jobs/1";
+        assert!(rejects(true, "Document", "GET", None, page));
+        assert!(!rejects(false, "Document", "GET", None, page));
+        assert!(rejects(false, "Document", "POST", Some(true), page));
+        let submit = "https://boards.greenhouse.io/acme/jobs/1/apply";
+        for kind in ["XHR", "Fetch", "Ping", "Preflight", "Other"] {
+            assert!(rejects(true, kind, "POST", Some(true), submit), "{kind}");
+        }
+    }
+
+    struct LivePolicyPage {
+        browser: chromiumoxide::browser::Browser,
+        handler_task: tokio::task::JoinHandle<()>,
+        policy_task: tokio::task::JoinHandle<()>,
+        target_guard_task: tokio::task::JoinHandle<()>,
+        targets: tokio::sync::mpsc::UnboundedReceiver<
+            Arc<chromiumoxide::cdp::browser_protocol::target::EventAttachedToTarget>,
+        >,
+        page: chromiumoxide::Page,
+        violation: Arc<std::sync::Mutex<Option<String>>>,
+        db: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl LivePolicyPage {
+        /// Opens a real browser with the live request policy. The proxy port is
+        /// closed, so a request that passes the policy still cannot leave the host.
+        async fn open(html: &str) -> Self {
+            use futures_util::StreamExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("policy.db");
+            job_applier_core::db::init_db(Some(&db)).unwrap();
+            let config = live_browser_config(&dir.path().join("profile"), 9, None, None).unwrap();
+            let (browser, mut handler) = chromiumoxide::browser::Browser::launch(config)
+                .await
+                .unwrap();
+            let handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
+            let page = browser.new_page("about:blank").await.unwrap();
+            let violation = Arc::new(std::sync::Mutex::new(None));
+            let (targets, target_guard_task) =
+                super::install_unguarded_target_denylist(&browser, &page, violation.clone())
+                    .await
+                    .unwrap();
+            let policy_task = super::install_request_policy(
+                &page,
+                "https://boards.greenhouse.io/acme/jobs/1",
+                "greenhouse",
+                super::RequestPolicyAudit {
+                    job_id: "job",
+                    app_id: "app",
+                    custom_db_path: Some(&db),
+                },
+                violation.clone(),
+            )
+            .await
+            .unwrap();
+            page.set_content(html).await.unwrap();
+            Self {
+                browser,
+                handler_task,
+                policy_task,
+                target_guard_task,
+                targets,
+                page,
+                violation,
+                db,
+                _dir: dir,
+            }
+        }
+
+        async fn run(&self, script: &str) {
+            use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+            let params = EvaluateParams::builder()
+                .expression(script)
+                .await_promise(true)
+                .build()
+                .unwrap();
+            self.page.evaluate_expression(params).await.unwrap();
+        }
+
+        fn blocked_urls(&self, event_type: &str) -> Vec<String> {
+            // The event API redacts URLs, so read the stored details.
+            let conn = job_applier_core::db::get_connection(Some(&self.db)).unwrap();
+            let mut statement = conn
+                .prepare(
+                    "SELECT json_extract(details_json, '$.url') FROM automation_events
+                     WHERE event_type = ?1 ORDER BY 1",
+                )
+                .unwrap();
+            let urls = statement
+                .query_map([event_type], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            urls
+        }
+
+        async fn wait_for_violation(&self) -> Option<String> {
+            for _ in 0..100 {
+                let violation = self.violation.lock().unwrap().clone();
+                if violation.is_some() {
+                    return violation;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            None
+        }
+
+        async fn close(mut self) {
+            self.policy_task.abort();
+            self.target_guard_task.abort();
+            close_browser_and_confirm_exit(&mut self.browser, &self.handler_task)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_subresources_do_not_reject_the_job() {
+        let mut live = LivePolicyPage::open("<body></body>").await;
+        live.run(
+            r#"(async () => {
+                const settled = (tag, attrs) => new Promise(resolve => {
+                    const element = Object.assign(document.createElement(tag), attrs);
+                    element.onload = element.onerror = resolve;
+                    document.body.append(element);
+                });
+                await Promise.all([
+                    settled('img', {src: 'https://images.example/pixel.gif?visitor=1'}),
+                    settled('script', {src: 'https://scripts.example/tracker.js'}),
+                    settled('link', {rel: 'stylesheet', href: 'https://fonts.example/a.css'}),
+                    settled('iframe', {src: 'https://frames.example/embed'}),
+                    fetch('https://beacon.example/collect', {
+                        method: 'POST', mode: 'no-cors', body: 'event=view'
+                    }).catch(() => {}),
+                ]);
+            })()"#,
+        )
+        .await;
+        super::close_unguarded_targets(&live.browser, &mut live.targets, &live.violation)
+            .await
+            .unwrap();
+
+        assert_eq!(*live.violation.lock().unwrap(), None);
+        assert_eq!(
+            live.page
+                .evaluate("document.readyState")
+                .await
+                .unwrap()
+                .value(),
+            Some(&serde_json::json!("complete")),
+            "the job page must stay open"
+        );
+        assert_eq!(
+            live.blocked_urls("request_blocked"),
+            [
+                "https://beacon.example/collect",
+                "https://fonts.example/a.css",
+                "https://frames.example/embed",
+                "https://images.example/pixel.gif",
+                "https://scripts.example/tracker.js",
+            ]
+        );
+        live.close().await;
+    }
+
+    #[tokio::test]
+    async fn blocked_page_navigation_rejects_the_job() {
+        let live = LivePolicyPage::open("<body></body>").await;
+        live.run("void (location.href = 'https://wrong.example/jobs/1')")
+            .await;
+        assert_eq!(
+            live.wait_for_violation().await.as_deref(),
+            Some("https://wrong.example/jobs/1")
+        );
+        live.close().await;
+    }
+
+    #[tokio::test]
+    async fn blocked_popup_rejects_the_job() {
+        let mut live = LivePolicyPage::open("<body></body>").await;
+        // `window.open` returns only after the guard closes the paused popup.
+        live.run("void setTimeout(() => window.open('https://wrong.example/popup'))")
+            .await;
+        let mut violation = None;
+        for _ in 0..40 {
+            // Browser and page session both report the popup, so the second close
+            // fails. The worker also rejects the job for that error.
+            let _ =
+                super::close_unguarded_targets(&live.browser, &mut live.targets, &live.violation)
+                    .await;
+            violation = live.violation.lock().unwrap().clone();
+            if violation.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let violation = violation.expect("a popup must reject the job");
+        assert!(violation.contains("type=page"), "{violation}");
+        live.close().await;
+    }
+
+    #[tokio::test]
+    async fn blocked_form_submission_rejects_the_job_and_is_audited() {
+        let live = LivePolicyPage::open(
+            r#"<form method="post" action="https://boards.greenhouse.io/acme/jobs/1"></form>"#,
+        )
+        .await;
+        live.run("document.forms[0].submit()").await;
+        let form = "https://boards.greenhouse.io/acme/jobs/1";
+        assert_eq!(live.wait_for_violation().await.as_deref(), Some(form));
+        // The violation is set before the audit event is written.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(live.blocked_urls("blocked_submit_attempt"), [form]);
+        live.close().await;
     }
 
     #[test]
