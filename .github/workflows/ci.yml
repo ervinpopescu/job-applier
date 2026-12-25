@@ -90,8 +90,6 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=sha-${{ github.sha }}
-            # Branch-only tag for feat/rust-rewrite validation before main merge.
-            type=raw,value=rust-rewrite-${{ github.sha }},enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/feat/rust-rewrite' }}
             type=ref,event=tag
 
       - name: Build and publish image
