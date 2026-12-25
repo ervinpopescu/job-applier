@@ -631,17 +631,14 @@ pub fn clear_notifications(custom_path: Option<&Path>) -> Result<usize, DbError>
     Ok(n)
 }
 
-pub fn enqueue_job(
+fn insert_ready_job(
+    conn: &rusqlite::Connection,
     app_id: &str,
     adapter: &str,
     priority: i64,
-    custom_path: Option<&Path>,
+    now: &str,
 ) -> Result<String, DbError> {
-    init_db(custom_path)?;
-    let _guard = queue_lock().lock().unwrap();
-    let conn = get_connection(custom_path)?;
     let job_id = Uuid::new_v4().to_string();
-    let now = now_local_str();
     conn.execute(
         "INSERT INTO automation_jobs (
             id, app_id, adapter, state, priority, created_at, updated_at
@@ -653,6 +650,95 @@ pub fn enqueue_job(
          VALUES (?1, ?2, 'ready', 'queued', ?3);",
         params![job_id, app_id, now],
     )?;
+    Ok(job_id)
+}
+
+pub fn enqueue_job(
+    app_id: &str,
+    adapter: &str,
+    priority: i64,
+    custom_path: Option<&Path>,
+) -> Result<String, DbError> {
+    init_db(custom_path)?;
+    let _guard = queue_lock().lock().unwrap();
+    let conn = get_connection(custom_path)?;
+    let now = now_local_str();
+    insert_ready_job(&conn, app_id, adapter, priority, &now)
+}
+
+/// Enqueues a new automation job or resets the latest inactive job for `app_id` back to `'ready'`.
+///
+/// Active non-cancelled jobs (`ready`, `claimed`, `navigating`, `filling`, `validating`,
+/// `submit_intent`, `verifying`) are reused instead of inserting duplicate queue entries.
+pub fn enqueue_or_requeue_job(
+    app_id: &str,
+    adapter: &str,
+    priority: i64,
+    custom_path: Option<&Path>,
+) -> Result<String, DbError> {
+    init_db(custom_path)?;
+    let _guard = queue_lock().lock().unwrap();
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_local_str();
+
+    let active_job_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM automation_jobs
+             WHERE app_id = ?1
+               AND is_cancelled = 0
+               AND state IN ('ready', 'claimed', 'navigating', 'filling', 'validating', 'submit_intent', 'verifying')
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT 1;",
+            params![app_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(job_id) = active_job_id {
+        tx.commit()?;
+        return Ok(job_id);
+    }
+
+    let existing_job_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM automation_jobs
+             WHERE app_id = ?1
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT 1;",
+            params![app_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let job_id = if let Some(job_id) = existing_job_id {
+        tx.execute(
+            "UPDATE automation_jobs
+             SET adapter = ?1,
+                 state = 'ready',
+                 priority = ?2,
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 fencing_generation = fencing_generation + 1,
+                 attempt_count = 0,
+                 next_retry_at = NULL,
+                 is_cancelled = 0,
+                 error_code = NULL,
+                 error_message = NULL,
+                 updated_at = ?3
+             WHERE id = ?4;",
+            params![adapter, priority, now, job_id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO automation_job_status (job_id, app_id, state, step, updated_at)
+             VALUES (?1, ?2, 'ready', 'queued', ?3);",
+            params![job_id, app_id, now],
+        )?;
+        job_id
+    } else {
+        insert_ready_job(&tx, app_id, adapter, priority, &now)?
+    };
+
+    tx.commit()?;
     Ok(job_id)
 }
 
@@ -1629,6 +1715,68 @@ mod takeover_tests {
         assert!(claim_next_job("worker", 60, Some(&db_path))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn enqueue_or_requeue_job_resets_terminal_job_and_reuses_ready_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("requeue.db");
+        let now = now_local_str();
+        crate::db::upsert_application(
+            &crate::db::ApplicationRecord {
+                id: "requeue-app".into(),
+                company: "Example".into(),
+                title: "Engineer".into(),
+                job_url: "https://example.test/jobs/requeue".into(),
+                platform: "Greenhouse".into(),
+                status: "applied".into(),
+                submission_type: "manual".into(),
+                folder_name: "requeue-app".into(),
+                cv_filename: String::new(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            Some(&db_path),
+        )
+        .unwrap();
+
+        let first_id =
+            enqueue_or_requeue_job("requeue-app", "greenhouse", 5, Some(&db_path)).unwrap();
+        let reused_id =
+            enqueue_or_requeue_job("requeue-app", "greenhouse", 5, Some(&db_path)).unwrap();
+        assert_eq!(reused_id, first_id);
+
+        let conn = get_connection(Some(&db_path)).unwrap();
+        conn.execute(
+            "UPDATE automation_jobs
+             SET state = 'failed_permanent', attempt_count = 3, is_cancelled = 1,
+                 error_code = 'ERR', error_message = 'boom'
+             WHERE id = ?1;",
+            [&first_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reset_id =
+            enqueue_or_requeue_job("requeue-app", "greenhouse", 5, Some(&db_path)).unwrap();
+        assert_eq!(reset_id, first_id);
+
+        let conn = get_connection(Some(&db_path)).unwrap();
+        let (state, attempts, cancelled, error_code): (String, i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT state, attempt_count, is_cancelled, error_code FROM automation_jobs WHERE id = ?1;",
+                [&first_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "ready");
+        assert_eq!(attempts, 0);
+        assert_eq!(cancelled, 0);
+        assert!(error_code.is_none());
     }
 
     #[test]
