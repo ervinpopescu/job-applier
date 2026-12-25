@@ -25,10 +25,10 @@ use job_applier_core::db::{
     upsert_application, ApplicationRecord,
 };
 use job_applier_core::queue::{
-    ack_all_notifications, ack_notification, claim_takeover, clear_notifications,
-    delete_notification, dismiss_application, enqueue_job, enqueue_or_requeue_job,
-    get_automation_funnel, get_queue_stats, get_runtime_control, list_events, list_events_after,
-    list_notifications_after, operator_transition_job_state, release_takeover, renew_takeover,
+    ack_notification, ack_notifications, claim_takeover, clear_notifications, delete_notification,
+    dismiss_application, enqueue_or_requeue_job, get_automation_funnel, get_queue_stats,
+    get_runtime_control, has_live_job, list_events, list_events_after, list_notifications_after,
+    operator_transition_job_state, release_takeover, renew_takeover,
     resolve_job as resolve_automation_job, set_runtime_pause, takeover_lock, transition_job_state,
     worker_quiescence_acknowledged,
 };
@@ -1841,65 +1841,173 @@ async fn api_regenerate_cv(
     }
 }
 
-async fn api_apply_one(
-    State(state): State<AppState>,
-    AxumPath(app_id): AxumPath<String>,
-) -> impl IntoResponse {
-    let Ok(Some(app)) = get_application(&app_id, state.db_path.as_deref()) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"detail": "Application not found"})),
-        )
-            .into_response();
-    };
-    match enqueue_job(
-        &app.id,
-        &app.platform.to_lowercase(),
-        1,
-        state.db_path.as_deref(),
-    ) {
-        Ok(job_id) => (
-            StatusCode::ACCEPTED,
-            Json(json!({"status": "queued", "job_id": job_id})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": e.to_string()})),
-        )
-            .into_response(),
+const MAX_BATCH_APPLY: u64 = 100;
+
+fn detail_response(status: StatusCode, detail: impl Into<String>) -> Response {
+    (status, Json(json!({"detail": detail.into()}))).into_response()
+}
+
+/// The Rust worker only makes offline previews, so no other mode is accepted.
+fn require_assisted_mode(body: &Value) -> Result<(), Response> {
+    match body.get("mode") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(mode)) if mode == "assisted" => Ok(()),
+        _ => Err(detail_response(
+            StatusCode::BAD_REQUEST,
+            "Only 'assisted' mode is supported: this worker makes offline previews and never submits.",
+        )),
     }
 }
 
-async fn api_batch_apply(
+fn queue_halt_reason(db_path: Option<&Path>) -> Option<&'static str> {
+    match get_runtime_control(db_path) {
+        Ok(control) if control.is_stopped => Some("Automation is stopped by the emergency stop."),
+        Ok(control) if control.is_paused => Some("Automation is paused."),
+        Ok(_) => None,
+        Err(_) => Some("Automation state could not be read."),
+    }
+}
+
+fn enqueue_unless_live(app: &ApplicationRecord, db_path: Option<&Path>) -> Result<String, String> {
+    let lower = app.platform.trim().to_lowercase();
+    let adapter = if lower.is_empty() { "generic" } else { &lower };
+    enqueue_or_requeue_job(&app.id, adapter, 5, db_path).map_err(|e| e.to_string())
+}
+
+async fn api_apply_one(
     State(state): State<AppState>,
+    AxumPath(app_id): AxumPath<String>,
     Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let ids: Vec<String> = body
+) -> Response {
+    if let Err(response) = require_assisted_mode(&body) {
+        return response;
+    }
+    let Ok(Some(app)) = get_application(&app_id, state.db_path.as_deref()) else {
+        return detail_response(StatusCode::NOT_FOUND, "Application not found");
+    };
+    match enqueue_unless_live(&app, state.db_path.as_deref()) {
+        Ok(job_id) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "queued",
+                "job_id": job_id,
+                "app_id": app.id,
+                "message": format!("Queued {} for an offline preview.", app.company)
+            })),
+        )
+            .into_response(),
+        Err(error) => detail_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn api_batch_apply(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    batch_apply_with(state, body, |url| async move {
+        let result = check_job_active(&url).await;
+        (result.is_active, result.reason)
+    })
+    .await
+}
+
+/// Batch apply with an injectable job activity check.
+async fn batch_apply_with<F, Fut>(state: AppState, body: Value, is_active: F) -> Response
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = (bool, String)>,
+{
+    if let Err(response) = require_assisted_mode(&body) {
+        return response;
+    }
+    let db_path = state.db_path.as_deref();
+    let ids: Vec<&str> = body
         .get("app_ids")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let mut queued = Vec::new();
-    for id in ids {
-        if let Ok(Some(app)) = get_application(&id, state.db_path.as_deref()) {
-            if let Ok(jid) = enqueue_job(
-                &app.id,
-                &app.platform.to_lowercase(),
-                0,
-                state.db_path.as_deref(),
-            ) {
-                queued.push(jid);
+    let count = match body.get("count") {
+        None | Some(Value::Null) => Some(5),
+        Some(value) => value.as_u64(),
+    };
+    let Some(count) = count.filter(|n| (1..=MAX_BATCH_APPLY).contains(n)) else {
+        return detail_response(
+            StatusCode::BAD_REQUEST,
+            format!("count must be between 1 and {MAX_BATCH_APPLY}"),
+        );
+    };
+    if ids.len() as u64 > MAX_BATCH_APPLY {
+        return detail_response(
+            StatusCode::BAD_REQUEST,
+            format!("At most {MAX_BATCH_APPLY} applications can be queued at once"),
+        );
+    }
+    if let Some(reason) = queue_halt_reason(db_path) {
+        return detail_response(
+            StatusCode::CONFLICT,
+            format!("{reason} Nothing was queued."),
+        );
+    }
+
+    let apps: Vec<ApplicationRecord> = if ids.is_empty() {
+        let mut pending = match list_applications(Some("pending"), db_path) {
+            Ok(apps) => apps,
+            Err(error) => {
+                return detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             }
+        };
+        pending.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        pending
+            .into_iter()
+            .filter(|app| !has_live_job(&app.id, db_path).unwrap_or(true))
+            .take(count as usize)
+            .collect()
+    } else {
+        ids.iter()
+            .filter_map(|id| get_application(id, db_path).ok().flatten())
+            .collect()
+    };
+
+    let mut job_ids = Vec::new();
+    let mut skipped = Vec::new();
+    for app in apps {
+        if !app.job_url.starts_with("http") {
+            skipped.push(json!({"app_id": app.id, "reason": "Invalid job URL"}));
+            continue;
+        }
+        let (active, reason) = is_active(app.job_url.clone()).await;
+        if !active {
+            skipped.push(json!({"app_id": app.id, "reason": reason}));
+            continue;
+        }
+        // The activity check takes time; the operator can stop the queue meanwhile.
+        if queue_halt_reason(db_path).is_some() {
+            break;
+        }
+        match enqueue_unless_live(&app, db_path) {
+            Ok(job_id) => job_ids.push(job_id),
+            Err(error) => skipped.push(json!({"app_id": app.id, "reason": error})),
         }
     }
+
+    if job_ids.is_empty() {
+        let detail = format!(
+            "No applications were queued ({} skipped: not verified as active, or no eligible job).",
+            skipped.len()
+        );
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"detail": detail, "skipped": skipped})),
+        )
+            .into_response();
+    }
+    let queued = job_ids.len();
     (
         StatusCode::ACCEPTED,
-        Json(json!({"status": "queued", "job_ids": queued})),
+        Json(json!({
+            "status": "queued",
+            "queued_count": queued,
+            "job_ids": job_ids,
+            "skipped": skipped,
+            "message": format!("Queued {queued} applications for offline preview.")
+        })),
     )
         .into_response()
 }
@@ -2052,7 +2160,15 @@ async fn api_prune_dupes(State(state): State<AppState>) -> impl IntoResponse {
     match prune_duplicate_applications(state.db_path.as_deref()) {
         Ok(removed) => {
             let _ = sync_tracker_csv(state.db_path.as_deref(), None);
-            Json(json!({"removed": removed.len(), "ids": removed})).into_response()
+            let pruned = removed.len();
+            Json(json!({
+                "status": "success",
+                "pruned_count": pruned,
+                "message": format!("Pruned {pruned} duplicate applications."),
+                "removed": pruned,
+                "ids": removed
+            }))
+            .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2073,30 +2189,91 @@ async fn api_prune_inactive(State(state): State<AppState>) -> impl IntoResponse 
         }
     }
     let _ = sync_tracker_csv(state.db_path.as_deref(), None);
-    Json(json!({"removed": removed.len(), "ids": removed}))
+    let pruned = removed.len();
+    Json(json!({
+        "status": "success",
+        "pruned_count": pruned,
+        "message": format!("Pruned {pruned} inactive applications."),
+        "removed": pruned,
+        "ids": removed
+    }))
+}
+
+/// Location of a queued package: the tailored resume, else a token in the folder name.
+fn package_location(apps_dir: &Path, folder_name: &str) -> Option<String> {
+    let from_resume = safe_artifact_folder(apps_dir, folder_name)
+        .ok()
+        .and_then(|folder| safe_artifact_file(&folder, "tailored_resume.json").ok())
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|data| Some(data.get("job_location")?.as_str()?.trim().to_string()))
+        .filter(|location| !location.is_empty());
+    from_resume.or_else(|| {
+        const TOKENS: [&str; 13] = [
+            "remote",
+            "bucharest",
+            "romania",
+            "uk",
+            "emea",
+            "germany",
+            "france",
+            "netherlands",
+            "us",
+            "usa",
+            "amer",
+            "latam",
+            "apac",
+        ];
+        folder_name
+            .to_lowercase()
+            .split('_')
+            .find(|part| TOKENS.contains(part))
+            .map(str::to_string)
+    })
 }
 
 async fn api_prune_by_region(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    let region = body
-        .get("region")
-        .and_then(|v| v.as_str())
-        .unwrap_or("EMEA");
-    let strict = body.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
-    let scope = RegionScope::new(region, strict);
-    let apps = list_applications(Some("pending"), state.db_path.as_deref()).unwrap_or_default();
+    let region = body.get("region").and_then(Value::as_str).unwrap_or("EMEA");
+    let strict = body.get("strict").and_then(Value::as_bool).unwrap_or(true);
+    let countries = string_list(&body, "countries").unwrap_or_default();
+    let accept_all = region.eq_ignore_ascii_case("GLOBAL") && countries.is_empty();
+    let scope = RegionScope::new(region, strict).with_countries(&countries);
+    let apps_dir = state.output_dir.join("applications");
+    let db_path = state.db_path.as_deref();
+
     let mut removed = Vec::new();
-    for app in apps {
-        // ApplicationRecord has no location, so strict filtering must preserve unknowns.
-        if !scope.matches_optional_location(None, "") {
-            let _ = delete_application(&app.id, state.db_path.as_deref());
+    for app in list_applications(Some("pending"), db_path).unwrap_or_default() {
+        let folder_name = if app.folder_name.is_empty() {
+            &app.id
+        } else {
+            &app.folder_name
+        };
+        // Unknown and unqualified remote locations are kept.
+        let Some(location) = package_location(&apps_dir, folder_name) else {
+            continue;
+        };
+        if accept_all || location.eq_ignore_ascii_case("remote") || scope.matches(&location, "") {
+            continue;
+        }
+        let note = format!("Pruned non-matching region ({region}): {location}");
+        if update_application_status(&app.id, "skipped", None, Some(&note), None, db_path)
+            .unwrap_or(false)
+        {
             removed.push(app.id);
         }
     }
-    let _ = sync_tracker_csv(state.db_path.as_deref(), None);
-    Json(json!({"removed": removed.len(), "ids": removed}))
+    let _ = sync_tracker_csv(db_path, None);
+    let pruned = removed.len();
+    Json(json!({
+        "status": "success",
+        "pruned_count": pruned,
+        "message": format!("Pruned {pruned} applications outside the region."),
+        "removed": pruned,
+        "ids": removed
+    }))
 }
 
 async fn api_cleanup(State(state): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -2146,14 +2323,21 @@ async fn api_cleanup(State(state): State<AppState>, Json(body): Json<Value>) -> 
 }
 
 async fn api_clear_failed(State(state): State<AppState>) -> impl IntoResponse {
-    let failed = list_applications(Some("failed"), state.db_path.as_deref()).unwrap_or_default();
+    let db_path = state.db_path.as_deref();
     let mut count = 0usize;
-    for app in failed {
-        if delete_application(&app.id, state.db_path.as_deref()).unwrap_or(false) {
-            count += 1;
+    for status in ["failed", "validation_failed"] {
+        for app in list_applications(Some(status), db_path).unwrap_or_default() {
+            if delete_application(&app.id, db_path).unwrap_or(false) {
+                count += 1;
+            }
         }
     }
-    Json(json!({"cleared": count}))
+    Json(json!({
+        "status": "success",
+        "message": format!("Cleared {count} failed applications."),
+        "removed_count": count,
+        "cleared": count
+    }))
 }
 
 fn automation_status_job(db_path: Option<&std::path::Path>, selector: &str) -> Option<Value> {
@@ -2896,6 +3080,27 @@ async fn claim_takeover_after_quiescence(
     Ok(true)
 }
 
+fn takeover_lease_seconds(body: &Value) -> Result<i64, Response> {
+    let lease = match body.get("lease_seconds") {
+        None => Some(300),
+        Some(value) => value.as_i64(),
+    };
+    lease.filter(|s| (1..=300).contains(s)).ok_or_else(|| {
+        detail_response(
+            StatusCode::BAD_REQUEST,
+            "lease_seconds must be an integer from 1 through 300",
+        )
+    })
+}
+
+/// Stored takeover expiry is naive UTC; the API states that explicitly.
+fn takeover_expiry(db_path: Option<&Path>) -> Option<String> {
+    let expires = get_runtime_control(db_path)
+        .ok()?
+        .manual_takeover_expires_at?;
+    Some(format!("{}Z", expires.replacen(' ', "T", 1)))
+}
+
 async fn api_takeover_claim(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2906,20 +3111,27 @@ async fn api_takeover_claim(
         Ok(owner) => owner,
         Err(status) => return status.into_response(),
     };
-    let ttl = body
-        .get("ttl_seconds")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(300);
-    match claim_takeover_after_quiescence(
-        &owner,
-        ttl,
-        state.db_path.as_deref(),
-        Duration::from_secs(10),
-    )
-    .await
-    {
-        Ok(true) => Json(json!({"claimed": true, "owner": owner})).into_response(),
-        Ok(false) => Json(json!({"claimed": false, "owner": owner})).into_response(),
+    let lease = match takeover_lease_seconds(&body) {
+        Ok(lease) => lease,
+        Err(response) => return response,
+    };
+    let db_path = state.db_path.as_deref();
+    match claim_takeover_after_quiescence(&owner, lease, db_path, Duration::from_secs(10)).await {
+        Ok(true) => Json(json!({
+            "status": "success",
+            "claimed": true,
+            "owner": owner,
+            "lease_seconds": lease,
+            "expires_at": takeover_expiry(db_path),
+            "is_paused": true,
+            "message": "Takeover lease granted. Automation worker paused."
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({"claimed": false, "detail": "Takeover is currently active by another user."})),
+        )
+            .into_response(),
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"claimed": false, "detail": error.to_string()})),
@@ -2938,12 +3150,31 @@ async fn api_takeover_renew(
         Ok(owner) => owner,
         Err(status) => return status.into_response(),
     };
-    let ttl = body
-        .get("ttl_seconds")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(300);
-    let ok = renew_takeover(&owner, ttl, state.db_path.as_deref()).unwrap_or(false);
-    Json(json!({"renewed": ok})).into_response()
+    let lease = match takeover_lease_seconds(&body) {
+        Ok(lease) => lease,
+        Err(response) => return response,
+    };
+    let db_path = state.db_path.as_deref();
+    match renew_takeover(&owner, lease, db_path) {
+        Ok(true) => Json(json!({
+            "status": "success",
+            "renewed": true,
+            "owner": owner,
+            "lease_seconds": lease,
+            "expires_at": takeover_expiry(db_path),
+            "message": "Takeover lease renewed."
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "renewed": false,
+                "detail": "Takeover lease is no longer owned by this viewer or has expired."
+            })),
+        )
+            .into_response(),
+        Err(error) => detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
 async fn api_takeover_release(
@@ -2956,8 +3187,33 @@ async fn api_takeover_release(
         Ok(owner) => owner,
         Err(status) => return status.into_response(),
     };
-    let ok = release_takeover(Some(&owner), state.db_path.as_deref()).unwrap_or(false);
-    Json(json!({"released": ok})).into_response()
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    if force && state.auth.config.cf_access_enabled {
+        return detail_response(
+            StatusCode::FORBIDDEN,
+            "Forced takeover release is not available to Access-authenticated viewers.",
+        );
+    }
+    let db_path = state.db_path.as_deref();
+    let current = match get_runtime_control(db_path) {
+        Ok(control) => control.manual_takeover_owner,
+        Err(error) => return detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if !force && current.is_some_and(|current| current != owner) {
+        return detail_response(
+            StatusCode::BAD_REQUEST,
+            "Cannot release takeover: it is owned by another viewer.",
+        );
+    }
+    match release_takeover((!force).then_some(owner.as_str()), db_path) {
+        Ok(released) => Json(json!({
+            "status": "success",
+            "released": released,
+            "message": "Takeover released. Automation remains paused until a safe resume."
+        }))
+        .into_response(),
+        Err(error) => detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
 async fn api_takeover_resume(
@@ -3100,9 +3356,28 @@ async fn api_ack_notification(
     Json(json!({"status": "success", "acknowledged": true})).into_response()
 }
 
-async fn api_ack_all_notifications(State(state): State<AppState>) -> impl IntoResponse {
-    let n = ack_all_notifications(state.db_path.as_deref()).unwrap_or(0);
-    Json(json!({"acknowledged": n}))
+async fn api_ack_all_notifications(
+    State(state): State<AppState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let up_to_id = body.as_ref().and_then(|Json(b)| b.get("up_to_id"));
+    let up_to_id = match up_to_id {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(id) => Some(id),
+            None => return detail_response(StatusCode::BAD_REQUEST, "up_to_id must be an integer"),
+        },
+    };
+    match ack_notifications(up_to_id, state.db_path.as_deref()) {
+        Ok(n) => Json(json!({
+            "status": "success",
+            "acknowledged_count": n,
+            "acknowledged": n,
+            "message": format!("Acknowledged {n} notifications.")
+        }))
+        .into_response(),
+        Err(error) => detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
 async fn api_delete_notification(
@@ -3352,21 +3627,60 @@ async fn api_tracker_export(State(state): State<AppState>) -> impl IntoResponse 
 async fn api_tracker_update_status(
     State(state): State<AppState>,
     Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let app_id = body
-        .get("app_id")
-        .or_else(|| body.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let status = body
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("pending");
-    let notes = body.get("notes").and_then(|v| v.as_str());
-    let ok = update_application_status(app_id, status, None, notes, None, state.db_path.as_deref())
-        .unwrap_or(false);
-    let _ = sync_tracker_csv(state.db_path.as_deref(), None);
-    Json(json!({"updated": ok}))
+) -> Response {
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    let (app_id, job_url, status) = (text("app_id"), text("job_url"), text("status"));
+    if status.is_empty() || (app_id.is_empty() && job_url.is_empty()) {
+        return detail_response(StatusCode::BAD_REQUEST, "Must provide job_url and status");
+    }
+    let notes = Some(text("notes")).filter(|notes| !notes.is_empty());
+    let db_path = state.db_path.as_deref();
+    let ids: Vec<String> = if app_id.is_empty() {
+        let canonical = canonicalize_url(job_url);
+        match list_applications(None, db_path) {
+            Ok(apps) => apps
+                .into_iter()
+                .filter(|app| {
+                    !app.job_url.trim().is_empty() && canonicalize_url(&app.job_url) == canonical
+                })
+                .map(|app| app.id)
+                .collect(),
+            Err(error) => {
+                return detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            }
+        }
+    } else {
+        vec![app_id.to_string()]
+    };
+
+    let mut updated = 0usize;
+    for id in ids {
+        match update_application_status(&id, status, None, notes, None, db_path) {
+            Ok(true) => updated += 1,
+            Ok(false) => {}
+            Err(error) => {
+                return detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            }
+        }
+    }
+    if updated == 0 {
+        return detail_response(
+            StatusCode::NOT_FOUND,
+            "No tracked application matches that job",
+        );
+    }
+    let _ = sync_tracker_csv(db_path, None);
+    Json(json!({
+        "status": "success",
+        "updated": true,
+        "message": format!("Updated {updated} application(s) to {status}")
+    }))
+    .into_response()
 }
 
 #[derive(Debug, Default)]
@@ -4098,34 +4412,130 @@ async fn api_save_profile(Json(body): Json<Value>) -> impl IntoResponse {
     }
 }
 
-async fn api_pipeline_run(
-    State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let mut cfg = PipelineConfig::default();
-    if let Some(term) = body.get("search_term").and_then(|v| v.as_str()) {
-        cfg.search_term = term.to_string();
+const PIPELINE_SITES: [&str; 11] = [
+    "linkedin",
+    "indeed",
+    "google",
+    "jooble",
+    "greenhouse",
+    "lever",
+    "remote",
+    "ejobs",
+    "bestjobs",
+    "hipo",
+    "undelucram",
+];
+
+fn string_list(body: &Value, key: &str) -> Option<Vec<String>> {
+    Some(
+        body.get(key)?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Maps the dashboard request to one scraper run per search term, and names the
+/// settings the Rust scraper cannot use.
+fn pipeline_request(body: &Value) -> Result<(Vec<PipelineConfig>, Vec<String>), &'static str> {
+    let mut base = PipelineConfig::default();
+    let mut unused = Vec::new();
+    if body.get("auto_apply").and_then(Value::as_bool) == Some(true) {
+        unused.push("auto_apply".to_string());
     }
-    if let Some(remote) = body.get("remote").and_then(|v| v.as_bool()) {
-        cfg.remote_only = remote;
+    if let Some(sites) = string_list(body, "sites") {
+        let (known, unknown): (Vec<_>, Vec<_>) = sites
+            .into_iter()
+            .map(|site| site.to_lowercase())
+            .partition(|site| PIPELINE_SITES.contains(&site.as_str()));
+        unused.extend(unknown.into_iter().map(|site| format!("site: {site}")));
+        if known.is_empty() {
+            return Err("None of the selected sites is supported");
+        }
+        base.sites = known;
     }
+    if let Some(locations) = string_list(body, "locations") {
+        base.locations = locations;
+    }
+    if let Some(limit) = body.get("limit").and_then(Value::as_u64) {
+        base.results_wanted = limit as usize;
+    }
+    if let Some(remote) = body.get("is_remote").and_then(Value::as_bool) {
+        base.remote_only = remote;
+    }
+    if let Some(region) = body.get("region").and_then(Value::as_str) {
+        base.region = region.to_string();
+    }
+    if let Some(strict) = body.get("strict_region").and_then(Value::as_bool) {
+        base.strict_region = strict;
+    }
+    base.countries = string_list(body, "countries").unwrap_or_default();
+
+    let terms = string_list(body, "terms")
+        .unwrap_or_else(|| vec!["Cloud Architect".into(), "DevOps Engineer".into()]);
+    if terms.is_empty() {
+        return Err("At least one search term is required");
+    }
+    let configs = terms
+        .into_iter()
+        .map(|search_term| PipelineConfig {
+            search_term,
+            ..base.clone()
+        })
+        .collect();
+    Ok((configs, unused))
+}
+
+async fn api_pipeline_run(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let (configs, unused) = match pipeline_request(&body) {
+        Ok(request) => request,
+        Err(detail) => return detail_response(StatusCode::BAD_REQUEST, detail),
+    };
 
     let status_lock = state.pipeline_status.clone();
     let db_path = state.db_path.clone();
     let logs = state.logs.clone();
+    {
+        let mut s = status_lock.write().await;
+        if s["running"] == json!(true) {
+            return detail_response(
+                StatusCode::CONFLICT,
+                "A pipeline run is already in progress.",
+            );
+        }
+        *s = json!({"running": true, "is_running": true, "last_summary": null, "started_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), "status": "running", "error": ""});
+    }
     if let Ok(mut logs) = logs.lock() {
         logs.clear();
     }
-    {
-        let mut s = status_lock.write().await;
-        *s = json!({"running": true, "last_summary": null, "started_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), "status": "running", "error": ""});
-    }
+    let terms = configs.len();
     tokio::spawn(async move {
-        let res = run_pipeline(&cfg, db_path.as_deref()).await;
+        let mut summaries = Vec::new();
+        let mut failure = None;
+        for cfg in &configs {
+            match run_pipeline(cfg, db_path.as_deref()).await {
+                Ok(summary) => summaries.push(summary),
+                Err(e) => {
+                    failure = Some(e.to_string());
+                    break;
+                }
+            }
+        }
         let mut s = status_lock.write().await;
-        match res {
-            Ok(summary) => {
-                *s = json!({"running": false, "last_summary": summary, "status": "completed", "error": ""});
+        match failure {
+            None => {
+                let summary = summaries.into_iter().reduce(|mut total, next| {
+                    total.scraped += next.scraped;
+                    total.created += next.created;
+                    total.skipped_processed += next.skipped_processed;
+                    total.skipped_region += next.skipped_region;
+                    total
+                });
+                *s = json!({"running": false, "is_running": false, "last_summary": summary, "status": "completed", "error": ""});
                 append_dashboard_log(
                     &logs,
                     "SUCCESS",
@@ -4133,9 +4543,8 @@ async fn api_pipeline_run(
                     "Pipeline run completed successfully!".into(),
                 );
             }
-            Err(e) => {
-                let error = e.to_string();
-                *s = json!({"running": false, "error": error, "status": "failed"});
+            Some(error) => {
+                *s = json!({"running": false, "is_running": false, "error": error, "status": "failed"});
                 append_dashboard_log(
                     &logs,
                     "ERROR",
@@ -4146,7 +4555,15 @@ async fn api_pipeline_run(
         }
     });
 
-    (StatusCode::ACCEPTED, Json(json!({"status": "started"})))
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "status": "started",
+            "message": format!("Pipeline started for {terms} search terms."),
+            "unused_settings": unused
+        })),
+    )
+        .into_response()
 }
 
 async fn api_pipeline_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -4325,7 +4742,9 @@ mod takeover_quiescence_tests {
 #[cfg(test)]
 mod region_prune_tests {
     use super::*;
+    use job_applier_core::db::get_connection;
     use job_applier_core::db::{init_db, list_applications, upsert_application, ApplicationRecord};
+    use job_applier_core::queue::{enqueue_job, get_queue_stats, set_runtime_pause};
     use job_applier_core::utils::now_local_str;
     use std::ffi::OsString;
     use tempfile::tempdir;
@@ -4429,7 +4848,13 @@ mod region_prune_tests {
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({"removed": 0, "ids": []})
+            json!({
+                "status": "success",
+                "pruned_count": 0,
+                "message": "Pruned 0 applications outside the region.",
+                "removed": 0,
+                "ids": []
+            })
         );
         let pending = list_applications(Some("pending"), Some(&db)).unwrap();
         assert_eq!(pending.len(), 1);
@@ -4710,5 +5135,287 @@ mod region_prune_tests {
                 .status,
             "pending"
         );
+    }
+
+    fn contract_app(id: &str, url: &str, status: &str) -> ApplicationRecord {
+        ApplicationRecord {
+            id: id.into(),
+            company: "Example".into(),
+            title: id.into(),
+            job_url: url.into(),
+            platform: "Greenhouse".into(),
+            status: status.into(),
+            submission_type: "manual".into(),
+            folder_name: id.into(),
+            cv_filename: String::new(),
+            has_cover_letter: false,
+            proof_screenshot: String::new(),
+            notes: "keep".into(),
+            has_artifacts: true,
+            created_at: now_local_str(),
+            updated_at: now_local_str(),
+        }
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        db: PathBuf,
+        router: Router,
+        _tracker: TrackerPathGuard,
+    }
+
+    fn fixture(apps: &[(&str, &str)]) -> Fixture {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("applications.db");
+        let tracker = TrackerPathGuard::set(&dir.path().join("tracker.csv"));
+        init_db(Some(&db)).unwrap();
+        for (id, status) in apps {
+            let url = format!("https://boards.greenhouse.io/acme/jobs/{id}");
+            upsert_application(&contract_app(id, &url, status), Some(&db)).unwrap();
+        }
+        let router = build_router(test_app_state(dir.path(), &db));
+        Fixture {
+            dir,
+            db,
+            router,
+            _tracker: tracker,
+        }
+    }
+
+    fn app_status(f: &Fixture, id: &str) -> String {
+        get_application(id, Some(&f.db)).unwrap().unwrap().status
+    }
+
+    #[tokio::test]
+    async fn update_status_matches_the_frontend_job_url() {
+        let f = fixture(&[("one", "pending")]);
+        let (status, body) = post_json(
+            f.router.clone(),
+            "/api/tracker/update-status",
+            json!({"job_url": "https://boards.greenhouse.io/acme/jobs/one", "status": "interviewing", "notes": ""}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "success");
+        assert_eq!(app_status(&f, "one"), "interviewing");
+        let app = get_application("one", Some(&f.db)).unwrap().unwrap();
+        assert_eq!(app.notes, "keep");
+
+        let (status, _) = post_json(
+            f.router.clone(),
+            "/api/tracker/update-status",
+            json!({"job_url": "https://example.test/none", "status": "rejected", "notes": ""}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn batch_apply_rejects_unsupported_mode_count_and_paused_queue() {
+        let f = fixture(&[("one", "pending")]);
+        for (uri, payload) in [
+            (
+                "/api/batch-apply",
+                json!({"count": 5, "mode": "autonomous"}),
+            ),
+            (
+                "/api/batch-apply",
+                json!({"count": 101, "mode": "assisted"}),
+            ),
+            ("/api/batch-apply", json!({"count": 0, "mode": "assisted"})),
+            ("/api/applications/one/apply", json!({"mode": "autonomous"})),
+        ] {
+            let (status, body) = post_json(f.router.clone(), uri, payload.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {payload}");
+            assert!(body["detail"].is_string());
+        }
+
+        set_runtime_pause(true, Some(&f.db)).unwrap();
+        let (status, body) = post_json(
+            f.router.clone(),
+            "/api/batch-apply",
+            json!({"count": 5, "mode": "assisted"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body["detail"].as_str().unwrap().contains("paused"));
+        assert_eq!(get_queue_stats(Some(&f.db)).unwrap()["total_jobs"], 0);
+    }
+
+    #[tokio::test]
+    async fn ack_all_honours_up_to_id() {
+        let f = fixture(&[]);
+        let conn = get_connection(Some(&f.db)).unwrap();
+        for n in ["a", "b"] {
+            conn.execute(
+                "INSERT INTO notifications (notification_id, category, title, message, acknowledged, created_at)
+                 VALUES (?1, 'test', 't', 'm', 0, ?2);",
+                [n, &now_local_str()],
+            )
+            .unwrap();
+        }
+        let first: i64 = conn
+            .query_row("SELECT MIN(id) FROM notifications;", [], |r| r.get(0))
+            .unwrap();
+        let (status, body) = post_json(
+            f.router.clone(),
+            "/api/notifications/ack-all",
+            json!({"up_to_id": first}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["acknowledged_count"], 1);
+        let (_, body) = post_json(f.router.clone(), "/api/notifications/ack-all", json!({})).await;
+        assert_eq!(body["acknowledged_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn takeover_uses_lease_seconds_and_returns_expiry() {
+        let f = fixture(&[]);
+        let (status, body) = post_json(
+            f.router.clone(),
+            "/api/automation/takeover/claim",
+            json!({"owner": "operator", "lease_seconds": 60}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lease_seconds"], 60);
+        assert!(body["expires_at"].as_str().unwrap().ends_with('Z'));
+
+        let (status, body) = post_json(
+            f.router.clone(),
+            "/api/automation/takeover/renew",
+            json!({"lease_seconds": 120}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lease_seconds"], 120);
+        assert_eq!(body["owner"], "operator");
+        assert!(body["expires_at"].is_string());
+
+        let (status, _) = post_json(
+            f.router.clone(),
+            "/api/automation/takeover/renew",
+            json!({"lease_seconds": 301}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = post_json(
+            f.router.clone(),
+            "/api/automation/takeover/release",
+            json!({"owner": "someone-else", "force": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) = post_json(
+            f.router.clone(),
+            "/api/automation/takeover/release",
+            json!({"owner": "someone-else", "force": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "success");
+    }
+
+    #[tokio::test]
+    async fn prune_by_region_uses_known_locations_and_countries() {
+        let f = fixture(&[
+            ("berlin", "pending"),
+            ("austin", "pending"),
+            ("unknown", "pending"),
+        ]);
+        for (id, location) in [("berlin", "Berlin, Germany"), ("austin", "Austin, TX")] {
+            let folder = f.dir.path().join("output/applications").join(id);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("tailored_resume.json"),
+                json!({"job_location": location}).to_string(),
+            )
+            .unwrap();
+        }
+        let (status, body) = post_json(
+            f.router.clone(),
+            "/api/applications/prune-by-region",
+            json!({"region": "ROMANIA", "countries": ["Germany"], "strict": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["pruned_count"], 1);
+        assert!(body["message"].is_string());
+        assert_eq!(app_status(&f, "austin"), "skipped");
+        assert_eq!(app_status(&f, "berlin"), "pending");
+        assert_eq!(app_status(&f, "unknown"), "pending");
+        assert!(f.dir.path().join("output/applications/austin").is_dir());
+    }
+
+    #[tokio::test]
+    async fn maintenance_routes_return_the_fields_the_dashboard_reads() {
+        let f = fixture(&[("bad", "failed"), ("invalid", "validation_failed")]);
+        let (_, body) = post_json(
+            f.router.clone(),
+            "/api/applications/clear-failed",
+            json!({}),
+        )
+        .await;
+        assert_eq!(body["removed_count"], 2);
+        assert!(body["message"].is_string());
+        for uri in [
+            "/api/applications/prune-duplicates",
+            "/api/applications/prune-inactive",
+        ] {
+            let (_, body) = post_json(f.router.clone(), uri, json!({})).await;
+            assert_eq!(body["pruned_count"], 0, "{uri}");
+            assert!(body["message"].is_string(), "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_run_reports_the_settings_it_cannot_use() {
+        let f = fixture(&[]);
+        let (status, body) = post_json(
+            f.router.clone(),
+            "/api/pipeline/run",
+            json!({
+                "terms": ["SRE", "Platform Engineer"], "locations": ["Cluj"], "limit": 7,
+                "sites": ["linkedin", "glassdoor"], "is_remote": true, "region": "EMEA",
+                "countries": ["Germany"], "auto_apply": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            body["unused_settings"],
+            json!(["auto_apply", "site: glassdoor"])
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_apply_by_count_queues_the_next_unqueued_active_jobs() {
+        let f = fixture(&[
+            ("one", "pending"),
+            ("two", "pending"),
+            ("closed", "pending"),
+            ("done", "applied"),
+        ]);
+        let state = test_app_state(f.dir.path(), &f.db);
+        enqueue_job("one", "greenhouse", 0, Some(&f.db)).unwrap();
+        let checker = |url: String| async move { (!url.ends_with("/closed"), "gone".to_string()) };
+        // The exact payload of the dashboard "batch apply" button.
+        let payload = json!({"count": 5, "mode": "assisted"});
+
+        let response = batch_apply_with(state.clone(), payload.clone(), checker).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["queued_count"], 1);
+        assert_eq!(body["skipped"][0]["app_id"], "closed");
+        assert_eq!(get_queue_stats(Some(&f.db)).unwrap()["total_jobs"], 2);
+
+        // Nothing new is left, so a second click queues nothing and says so.
+        let response = batch_apply_with(state, payload, checker).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 }

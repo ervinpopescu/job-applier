@@ -1560,6 +1560,58 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       expect(app.toast().message).toContain('Nothing was requeued');
     });
 
+    const httpError = (detail: string) =>
+      throwError(() => ({ status: 409, message: 'Http failure response', error: { detail } }));
+
+    it('shows why a tracker status update failed', () => {
+      mockApi.updateTrackerStatus = vi.fn().mockReturnValue(httpError('No tracked application'));
+      app.updateTrackerStatus('https://example.test/1', 'rejected');
+      expect(app.toast().type).toBe('error');
+      expect(app.toast().message).toContain('No tracked application');
+    });
+
+    it('shows the server count and skips for selected applications', () => {
+      mockApi.batchApply = vi
+        .fn()
+        .mockReturnValue(of({ status: 'queued', queued_count: 1, skipped: [{ app_id: 'b' }] }));
+      app.selectedAppIds.set(new Set(['a', 'b']));
+      app.queueSelectedApps();
+      expect(app.toast().type).toBe('warning');
+      expect(app.toast().message).toContain('Enqueued 1 selected applications, skipped 1');
+    });
+
+    it('shows why selected applications were not queued', () => {
+      mockApi.batchApply = vi.fn().mockReturnValue(httpError('Automation is paused.'));
+      app.selectedAppIds.set(new Set(['a']));
+      app.queueSelectedApps();
+      expect(app.toast().message).toContain('Automation is paused.');
+    });
+
+    it('shows the server message for batch apply', () => {
+      mockApi.batchApply = vi
+        .fn()
+        .mockReturnValue(of({ message: 'Queued 2 applications for offline preview.' }));
+      app.triggerBatchApply();
+      expect(app.toast().message).toBe('Queued 2 applications for offline preview.');
+    });
+
+    it('shows the server message for a single apply', () => {
+      mockApi.applyForJob = vi
+        .fn()
+        .mockReturnValue(of({ message: 'Queued Acme for an offline preview.' }));
+      app.applyForJob('a', 'assisted');
+      expect(app.toast().message).toBe('Queued Acme for an offline preview.');
+    });
+
+    it('warns about pipeline settings that were not used', () => {
+      mockApi.runPipeline = vi
+        .fn()
+        .mockReturnValue(of({ unused_settings: ['auto_apply', 'site: glassdoor'] }));
+      app.startPipeline();
+      expect(app.toast().type).toBe('warning');
+      expect(app.toast().message).toContain('Not used: auto_apply, site: glassdoor');
+    });
+
     it('triggers export CSV URL download', () => {
       const clickSpy = vi.fn();
       const mockAnchor = {

@@ -602,11 +602,20 @@ pub fn ack_notification(
 }
 
 pub fn ack_all_notifications(custom_path: Option<&Path>) -> Result<usize, DbError> {
+    ack_notifications(None, custom_path)
+}
+
+/// Acknowledges unread notifications, only those with `id <= up_to_id` when given.
+pub fn ack_notifications(
+    up_to_id: Option<i64>,
+    custom_path: Option<&Path>,
+) -> Result<usize, DbError> {
     init_db(custom_path)?;
     let conn = get_connection(custom_path)?;
     let n = conn.execute(
-        "UPDATE notifications SET acknowledged = 1, acknowledged_at = ?1 WHERE acknowledged = 0;",
-        params![now_local_str()],
+        "UPDATE notifications SET acknowledged = 1, acknowledged_at = ?1
+         WHERE acknowledged = 0 AND (?2 IS NULL OR id <= ?2);",
+        params![now_local_str(), up_to_id],
     )?;
     Ok(n)
 }
@@ -664,6 +673,21 @@ pub fn enqueue_job(
     let conn = get_connection(custom_path)?;
     let now = now_local_str();
     insert_ready_job(&conn, app_id, adapter, priority, &now)
+}
+
+/// True when `app_id` has a job that can still run or waits for the operator.
+pub fn has_live_job(app_id: &str, custom_path: Option<&Path>) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM automation_jobs
+             WHERE app_id = ?1 AND is_cancelled = 0
+               AND state NOT IN ('applied', 'cancelled', 'failed_retryable', 'failed_permanent', 'skipped')
+         );",
+        params![app_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Enqueues a new automation job or resets the latest inactive job for `app_id` back to `'ready'`.

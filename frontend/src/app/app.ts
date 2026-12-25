@@ -666,14 +666,24 @@ export class App implements OnInit, OnDestroy {
     const ids = Array.from(this.selectedAppIds());
     if (ids.length === 0) return;
     this.api.batchApply(ids.length, 'assisted', ids).subscribe({
-      next: () => {
-        this.showToast(`Enqueued ${ids.length} selected applications!`, 'success');
+      next: (res) => {
+        const queued = Number(res?.['queued_count'] ?? ids.length);
+        const skipped = (res?.['skipped'] as unknown[] | undefined)?.length ?? 0;
+        this.showToast(
+          skipped
+            ? `Enqueued ${queued} selected applications, skipped ${skipped} not verified as active.`
+            : `Enqueued ${queued} selected applications!`,
+          skipped ? 'warning' : 'success',
+        );
         this.selectedAppIds.set(new Set());
         this.loadApplications();
         this.loadStats();
       },
       error: (err) => {
-        this.showToast(err?.message || 'Failed to enqueue selected applications.', 'error');
+        this.showToast(
+          classifyHttpError(err).message || 'Failed to enqueue selected applications.',
+          'error',
+        );
       },
     });
   }
@@ -1114,9 +1124,9 @@ export class App implements OnInit, OnDestroy {
   applyForJob(appId: string, mode: 'assisted' | 'autonomous') {
     this.isApplying.update((m) => ({ ...m, [appId]: true }));
     this.api.applyForJob(appId, mode).subscribe({
-      next: () => {
+      next: (res) => {
         this.closeReviewModal();
-        this.showToast(`Auto-apply (${mode}) started in browser!`);
+        this.showToast(String(res?.['message'] ?? 'Queued for an offline preview.'));
         this.refreshPoll();
       },
       error: (err) => {
@@ -1128,10 +1138,10 @@ export class App implements OnInit, OnDestroy {
 
   triggerBatchApply() {
     this.isBatchRunning.set(true);
-    this.showToast('Batch auto-apply started for next 5 jobs...', 'info');
+    this.showToast('Queueing the next 5 jobs for offline preview...', 'info');
     this.api.batchApply(5, 'assisted').subscribe({
-      next: () => {
-        this.showToast('Batch apply launched in background!');
+      next: (res) => {
+        this.showToast(String(res?.['message'] ?? 'Applications queued for offline preview.'));
         this.isBatchRunning.set(false);
       },
       error: (err) => {
@@ -1222,6 +1232,10 @@ export class App implements OnInit, OnDestroy {
         this.showToast(`Updated status to ${status}`);
         this.loadTracker();
         this.loadStats();
+      },
+      error: (err) => {
+        this.showToast(classifyHttpError(err).message || 'Failed to update status', 'error');
+        this.loadTracker();
       },
     });
   }
@@ -1429,8 +1443,13 @@ export class App implements OnInit, OnDestroy {
         auto_apply: this.scraperAutoApply(),
       })
       .subscribe({
-        next: () => {
-          this.showToast('Pipeline started! Switched to Console tab to monitor output.');
+        next: (res) => {
+          const unused = (res?.['unused_settings'] as string[] | undefined) ?? [];
+          if (unused.length) {
+            this.showToast(`Pipeline started. Not used: ${unused.join(', ')}`, 'warning');
+          } else {
+            this.showToast('Pipeline started! Switched to Console tab to monitor output.');
+          }
           this.activeTab.set('console');
           this.refreshPoll();
         },
