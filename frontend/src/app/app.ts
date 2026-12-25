@@ -681,8 +681,12 @@ export class App implements OnInit, OnDestroy {
   queueAllPending() {
     this.api.batchRequeue({ requeue_all: true, status_filter: 'pending' }).subscribe({
       next: (res) => {
-        const count = (res as { count?: number })?.count ?? res?.['requeued_count'] ?? 'all';
-        this.showToast(`Enqueued ${count} pending applications!`, 'success');
+        const count = Number(res?.['count'] ?? 0);
+        if (count > 0) {
+          this.showToast(`Enqueued ${count} pending applications!`, 'success');
+        } else {
+          this.showToast('Nothing was requeued: no pending application matched.', 'error');
+        }
         this.loadApplications();
         this.loadStats();
       },
@@ -1322,8 +1326,12 @@ export class App implements OnInit, OnDestroy {
         status_filter: this.trackerFilter() || undefined,
       })
       .subscribe({
-        next: (res: any) => {
-          const countRes = res.count ?? count;
+        next: (res) => {
+          const countRes = Number(res?.['count'] ?? 0);
+          if (countRes === 0) {
+            this.showToast('Nothing was requeued: no matching application.', 'error');
+            return;
+          }
           this.showToast(`Successfully enqueued ${countRes} applications!`, 'success');
           this.selectedTrackerUrls.set(new Set());
           this.loadApplications();
@@ -1341,7 +1349,11 @@ export class App implements OnInit, OnDestroy {
 
   requeueApp(record: TrackerRecord) {
     this.api.requeue(record.job_url, record.folder_name).subscribe({
-      next: () => {
+      next: (res) => {
+        if (!res?.['requeued']) {
+          this.showToast('Nothing was requeued: no matching application.', 'error');
+          return;
+        }
         this.showToast('Moved application back to queue!');
         if (record.job_url) {
           this.selectedTrackerUrls.update((s) => {
@@ -1353,6 +1365,12 @@ export class App implements OnInit, OnDestroy {
         this.loadApplications();
         this.loadTracker();
         this.loadStats();
+      },
+      error: (err) => {
+        this.showToast(
+          `Failed to requeue: ${err?.error?.detail || err?.message || 'request failed'}`,
+          'error',
+        );
       },
     });
   }

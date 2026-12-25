@@ -1528,6 +1528,38 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       expect(app.toast().message).toContain('Enqueued 5 pending applications!');
     });
 
+    it('shows an error when a single requeue matches nothing', () => {
+      mockApi.requeue = vi.fn().mockReturnValue(of({ requeued: false, count: 0 }));
+      app.requeueApp({ job_url: 'https://example.test/1', folder_name: '' } as never);
+      expect(app.toast().type).toBe('error');
+      expect(app.toast().message).toContain('Nothing was requeued');
+    });
+
+    it('shows an error when the requeue request fails', () => {
+      mockApi.requeue = vi
+        .fn()
+        .mockReturnValue(throwError(() => ({ error: { detail: 'disk full' } })));
+      app.requeueApp({ job_url: 'https://example.test/1', folder_name: '' } as never);
+      expect(app.toast().type).toBe('error');
+      expect(app.toast().message).toContain('disk full');
+    });
+
+    it('shows an error when queueAllPending requeues nothing', () => {
+      mockApi.batchRequeue = vi.fn().mockReturnValue(of({ success: true, count: 0 }));
+      app.queueAllPending();
+      expect(app.toast().type).toBe('error');
+      expect(app.toast().message).toContain('Nothing was requeued');
+    });
+
+    it('shows an error when sendAllToQueue requeues nothing', () => {
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      mockApi.batchRequeue = vi.fn().mockReturnValue(of({ success: true, count: 0 }));
+      app.trackerRecords.set([{ job_url: 'https://example.test/1' }] as never);
+      app.sendAllToQueue();
+      expect(app.toast().type).toBe('error');
+      expect(app.toast().message).toContain('Nothing was requeued');
+    });
+
     it('triggers export CSV URL download', () => {
       const clickSpy = vi.fn();
       const mockAnchor = {
