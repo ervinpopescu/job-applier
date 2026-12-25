@@ -25,10 +25,10 @@ use job_applier_core::db::{
     upsert_application, ApplicationRecord,
 };
 use job_applier_core::queue::{
-    ack_notification, ack_notifications, claim_takeover, clear_notifications, delete_notification,
-    dismiss_application, enqueue_or_requeue_job, get_automation_funnel, get_queue_stats,
-    get_runtime_control, has_live_job, list_events, list_events_after, list_notifications_after,
-    operator_transition_job_state, release_takeover, renew_takeover,
+    ack_notification, ack_notifications, app_ids_with_jobs, claim_takeover, clear_notifications,
+    delete_notification, dismiss_application, enqueue_or_requeue_job, get_automation_funnel,
+    get_queue_stats, get_runtime_control, has_live_job, list_events, list_events_after,
+    list_notifications_after, operator_transition_job_state, release_takeover, renew_takeover,
     resolve_job as resolve_automation_job, set_runtime_pause, takeover_lock, transition_job_state,
     worker_quiescence_acknowledged,
 };
@@ -1842,6 +1842,8 @@ async fn api_regenerate_cv(
 }
 
 const MAX_BATCH_APPLY: u64 = 100;
+/// One check can take 12 seconds, so a large batch must not check in sequence.
+const ACTIVITY_CHECK_CONCURRENCY: usize = 10;
 
 fn detail_response(status: StatusCode, detail: impl Into<String>) -> Response {
     (status, Json(json!({"detail": detail.into()}))).into_response()
@@ -1953,7 +1955,19 @@ where
                 return detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             }
         };
-        pending.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let tried = match app_ids_with_jobs(db_path) {
+            Ok(ids) => ids,
+            Err(error) => {
+                return detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            }
+        };
+        // Newest first, but a job that was tried before must not block new ones.
+        pending.sort_by(|a, b| {
+            let key = |app: &ApplicationRecord| tried.contains(&app.id);
+            key(a)
+                .cmp(&key(b))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
         pending
             .into_iter()
             .filter(|app| !has_live_job(&app.id, db_path).unwrap_or(true))
@@ -1965,21 +1979,32 @@ where
             .collect()
     };
 
+    let is_active = &is_active;
+    let checks: Vec<(ApplicationRecord, bool, String)> = stream::iter(apps)
+        .map(|app| async move {
+            if !app.job_url.starts_with("http") {
+                return (app, false, "Invalid job URL".to_string());
+            }
+            let (active, reason) = is_active(app.job_url.clone()).await;
+            (app, active, reason)
+        })
+        .buffered(ACTIVITY_CHECK_CONCURRENCY)
+        .collect()
+        .await;
+
+    // The checks take time; the operator can stop the queue meanwhile.
+    if let Some(reason) = queue_halt_reason(db_path) {
+        return detail_response(
+            StatusCode::CONFLICT,
+            format!("{reason} Nothing was queued."),
+        );
+    }
     let mut job_ids = Vec::new();
     let mut skipped = Vec::new();
-    for app in apps {
-        if !app.job_url.starts_with("http") {
-            skipped.push(json!({"app_id": app.id, "reason": "Invalid job URL"}));
-            continue;
-        }
-        let (active, reason) = is_active(app.job_url.clone()).await;
+    for (app, active, reason) in checks {
         if !active {
             skipped.push(json!({"app_id": app.id, "reason": reason}));
             continue;
-        }
-        // The activity check takes time; the operator can stop the queue meanwhile.
-        if queue_halt_reason(db_path).is_some() {
-            break;
         }
         match enqueue_unless_live(&app, db_path) {
             Ok(job_id) => job_ids.push(job_id),
@@ -5388,6 +5413,56 @@ mod region_prune_tests {
             body["unused_settings"],
             json!(["auto_apply", "site: glassdoor"])
         );
+    }
+
+    #[tokio::test]
+    async fn batch_apply_by_count_prefers_jobs_that_were_never_tried() {
+        let f = fixture(&[("untried", "pending"), ("failed-before", "pending")]);
+        let job = enqueue_job("failed-before", "greenhouse", 1, Some(&f.db)).unwrap();
+        let conn = get_connection(Some(&f.db)).unwrap();
+        conn.execute(
+            "UPDATE automation_jobs SET state = 'failed_permanent' WHERE id = ?1",
+            [&job],
+        )
+        .unwrap();
+        // The failed job is also the most recently updated one.
+        conn.execute(
+            "UPDATE applications SET updated_at = '2099-01-01 00:00:00' WHERE id = 'failed-before'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        set_runtime_pause(false, Some(&f.db)).unwrap();
+
+        let state = test_app_state(f.dir.path(), &f.db);
+        let response = batch_apply_with(state, json!({"count": 1}), |_| async {
+            (true, String::new())
+        })
+        .await;
+
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(has_live_job("untried", Some(&f.db)).unwrap());
+        assert!(!has_live_job("failed-before", Some(&f.db)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn batch_apply_checks_several_jobs_at_the_same_time() {
+        let f = fixture(&[("a", "pending"), ("b", "pending"), ("c", "pending")]);
+        set_runtime_pause(false, Some(&f.db)).unwrap();
+        let state = test_app_state(f.dir.path(), &f.db);
+        // Each check waits for the other two, so checks in sequence never finish.
+        let all_started = Arc::new(tokio::sync::Barrier::new(3));
+        let checks = batch_apply_with(state, json!({"count": 3}), move |_| {
+            let all_started = all_started.clone();
+            async move {
+                all_started.wait().await;
+                (true, String::new())
+            }
+        });
+        let response = tokio::time::timeout(Duration::from_secs(5), checks)
+            .await
+            .expect("the activity checks must run at the same time");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
