@@ -1,12 +1,12 @@
 # Deployment
 
-Job Applier is distributed as a multi-architecture container image. CI builds and publishes the image; each server owns its runtime configuration and persistent data. No server hostname, address, username, path, or SSH key needs to be committed to the repository.
+Job Applier is distributed as an `amd64` container image. CI builds and publishes the image; each server owns its runtime configuration and persistent data. No server hostname, address, username, path, or SSH key needs to be committed to the repository.
 
 ## Requirements
 
 - Docker Engine 24 or newer
 - Docker Compose v2
-- An `amd64` or `arm64` Linux server
+- An `amd64` Linux server
 - A reverse proxy, VPN, or SSH tunnel for remote access
 
 The dashboard contains personal information and persistent browser sessions. It binds to `127.0.0.1` by default and should not be exposed directly to the public internet.

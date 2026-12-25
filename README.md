@@ -14,7 +14,7 @@ Job Applier automates the job search lifecycle: scraping technical positions, ta
 - **Mobile Browser Takeover:** Authenticated in-dashboard noVNC client with Readable Pan, Fit Overview, remote scrolling, text input, and lease-bound controls.
 - **Session Vault & Desktop Sync:** Persistent browser profile with 1-click session synchronization from your desktop Chrome browser.
 - **SQLite Database & Portable Sync:** Relational SQLite database with WAL concurrency, plus 1-click export/import of portable `.zip` backup bundles between machines.
-- **Portable Deployment:** Multi-architecture Docker image, multi-service Compose architecture (gateway, web, runtime, cloudflared, ntfy), health checks, and zero-trust edge authentication.
+- **Portable Deployment:** `amd64` Docker image, multi-service Compose architecture (gateway, web, runtime, cloudflared, ntfy), health checks, and zero-trust edge authentication.
 
 ---
 
