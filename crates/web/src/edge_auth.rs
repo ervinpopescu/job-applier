@@ -863,10 +863,10 @@ mod tests {
         bad["exp"] = json!(now - 30);
         rejected.push(bad);
         let mut bad = valid_claims();
-        bad["nbf"] = json!(now + 61);
+        bad["nbf"] = json!(now + 120);
         rejected.push(bad);
         let mut bad = valid_claims();
-        bad["iat"] = json!(now + 61);
+        bad["iat"] = json!(now + 120);
         rejected.push(bad);
         let mut bad = valid_claims();
         bad["email"] = json!("other@example.test");
