@@ -6,7 +6,7 @@ use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -673,6 +673,17 @@ pub fn enqueue_job(
     let conn = get_connection(custom_path)?;
     let now = now_local_str();
     insert_ready_job(&conn, app_id, adapter, priority, &now)
+}
+
+/// IDs of all applications that already had an automation job.
+pub fn app_ids_with_jobs(custom_path: Option<&Path>) -> Result<HashSet<String>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let mut statement = conn.prepare("SELECT DISTINCT app_id FROM automation_jobs;")?;
+    let ids = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
 }
 
 /// True when `app_id` has a job that can still run or waits for the operator.
