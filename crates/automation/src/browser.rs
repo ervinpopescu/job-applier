@@ -11,7 +11,6 @@ use crate::network_security::{
 use crate::ntfy::dispatch_outbox;
 use ammonia::Builder as HtmlSanitizer;
 use anyhow::{Context, Result};
-use base64::Engine;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::dom::{GetDocumentParams, GetOuterHtmlParams};
 use chromiumoxide::cdp::browser_protocol::fetch::{
@@ -21,14 +20,14 @@ use chromiumoxide::cdp::browser_protocol::network::{
     BlockPattern, ErrorReason, SetBlockedUrLsParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotParams, CreateIsolatedWorldParams,
-    SetDocumentContentParams,
+    AddScriptToEvaluateOnNewDocumentParams, CreateIsolatedWorldParams, SetDocumentContentParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::{
     CloseTargetParams, EventAttachedToTarget, GetTargetsParams, SetAutoAttachParams, TargetId,
     TargetInfo,
 };
 use chromiumoxide::cdp::js_protocol::runtime::RunIfWaitingForDebuggerParams;
+use chromiumoxide::page::ScreenshotParams;
 use futures_util::StreamExt;
 use job_applier_core::db::{get_application, load_candidate_profile};
 use job_applier_core::locks::ProfileOwnershipLock;
@@ -1428,6 +1427,13 @@ async fn run_offline_preview(
     complete_offline_preview(adapter, input, &snapshot, &mut session).await
 }
 
+/// Captures the full page: the form is usually below the job description.
+async fn capture_preview_screenshot(page: &chromiumoxide::Page) -> Result<Vec<u8>> {
+    page.screenshot(ScreenshotParams::builder().full_page(true).build())
+        .await
+        .context("capturing offline preview screenshot")
+}
+
 async fn complete_offline_preview(
     adapter: &dyn crate::adapters::AtsAdapter,
     input: &OfflinePreviewInput<'_>,
@@ -1458,13 +1464,7 @@ async fn fill_offline_preview(
     };
     let fill = run_offline_adapter_fill(adapter, session, &safety, input).await?;
     session.check_targets().await?;
-    let screenshot = session
-        .page
-        .execute(CaptureScreenshotParams::default())
-        .await?;
-    let screenshot = base64::engine::general_purpose::STANDARD
-        .decode::<&[u8]>(screenshot.data.as_ref())
-        .context("decoding offline preview screenshot")?;
+    let screenshot = capture_preview_screenshot(&session.page).await?;
     session.check_targets().await?;
     let report = build_preview_report(
         input.job_url,
@@ -3014,6 +3014,23 @@ mod tests {
         assert_eq!(report["unanswered_questions"][0]["name"], "work_auth");
         assert!(!field_matches_key(&snapshot.fields[1], "email"));
         assert_eq!(report["submitted"], false);
+    }
+
+    #[tokio::test]
+    async fn preview_screenshot_shows_the_form_below_the_job_description() {
+        let html = r#"<!DOCTYPE html><html><body style="margin:0">
+            <div style="height:3000px">Job description</div>
+            <form><input name="email" value="candidate@example.test"></form>
+        </body></html>"#;
+        let mut session = super::OfflinePreviewSession::launch(html.into())
+            .await
+            .unwrap();
+        let png = super::capture_preview_screenshot(&session.page).await;
+        session.close().await.unwrap();
+
+        // The PNG header holds the image height in bytes 20 to 23.
+        let height = u32::from_be_bytes(png.unwrap()[20..24].try_into().unwrap());
+        assert!(height > 3000, "the image is only {height} px high");
     }
 
     #[test]
