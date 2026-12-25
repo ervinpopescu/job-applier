@@ -61,6 +61,17 @@ impl RegionScope {
         }
     }
 
+    /// Adds countries or cities to the accepted locations.
+    pub fn with_countries(mut self, countries: &[String]) -> Self {
+        self.allowed_tokens.extend(
+            countries
+                .iter()
+                .map(|country| country.trim().to_lowercase())
+                .filter(|country| !country.is_empty()),
+        );
+        self
+    }
+
     pub fn matches_optional_location(&self, location: Option<&str>, description: &str) -> bool {
         location.is_none_or(|location| self.matches(location, description))
     }

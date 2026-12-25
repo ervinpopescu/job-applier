@@ -31,6 +31,9 @@ pub struct PipelineConfig {
     pub region: String,
     pub strict_region: bool,
     pub remote_only: bool,
+    /// Extra locations accepted on top of the region keywords.
+    #[serde(default)]
+    pub countries: Vec<String>,
 }
 
 impl Default for PipelineConfig {
@@ -51,6 +54,7 @@ impl Default for PipelineConfig {
             region: "EMEA".to_string(),
             strict_region: true,
             remote_only: false,
+            countries: Vec::new(),
         }
     }
 }
@@ -145,7 +149,7 @@ pub async fn run_pipeline(
     cfg: &PipelineConfig,
     custom_db_path: Option<&Path>,
 ) -> Result<PipelineSummary> {
-    let scope = RegionScope::new(&cfg.region, cfg.strict_region);
+    let scope = RegionScope::new(&cfg.region, cfg.strict_region).with_countries(&cfg.countries);
     let master_resume = load_master_resume(None)?;
     let scraped_jobs = scrape_all(cfg).await?;
     let apps_root = get_project_root().join("output").join("applications");

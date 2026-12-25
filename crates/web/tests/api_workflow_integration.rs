@@ -148,7 +148,7 @@ async fn application_notification_and_takeover_routes_work_together() {
         &app,
         "POST",
         "/api/automation/takeover/claim",
-        json!({"owner": "route-test", "ttl_seconds": 120}),
+        json!({"owner": "route-test", "lease_seconds": 120}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -157,7 +157,7 @@ async fn application_notification_and_takeover_routes_work_together() {
         &app,
         "POST",
         "/api/automation/takeover/renew",
-        json!({"owner": "route-test", "ttl_seconds": 120}),
+        json!({"owner": "route-test", "lease_seconds": 120}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
