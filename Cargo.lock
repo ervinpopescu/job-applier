@@ -1814,7 +1814,6 @@ dependencies = [
  "ammonia",
  "anyhow",
  "async-trait",
- "base64 0.22.1",
  "chromiumoxide",
  "chrono",
  "futures-util",
