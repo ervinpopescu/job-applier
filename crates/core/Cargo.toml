@@ -8,6 +8,7 @@ anyhow.workspace = true
 chrono.workspace = true
 csv.workspace = true
 fs2.workspace = true
+libc.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

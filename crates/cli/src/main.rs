@@ -187,7 +187,7 @@ async fn main() -> Result<()> {
             poll_interval,
             submit,
             once,
-        } => run_worker_loop(Duration::from_secs(poll_interval), submit, once, None).await?,
+        } => run_worker_loop(Duration::from_secs(poll_interval), submit, once, None, None).await?,
         Commands::RuntimeDaemon => run_runtime_daemon(RuntimeDaemonConfig::default(), None).await?,
         Commands::RuntimeHealthcheck { port } => run_runtime_healthcheck(port).await?,
         Commands::Pipeline {

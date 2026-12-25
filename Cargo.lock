@@ -1865,6 +1865,7 @@ dependencies = [
  "chrono",
  "csv",
  "fs2",
+ "libc",
  "regex",
  "rusqlite",
  "serde",

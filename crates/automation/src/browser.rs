@@ -31,9 +31,11 @@ use chromiumoxide::cdp::browser_protocol::target::{
 use chromiumoxide::cdp::js_protocol::runtime::RunIfWaitingForDebuggerParams;
 use futures_util::StreamExt;
 use job_applier_core::db::{get_application, load_candidate_profile};
+use job_applier_core::locks::ProfileOwnershipLock;
 use job_applier_core::queue::{
     claim_next_job, clear_worker_browser_snapshot, complete_worker_job, heartbeat_job,
-    publish_worker_browser_snapshot, record_event, renew_quiesced_job, transition_job_state,
+    publish_worker_browser_snapshot, record_event, redact_error_message,
+    release_job_after_launch_failure, renew_quiesced_job, set_runtime_pause, transition_job_state,
     worker_runtime_paused, AutomationJob,
 };
 use job_applier_core::sync::{safe_artifact_file, safe_artifact_folder};
@@ -52,6 +54,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tracing::{error, info, warn};
+
+const MAX_CONSECUTIVE_WORKER_FAILURES: usize = 3;
+
+#[derive(Debug)]
+struct BrowserLaunchError(anyhow::Error);
+
+impl std::fmt::Display for BrowserLaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for BrowserLaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
 
 struct EgressAllowlistGuard;
 
@@ -1470,6 +1489,7 @@ pub async fn execute_job(
     worker_id: &str,
     submit: bool,
     custom_db_path: Option<&Path>,
+    profile_lock: Option<&ProfileOwnershipLock>,
 ) -> Result<()> {
     let Some(app) = get_application(&job.app_id, custom_db_path)? else {
         if !transition_job_state(
@@ -1515,11 +1535,25 @@ pub async fn execute_job(
     let profile = load_candidate_profile(None);
 
     let proxy_port = configured_proxy_port();
-    ensure_proxy_listening(proxy_port).await.with_context(|| {
-        format!(
+    ensure_proxy_listening(proxy_port).await.map_err(|error| {
+        BrowserLaunchError(error.context(format!(
             "outbound security proxy is not listening on 127.0.0.1:{proxy_port}; retry once the runtime proxy is started"
-        )
+        )))
     })?;
+
+    let profile_lock = profile_lock
+        .context("profile ownership lock must be held before launching Chromium")
+        .map_err(BrowserLaunchError)?;
+    let removed_locks = profile_lock
+        .cleanup_stale_chromium_singleton_locks()
+        .map_err(|error| {
+            BrowserLaunchError(
+                anyhow::Error::new(error).context("cleaning stale Chromium singleton locks"),
+            )
+        })?;
+    if !removed_locks.is_empty() {
+        warn!(profile_dir = %profile_dir.display(), removed = ?removed_locks, "Removed stale Chromium singleton lock files before launch");
+    }
 
     if !transition_job_state(
         &job.id,
@@ -1558,7 +1592,10 @@ pub async fn execute_job(
         Ok(result) => result,
         Err(error) => {
             clear_worker_browser_snapshot(&job.id, job.fencing_generation, custom_db_path)?;
-            return Err(error).context("launching Chromium via CDP");
+            return Err(BrowserLaunchError(
+                anyhow::Error::new(error).context("launching Chromium via CDP"),
+            )
+            .into());
         }
     };
     let handler_task = tokio::spawn(async move {
@@ -2018,15 +2055,110 @@ pub async fn execute_job(
     post_launch_result
 }
 
+fn record_worker_job_failure(
+    job: &AutomationJob,
+    worker_id: &str,
+    err: &anyhow::Error,
+    consecutive_failures: &mut usize,
+    custom_db_path: Option<&Path>,
+) {
+    let error_chain = redact_error_message(&format!("{err:#}"), 512);
+    let is_launch_error = err.downcast_ref::<BrowserLaunchError>().is_some();
+    let error_code = if is_launch_error {
+        "BROWSER_LAUNCH_ERROR"
+    } else {
+        "EXECUTION_ERROR"
+    };
+
+    error!(job_id = %job.id, error = %error_chain, "Automation job execution failed");
+
+    if is_launch_error {
+        let _ = release_job_after_launch_failure(
+            &job.id,
+            worker_id,
+            job.fencing_generation,
+            error_code,
+            &error_chain,
+            custom_db_path,
+        );
+        *consecutive_failures = 0;
+        let _ = set_runtime_pause(true, custom_db_path);
+        let details = serde_json::json!({"error_code": error_code});
+        let _ = record_event(
+            Some(&job.id),
+            Some(&job.app_id),
+            "browser_launch_circuit_open",
+            "ERROR",
+            "circuit_breaker",
+            &format!("Paused automation after Chromium launch failure: {error_chain}"),
+            Some(&details),
+            custom_db_path,
+        );
+        return;
+    }
+
+    let _ = transition_job_state(
+        &job.id,
+        "failed_retryable",
+        Some(worker_id),
+        Some(job.fencing_generation),
+        Some("error"),
+        Some(error_code),
+        Some(&error_chain),
+        custom_db_path,
+    );
+
+    *consecutive_failures += 1;
+    let details = serde_json::json!({"error_code": error_code});
+    let _ = record_event(
+        Some(&job.id),
+        Some(&job.app_id),
+        "job_failed",
+        "ERROR",
+        "error",
+        &error_chain,
+        Some(&details),
+        custom_db_path,
+    );
+
+    if *consecutive_failures >= MAX_CONSECUTIVE_WORKER_FAILURES {
+        *consecutive_failures = 0;
+        let _ = set_runtime_pause(true, custom_db_path);
+        let _ = record_event(
+            Some(&job.id),
+            Some(&job.app_id),
+            "worker_circuit_open",
+            "ERROR",
+            "circuit_breaker",
+            &format!(
+                "Paused automation after {MAX_CONSECUTIVE_WORKER_FAILURES} consecutive job failures: {error_chain}"
+            ),
+            Some(&details),
+            custom_db_path,
+        );
+    }
+}
+
 /// Autonomous background queue worker loop.
 pub async fn run_worker_loop(
     poll_interval: Duration,
     submit: bool,
     once: bool,
     custom_db_path: Option<&Path>,
+    profile_lock: Option<&ProfileOwnershipLock>,
 ) -> Result<()> {
+    let mut owned_lock = if profile_lock.is_none() {
+        let mut lock = ProfileOwnershipLock::new(&get_default_profile_dir(), "worker");
+        lock.acquire()?;
+        Some(lock)
+    } else {
+        None
+    };
+    let active_lock = profile_lock.or(owned_lock.as_ref());
+
     let worker_id = format!("rust-worker-{}", std::process::id());
     info!(worker_id, submit, "Starting autonomous queue worker");
+    let mut consecutive_failures = 0usize;
 
     loop {
         if !enforce_disk_pressure_guard(custom_db_path, None, None).unwrap_or(true) {
@@ -2036,22 +2168,23 @@ pub async fn run_worker_loop(
             match claim_next_job(&worker_id, 180, custom_db_path) {
                 Ok(Some(job)) => {
                     info!(job_id = %job.id, app_id = %job.app_id, "Claimed automation job");
-                    if let Err(e) = execute_job(&job, &worker_id, submit, custom_db_path).await {
-                        error!(job_id = %job.id, error = %e, "Automation job execution failed");
-                        let _ = transition_job_state(
-                            &job.id,
-                            "failed_retryable",
-                            Some(&worker_id),
-                            Some(job.fencing_generation),
-                            Some("error"),
-                            Some("EXECUTION_ERROR"),
-                            Some(&e.to_string()),
-                            custom_db_path,
-                        );
+                    match execute_job(&job, &worker_id, submit, custom_db_path, active_lock).await {
+                        Ok(()) => {
+                            consecutive_failures = 0;
+                        }
+                        Err(e) => {
+                            record_worker_job_failure(
+                                &job,
+                                &worker_id,
+                                &e,
+                                &mut consecutive_failures,
+                                custom_db_path,
+                            );
+                        }
                     }
                 }
                 Ok(None) => {}
-                Err(e) => error!(error = %e, "Failed claiming next job"),
+                Err(e) => error!(error = %format!("{e:#}"), "Failed claiming next job"),
             }
         }
 
@@ -2061,6 +2194,9 @@ pub async fn run_worker_loop(
         tokio::time::sleep(poll_interval).await;
     }
 
+    if let Some(lock) = owned_lock.as_mut() {
+        lock.release();
+    }
     Ok(())
 }
 
@@ -3390,6 +3526,249 @@ mod tests {
         assert!(
             super::close_grace_deadline(false, now) >= now + std::time::Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn launch_environment_error_preserves_full_chain_and_redacts_secrets() {
+        let inner = std::io::Error::other(
+            "Chromium exited with code 21 for https://example.com/a user@example.com token=secret123",
+        );
+        let wrapped: anyhow::Error = super::BrowserLaunchError(
+            anyhow::Error::new(inner).context("launching Chromium via CDP"),
+        )
+        .into();
+
+        assert!(wrapped
+            .downcast_ref::<super::BrowserLaunchError>()
+            .is_some());
+        let chain = format!("{wrapped:#}");
+        assert!(chain.contains("launching Chromium via CDP"));
+        assert!(chain.contains("Chromium exited with code 21"));
+
+        let redacted = job_applier_core::queue::redact_error_message(&chain, 512);
+        assert!(redacted.contains("launching Chromium via CDP"));
+        assert!(redacted.contains("Chromium exited with code 21"));
+        assert!(!redacted.contains("secret123"));
+        assert!(!redacted.contains("https://example.com"));
+        assert!(!redacted.contains("user@example.com"));
+        assert!(redacted.contains("[redacted]"));
+        assert!(redacted.contains("[url]"));
+        assert!(redacted.contains("[email]"));
+    }
+
+    #[test]
+    fn worker_circuit_breaker_pauses_queue_on_launch_error_without_burning_other_jobs() {
+        use job_applier_core::db::{
+            get_connection, init_db, upsert_application, ApplicationRecord,
+        };
+        use job_applier_core::queue::{
+            claim_next_job, enqueue_job, set_runtime_pause, worker_runtime_paused,
+        };
+        use job_applier_core::utils::now_local_str;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cb.db");
+        init_db(Some(&db)).unwrap();
+        set_runtime_pause(false, Some(&db)).unwrap();
+
+        for idx in 1..=3 {
+            let app_id = format!("app_{idx}");
+            upsert_application(
+                &ApplicationRecord {
+                    id: app_id.clone(),
+                    company: "Acme".into(),
+                    title: "Engineer".into(),
+                    job_url: format!("https://boards.greenhouse.io/acme/jobs/{idx}"),
+                    platform: "Greenhouse".into(),
+                    status: "pending".into(),
+                    submission_type: "autonomous_browser".into(),
+                    folder_name: format!("Acme_{idx}"),
+                    cv_filename: "cv.pdf".into(),
+                    has_cover_letter: false,
+                    proof_screenshot: String::new(),
+                    notes: String::new(),
+                    has_artifacts: true,
+                    created_at: now_local_str(),
+                    updated_at: now_local_str(),
+                },
+                Some(&db),
+            )
+            .unwrap();
+            enqueue_job(&app_id, "greenhouse", 0, Some(&db)).unwrap();
+        }
+
+        let job1 = claim_next_job("worker-1", 180, Some(&db))
+            .unwrap()
+            .expect("job_1 claimed");
+        let err: anyhow::Error = super::BrowserLaunchError(
+            anyhow::anyhow!("exit code 21: profile in use by token=abc123")
+                .context("launching Chromium via CDP"),
+        )
+        .into();
+
+        let mut consecutive = 0usize;
+        super::record_worker_job_failure(&job1, "worker-1", &err, &mut consecutive, Some(&db));
+
+        assert!(worker_runtime_paused(Some(&db)).unwrap());
+        assert!(claim_next_job("worker-1", 180, Some(&db))
+            .unwrap()
+            .is_none());
+
+        let conn = get_connection(Some(&db)).unwrap();
+        let (state, attempts, lease_owner, code, msg): (String, i64, Option<String>, String, String) = conn
+            .query_row(
+                "SELECT state, attempt_count, lease_owner, error_code, error_message FROM automation_jobs WHERE id = ?1;",
+                [&job1.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "ready");
+        assert_eq!(
+            attempts, 0,
+            "launch failure must not consume a retry attempt"
+        );
+        assert!(lease_owner.is_none());
+        assert_eq!(code, "BROWSER_LAUNCH_ERROR");
+        assert!(msg.contains("launching Chromium via CDP"));
+        assert!(msg.contains("exit code 21"));
+        assert!(!msg.contains("abc123"));
+
+        let untouched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_jobs WHERE state = 'ready' AND attempt_count = 0;",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(untouched, 3);
+
+        set_runtime_pause(false, Some(&db)).unwrap();
+        let resumed_job = claim_next_job("worker-1", 180, Some(&db))
+            .unwrap()
+            .expect("job_1 runs again after resume");
+        assert_eq!(resumed_job.id, job1.id);
+        assert_eq!(resumed_job.attempt_count, 1);
+    }
+
+    #[test]
+    fn ordinary_failure_moves_job_to_failed_retryable_so_good_job_runs() {
+        use job_applier_core::db::{
+            get_connection, init_db, upsert_application, ApplicationRecord,
+        };
+        use job_applier_core::queue::{
+            claim_next_job, enqueue_job, set_runtime_pause, worker_runtime_paused,
+        };
+        use job_applier_core::utils::now_local_str;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ordinary.db");
+        init_db(Some(&db)).unwrap();
+        set_runtime_pause(false, Some(&db)).unwrap();
+
+        for idx in 1..=2 {
+            let app_id = format!("app_{idx}");
+            upsert_application(
+                &ApplicationRecord {
+                    id: app_id.clone(),
+                    company: "Acme".into(),
+                    title: "Engineer".into(),
+                    job_url: format!("https://boards.greenhouse.io/acme/jobs/{idx}"),
+                    platform: "Greenhouse".into(),
+                    status: "pending".into(),
+                    submission_type: "autonomous_browser".into(),
+                    folder_name: format!("Acme_{idx}"),
+                    cv_filename: "cv.pdf".into(),
+                    has_cover_letter: false,
+                    proof_screenshot: String::new(),
+                    notes: String::new(),
+                    has_artifacts: true,
+                    created_at: now_local_str(),
+                    updated_at: now_local_str(),
+                },
+                Some(&db),
+            )
+            .unwrap();
+            enqueue_job(&app_id, "greenhouse", 0, Some(&db)).unwrap();
+        }
+
+        let job1 = claim_next_job("worker-1", 180, Some(&db))
+            .unwrap()
+            .expect("job_1 claimed");
+        let err = anyhow::anyhow!("selector missing on form");
+        let mut consecutive = 0usize;
+        super::record_worker_job_failure(&job1, "worker-1", &err, &mut consecutive, Some(&db));
+
+        assert_eq!(consecutive, 1);
+        assert!(!worker_runtime_paused(Some(&db)).unwrap());
+
+        let conn = get_connection(Some(&db)).unwrap();
+        let (state, code): (String, String) = conn
+            .query_row(
+                "SELECT state, error_code FROM automation_jobs WHERE id = ?1;",
+                [&job1.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "failed_retryable");
+        assert_eq!(code, "EXECUTION_ERROR");
+
+        // The good job is claimed next instead of looping on job_1.
+        let job2 = claim_next_job("worker-1", 180, Some(&db))
+            .unwrap()
+            .expect("good job_2 claimed");
+        assert_ne!(job2.id, job1.id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stale_foreign_singleton_lock_reproduces_launch_failure_then_recovers() {
+        use chromiumoxide::browser::Browser;
+        use futures_util::StreamExt;
+        use job_applier_core::locks::{ProfileOwnershipLock, CHROMIUM_SINGLETON_LOCKS};
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        symlink("old-container-dead-42", profile.join("SingletonLock")).unwrap();
+        symlink("987654321", profile.join("SingletonCookie")).unwrap();
+        symlink(
+            "/tmp/.org.chromium.Chromium.dead/SS",
+            profile.join("SingletonSocket"),
+        )
+        .unwrap();
+
+        // Reproduce failure before cleanup: Chromium refuses to launch with foreign SingletonLock.
+        let before_err = Browser::launch(offline_browser_config(&profile).unwrap())
+            .await
+            .expect_err("stale foreign SingletonLock must reproduce Chromium launch failure");
+        let before_msg = format!("{before_err:#}");
+        assert!(
+            !before_msg.is_empty(),
+            "launch failure should carry diagnostic detail"
+        );
+
+        // Acquire ProfileOwnershipLock and clean stale links; launch must now succeed.
+        let mut lock = ProfileOwnershipLock::new(&profile, "runtime");
+        lock.acquire().unwrap();
+        let removed = lock.cleanup_stale_chromium_singleton_locks().unwrap();
+        assert_eq!(removed, CHROMIUM_SINGLETON_LOCKS);
+
+        let config = offline_browser_config(&profile).unwrap();
+        let (mut browser, mut handler) = Browser::launch(config)
+            .await
+            .expect("Chromium must launch after stale singleton lock cleanup");
+        let handler_task = tokio::spawn(async move {
+            while let Some(ev) = handler.next().await {
+                if ev.is_err() {
+                    break;
+                }
+            }
+        });
+        close_browser_and_confirm_exit(&mut browser, &handler_task)
+            .await
+            .unwrap();
     }
 
     #[cfg(target_os = "linux")]

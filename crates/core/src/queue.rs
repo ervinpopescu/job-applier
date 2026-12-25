@@ -821,6 +821,7 @@ pub fn transition_job_state(
     let mut conn = get_connection(custom_path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = now_utc_str();
+    let redacted_error = error_message.map(|msg| redact_error_message(msg, 512));
     let updated = if new_state == "cancelled" && worker_id.is_none() {
         tx.execute(
             "UPDATE automation_jobs
@@ -831,7 +832,13 @@ pub fn transition_job_state(
                  error_code = COALESCE(?2, error_code),
                  error_message = COALESCE(?3, error_message), updated_at = ?4
              WHERE id = ?5 AND is_cancelled = 0;",
-            params![checkpoint, error_code, error_message, now, job_id],
+            params![
+                checkpoint,
+                error_code,
+                redacted_error.as_deref(),
+                now,
+                job_id
+            ],
         )?
     } else if let (Some(w), Some(g)) = (worker_id, expected_generation) {
         tx.execute(
@@ -847,7 +854,7 @@ pub fn transition_job_state(
                 new_state,
                 checkpoint,
                 error_code,
-                error_message,
+                redacted_error.as_deref(),
                 now,
                 job_id,
                 w,
@@ -866,7 +873,7 @@ pub fn transition_job_state(
                 new_state,
                 checkpoint,
                 error_code,
-                error_message,
+                redacted_error.as_deref(),
                 now,
                 job_id
             ],
@@ -876,6 +883,58 @@ pub fn transition_job_state(
         tx.execute(
             "UPDATE automation_job_status SET state = ?1, step = COALESCE(?2, step), updated_at = ?3 WHERE job_id = ?4;",
             params![new_state, checkpoint, now, job_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(updated > 0)
+}
+
+/// Releases a job back to `ready` after a launch-environment failure without consuming an attempt.
+pub fn release_job_after_launch_failure(
+    job_id: &str,
+    worker_id: &str,
+    expected_generation: i64,
+    error_code: &str,
+    error_message: &str,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    init_db(custom_path)?;
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_utc_str();
+    let redacted_error = redact_error_message(error_message, 512);
+    let updated = tx.execute(
+        "UPDATE automation_jobs
+         SET state = 'ready',
+             lease_owner = NULL,
+             lease_expires_at = NULL,
+             fencing_generation = fencing_generation + 1,
+             attempt_count = MAX(0, attempt_count - 1),
+             checkpoint = 'error',
+             error_code = ?1,
+             error_message = ?2,
+             updated_at = ?3
+         WHERE id = ?4
+           AND lease_owner = ?5
+           AND fencing_generation = ?6
+           AND state IN ('claimed', 'navigating', 'filling', 'validating')
+           AND is_cancelled = 0
+           AND datetime(lease_expires_at) > datetime('now');",
+        params![
+            error_code,
+            redacted_error,
+            now,
+            job_id,
+            worker_id,
+            expected_generation
+        ],
+    )?;
+    if updated > 0 {
+        tx.execute(
+            "UPDATE automation_job_status
+             SET state = 'ready', step = 'error', updated_at = ?1
+             WHERE job_id = ?2;",
+            params![now, job_id],
         )?;
     }
     tx.commit()?;
@@ -1185,6 +1244,11 @@ pub fn get_queue_stats(custom_path: Option<&Path>) -> Result<Value, DbError> {
 }
 
 const EVENT_COLUMNS: &str = "id, job_id, app_id, event_type, level, step, message, details_json, created_at, attempt_id, event_key, attempt_number, worker_id, lease_generation, browser_job_id, from_state, to_state, outcome_code, redaction_version";
+
+/// Redacts secrets, URLs, and email addresses from stored error strings.
+pub fn redact_error_message(message: &str, limit: usize) -> String {
+    sanitize_event_message(message, "error", limit)
+}
 
 fn sanitize_event_message(message: &str, event_type: &str, limit: usize) -> String {
     static SECRET: OnceLock<regex::Regex> = OnceLock::new();

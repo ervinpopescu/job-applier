@@ -55,6 +55,15 @@ pub async fn run_runtime_daemon(
     let profile_dir = get_default_profile_dir();
     let mut profile_lock = ProfileOwnershipLock::new(&profile_dir, "runtime");
     profile_lock.acquire()?;
+    match profile_lock.cleanup_stale_chromium_singleton_locks() {
+        Ok(removed_locks) if !removed_locks.is_empty() => {
+            warn!(profile_dir = %profile_dir.display(), removed = ?removed_locks, "Removed stale Chromium singleton lock files on startup");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(profile_dir = %profile_dir.display(), error = %error, "Skipped Chromium singleton lock cleanup on startup");
+        }
+    }
 
     let mut children: Vec<Child> = Vec::new();
 
@@ -139,9 +148,9 @@ pub async fn run_runtime_daemon(
     // Run the worker only while the required egress proxy remains alive.
     let db_owned = custom_db_path.map(PathBuf::from);
     let proxy_failure = tokio::select! {
-        res = run_worker_loop(cfg.poll_interval, false, false, db_owned.as_deref()) => {
+        res = run_worker_loop(cfg.poll_interval, false, false, db_owned.as_deref(), Some(&profile_lock)) => {
             if let Err(e) = res {
-                warn!(error = %e, "Worker loop exited with error");
+                warn!(error = %format!("{e:#}"), "Worker loop exited with error");
             }
             None
         }
