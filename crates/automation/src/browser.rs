@@ -733,7 +733,7 @@ fn proposal_value(
         "cv" => cv_path
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned()),
-        _ => profile.get(key).and_then(Value::as_str).map(str::to_owned),
+        _ => crate::adapters::profile_field_value(profile, key).map(str::to_owned),
     }
 }
 
@@ -3014,6 +3014,118 @@ mod tests {
         assert_eq!(report["unanswered_questions"][0]["name"], "work_auth");
         assert!(!field_matches_key(&snapshot.fields[1], "email"));
         assert_eq!(report["submitted"], false);
+    }
+
+    #[tokio::test]
+    async fn adapters_fill_profile_links_from_example_profile() {
+        let mut profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../../data/candidate_profile.example.json"))
+                .unwrap();
+        profile["first_name"] = serde_json::json!("Ada");
+        profile["last_name"] = serde_json::json!("Lovelace");
+        profile["email"] = serde_json::json!("ada@example.test");
+        profile["phone"] = serde_json::json!("+1-555-0100");
+        profile["linkedin_url"] = serde_json::json!("https://linkedin.example.test/in/ada");
+        profile["github_url"] = serde_json::json!("https://github.example.test/ada");
+
+        let cases = [
+            (
+                "https://boards.greenhouse.io/acme/jobs/1",
+                r#"<form><input id="first_name"><input id="last_name"><input id="email" type="email"><input id="phone" type="tel"><input name="linkedin" autocomplete="url"></form>"#,
+                vec![PreviewField {
+                    label: "LinkedIn".into(),
+                    name: "linkedin".into(),
+                    field_type: "text".into(),
+                    required: true,
+                }],
+                vec![("linkedin", "https://linkedin.example.test/in/ada")],
+            ),
+            (
+                "https://jobs.lever.co/acme/1",
+                r#"<form><input name="name"><input name="email"><input name="phone"><input name="urls[LinkedIn]"><input name="urls[GitHub]"></form>"#,
+                vec![
+                    PreviewField {
+                        label: "LinkedIn".into(),
+                        name: "urls[LinkedIn]".into(),
+                        field_type: "text".into(),
+                        required: true,
+                    },
+                    PreviewField {
+                        label: "GitHub".into(),
+                        name: "urls[GitHub]".into(),
+                        field_type: "text".into(),
+                        required: false,
+                    },
+                ],
+                vec![
+                    ("linkedin", "https://linkedin.example.test/in/ada"),
+                    ("github", "https://github.example.test/ada"),
+                ],
+            ),
+            (
+                "https://jobs.ashbyhq.com/acme/1",
+                r#"<form><input placeholder="Name"><input type="email"><input type="tel"><input placeholder="LinkedIn"></form>"#,
+                vec![PreviewField {
+                    label: "LinkedIn".into(),
+                    name: "linkedin".into(),
+                    field_type: "text".into(),
+                    required: true,
+                }],
+                vec![("linkedin", "https://linkedin.example.test/in/ada")],
+            ),
+            (
+                "https://careers.example.test/jobs/1",
+                r#"<form><input name="first"><input name="last"><input name="email" type="email"><input name="phone" type="tel"><input name="linkedin"></form>"#,
+                vec![PreviewField {
+                    label: "LinkedIn".into(),
+                    name: "linkedin".into(),
+                    field_type: "text".into(),
+                    required: true,
+                }],
+                vec![("linkedin", "https://linkedin.example.test/in/ada")],
+            ),
+        ];
+
+        for (job_url, form_html, fields, expected_links) in cases {
+            let adapter = super::select_adapter(job_url);
+            let html = format!("<!DOCTYPE html><html><body>{form_html}</body></html>");
+            let mut session = super::OfflinePreviewSession::launch(html).await.unwrap();
+            let guard = || Ok(true);
+            let safety = super::FillSafety {
+                expected_url: job_url,
+                mutation_guard: &guard,
+                offline_preview: true,
+                context: super::CandidateDataContext::OfflinePreview,
+                execution_context_id: Some(session.execution_context_id),
+                recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+            };
+            let fill = adapter
+                .fill_form(&session.page, &safety, &profile, None, "", false)
+                .await
+                .unwrap();
+            let snapshot = OfflineSnapshot {
+                html: String::new(),
+                fields,
+            };
+            let report =
+                build_preview_report(job_url, &profile, "", None, &snapshot, &fill).unwrap();
+            session.close().await.unwrap();
+
+            for (idx, (key, expected_val)) in expected_links.iter().enumerate() {
+                assert!(
+                    fill.filled_fields.iter().any(|f| f == key),
+                    "{}: expected '{key}' in filled_fields {:?}",
+                    adapter.name(),
+                    fill.filled_fields
+                );
+                assert_eq!(
+                    report["fields"][idx]["proposed_value"],
+                    serde_json::json!(expected_val),
+                    "{}: preview report missing proposed_value for '{key}'",
+                    adapter.name()
+                );
+            }
+        }
     }
 
     #[tokio::test]
