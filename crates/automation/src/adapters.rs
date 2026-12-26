@@ -358,6 +358,7 @@ async fn fill_selector(
     Ok(filled)
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct ClickTargetFacts {
     tag: String,
@@ -366,6 +367,7 @@ struct ClickTargetFacts {
     inside_submit_control: bool,
 }
 
+#[cfg(test)]
 fn click_target_allowed(target: &ClickTargetFacts, within_question: bool, fill_only: bool) -> bool {
     let choice = target.tag == "option"
         || (target.tag == "input" && matches!(target.input_type.as_str(), "radio" | "checkbox"));
@@ -380,6 +382,7 @@ fn click_target_allowed(target: &ClickTargetFacts, within_question: bool, fill_o
         && !action_match
 }
 
+#[cfg(test)]
 async fn guarded_click<F, Fut>(
     target: &ClickTargetFacts,
     within_question: bool,
@@ -394,35 +397,6 @@ where
         return false;
     }
     click().await
-}
-
-#[allow(dead_code)]
-async fn click_choice(page: &Page, question_selector: &str, target_selector: &str) -> bool {
-    let Ok(question) = page.find_element(question_selector).await else {
-        return false;
-    };
-    let Ok(target) = question.find_element(target_selector).await else {
-        return false;
-    };
-    let Ok(result) = target
-        .call_js_fn(
-            "function() { return { tag: this.tagName.toLowerCase(), input_type: (this.type || '').toLowerCase(), action_text: (this.innerText || this.textContent || '').trim(), inside_submit_control: !!this.closest('button, a, input[type=submit], input[type=button], input[type=image]') }; }",
-            false,
-        )
-        .await
-    else {
-        return false;
-    };
-    let Some(value) = result.result.value else {
-        return false;
-    };
-    let Ok(facts) = serde_json::from_value::<ClickTargetFacts>(value) else {
-        return false;
-    };
-    guarded_click(&facts, true, fill_only_enabled(), || async {
-        target.click().await.is_ok()
-    })
-    .await
 }
 
 async fn fill_semantic_fields(

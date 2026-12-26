@@ -37,19 +37,19 @@ Import accepts a multipart request body and compressed ZIP up to 100 MiB, at mos
 
 ```bash
 # Export all data to a backup archive:
-python src/job_applier/cli/sync_cli.py export --output my_backup.zip
+cargo run --bin job-applier -- sync export --output my_backup.zip
 
 # Import and merge on another machine:
-python src/job_applier/cli/sync_cli.py import --input my_backup.zip
+cargo run --bin job-applier -- sync import --input my_backup.zip
 ```
 
 ### Automatic Legacy Migration
 
-When running `db.py`, the system automatically detects legacy `data/applications_tracker.csv` files and pending disk folders in `output/applications`, importing them directly into SQLite.
+When initializing the database (`crates/core/src/db.rs`), the system handles legacy schema upgrades and imports existing records.
 
 ---
 
-## 4. Operational Snapshots & Age Encryption (`ops_cli.py`)
+## 4. Operational Snapshots & Age Encryption (`job-applier ops`)
 
 For server-side disaster recovery and backup automation, the operational reliability suite provides enhanced snapshot capabilities:
 
@@ -57,7 +57,7 @@ For server-side disaster recovery and backup automation, the operational reliabi
 - **Quiesced Queue Snapshotting**: Temporarily pauses worker execution while packaging artifacts to guarantee cross-file consistency.
 - **Profile Lock Probing**: Tests exclusive lock acquisition on `.browser_profile` before archiving, failing closed if another process is mutating browser state.
 - **Lock & Ephemeral Sanitization**: Strips runtime lockfiles (`SingletonLock`, `.profile_ownership.lock`) and ephemeral IPC sockets from archives.
-- **Age Encryption**: Encrypts backups using `pyrage` with an off-server recipient key.
+- **Age Encryption**: Encrypts backups using the `age` crate with an off-server recipient key.
 - **Schema Downgrade Refusal**: Refuses restoration if the archive schema version exceeds the local codebase version.
 
 ```bash

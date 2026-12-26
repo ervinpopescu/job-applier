@@ -25,10 +25,11 @@ The system enables automated, mostly unattended job application processing for t
 - **Base Commit**: `475d62c` (`main`), containing verified UI error handling and degraded state recovery contracts.
 - **Dedicated Integration Branch**: `feat/autonomous-pipeline-foundation` in `/home/ervin/prjs/job-applier`.
 - **Integrated Features**:
-  - **Browser Runtime & Display Management** (`src/job_applier/automation/browser_runtime.py`): Platform OS detection, Xvfb virtual display lifecycle management with display collision avoidance (`find_free_display_num`), engine resolution for Chrome/Chromium and Firefox, and profile directory isolation (`.browser_profile` vs `.browser_profile_firefox`).
-  - **Engine-Aware Automator & Auth Manager** (`src/job_applier/automation/browser_automator.py`, `src/job_applier/automation/auth_manager.py`): Non-interactive display fallback error raising, SQLite cookie inspection for platform sessions (`inspect_firefox_profile_cookies`), and browser selection parameter wiring.
-  - **Secret Management Utility** (`src/job_applier/utils.py`): `get_secret(name)` prioritizes `/run/secrets/` file mounts over environment variables.
-  - **Atomic SQLite Online Backup** (`src/job_applier/db.py`, `src/job_applier/sync.py`): Online backup API integration (`backup_db`) captures live WAL pages cleanly into `.zip` export bundles without locking readers or writers.
+  - Note: Historical baseline references below describe the pre-Rust Python layout (`src/job_applier/`), which has been replaced by the Rust Cargo workspace (`crates/`) and `job-applier` binary.
+  - **Browser Runtime & Display Management** (`crates/automation/src/browser.rs`, `crates/automation/src/runtime_daemon.rs`): Virtual display supervision and Chromium profile isolation (`.browser_profile`).
+  - **Auth Manager** (`crates/automation/src/auth_manager.rs`): Chromium profile cookie inspection and session sync.
+  - **Secret Management Utility** (`crates/core/src/utils.rs`): `get_secret(name, default)` prioritizes `/run/secrets/` file mounts over environment variables.
+  - **Atomic SQLite Online Backup** (`crates/core/src/db.rs`, `crates/core/src/sync.rs`, `crates/ops/src/backup.rs`): Online backup API captures live WAL pages cleanly into `.zip` export bundles without locking readers or writers.
 
 ### Preserved Worktrees & Live Services
 
@@ -202,7 +203,7 @@ When an exception occurs (CAPTCHA, MFA challenge, novel screening question, or a
   - `NTFY_AUTH_DEFAULT_ACCESS: "deny-all"`: Anonymous access is denied. All read and write actions require authenticated tokens.
   - Topic-restricted publisher token for the backend worker and subscriber token for the operator's mobile device.
   - Rate limiting enforced at ntfy (`NTFY_VISITOR_SUBSCRIPTION_LIMIT: 30`, `NTFY_VISITOR_REQUEST_LIMIT_BURST: 60`, `NTFY_VISITOR_REQUEST_LIMIT_REPLENISH: 1s`).
-- **Outbox Processor (`src/job_applier/automation/ntfy.py`)**:
+- **Outbox Processor (`crates/automation/src/ntfy.rs`)**:
   - Background dispatcher reads pending records from SQLite `notification_outbox`.
   - Dispatches HTTP POST to `{NTFY_URL}/{NTFY_TOPIC}` with Bearer token authentication, mapped urgency levels, and category emoji tags.
   - Bounded exponential retries (up to 5 attempts); on permanent failure, records error details in database without unpausing or crashing automation.
@@ -285,7 +286,7 @@ Export bundles generated via `job_applier.sync.export_bundle` automatically invo
 
 ### Supported ATS Platforms & Versioned Typed Contracts
 
-The application automation engine executes through versioned, typed adapters implementing the `BaseATSAdapter` interface (`src/job_applier/automation/adapters/`):
+The application automation engine uses typed adapters implementing `AtsAdapter` (`crates/automation/src/adapters.rs`):
 
 - **Greenhouse (`GreenhouseAdapter` v1.0.0)**: URL detection (`boards.greenhouse.io`, `grnh.se`), form discovery, standard and custom field filling, document attachment (`#resume`), field validation error inspection, submit button resolution (`#submit_app`), and adapter-specific confirmation extraction (`#application_confirmation`, reference ID).
 - **Lever (`LeverAdapter` v1.0.0)**: URL detection (`jobs.lever.co`), form discovery, standard personal info and custom screening questions, document attachment (`input[name="resume"]`), validation error checking, submit button resolution (`[data-qa="btn-submit"]`), and confirmation extraction (`.confirmation-message`, `/applied`).
@@ -316,7 +317,7 @@ Every submission path is centrally intercepted and validated by `SubmissionSafet
 
 ### Durable Integrated Pipeline
 
-The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) durably coordinates the full lifecycle:
+The scraping, tailoring, and queuing pipeline (`crates/scrapers/src/pipeline.rs`) durably coordinates the full lifecycle:
 `scrape → deduplicate → filter → tailor → validate artifacts → enqueue → apply → verify → archive/report`
 
 - **Conservative Deduplication**: Deduplicates using canonical URL normalization (stripping tracking parameters while preserving job IDs) and `(company, title)` normalized role signatures.
@@ -343,7 +344,7 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
   # Trigger an online quiesced backup
   just ops-backup
   # Or via CLI
-  uv run python -m job_applier.cli.ops_cli backup
+  cargo run --bin job-applier -- ops backup
   ```
 
 ### 8.2 Stopped-Profile Consistency & Lock Sanitization
@@ -356,15 +357,15 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
 - **Security Architecture**:
   - The server only holds the **public age recipient key** (`age1...`), stored in `/run/secrets/age_recipient` or env `AGE_RECIPIENT`.
   - The **private age identity key** (`AGE-SECRET-KEY-1...`) remains strictly **off-server** on the operator's private workstation.
-  - Backups are encrypted at creation time using `pyrage` (with fallback to the `age` binary). Unencrypted staging archives are purged immediately.
+  - Backups are encrypted at creation time using the `age` crate. Unencrypted staging archives are purged immediately.
 - **Runbook Commands**:
 
   ```bash
   # Create age-encrypted backup with explicit recipient
-  uv run python -m job_applier.cli.ops_cli backup --recipient "age1ql3z7hjy..."
+  cargo run --bin job-applier -- ops backup --recipient "age1ql3z7hjy..."
 
-  # Decrypt and restore on disaster recovery host
-  uv run python -m job_applier.cli.ops_cli restore /path/to/backup.zip.age --identity "AGE-SECRET-KEY-1..."
+  # Decrypt and restore on disaster recovery host (prefer --identity-file)
+  cargo run --bin job-applier -- ops restore /path/to/backup.zip.age --identity-file /path/to/key.txt
   ```
 
 ### 8.4 Backup Retention Rotation (7 Daily / 4 Weekly)
@@ -376,10 +377,9 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
 - **Runbook Commands**:
 
   ```bash
-  # Check retention policy in dry-run mode
-  uv run python -m job_applier.cli.ops_cli retention --dry-run
-
-  # Apply retention policy and prune expired archives
+  # Apply retention policy and prune expired archives (defaults: 7 daily, 4 weekly)
+  cargo run --bin job-applier -- ops retention --daily 7 --weekly 4
+  # Or via just:
   just ops-retention
   ```
 
@@ -434,7 +434,7 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
   just ops-disk-guard
 
   # Enforce guard (engages pause if headroom critical)
-  uv run python -m job_applier.cli.ops_cli disk-guard --enforce
+  cargo run --bin job-applier -- ops disk-guard --enforce
   ```
 
 ### 8.8 Debug Artifact TTL & Redaction Runbook
@@ -445,12 +445,7 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
 - **Debug TTL Sweeping (7 Days)**:
   - Transient failure screenshots (`submission_failed.png`, `submission_fill_only.png`), diagnostic DOMs (`diagnostic_dom.html`), and Playwright trace archives (`output/traces/`) older than 7 days are pruned.
   - Confirmation screenshots (`submission_proof.png`) and tailored resumes are preserved permanently.
-- **Runbook Commands**:
-
-  ```bash
-  # Sweep expired debug traces and diagnostic dumps older than 7 days
-  uv run python -m job_applier.cli.ops_cli cleanup-debug --ttl-days 7
-  ```
+  The Rust `job-applier ops` CLI does not currently expose a `cleanup-debug` subcommand; `ops disk-guard` and `ops retention` handle headroom checks and backup rotation.
 
 ### 8.9 Compose Multi-Service Topology & Resource Sandboxing
 
@@ -464,7 +459,7 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
 
 ---
 
-## 9. Exact Phase Evidence & Pending External Gates Summary
+## 9. Exact Phase Evidence & Pending External Gates Summary (Historical Pre-Rust Python Phases)
 
 | Phase | Description | Status | Automated Test Evidence |
 | :--- | :--- | :--- | :--- |

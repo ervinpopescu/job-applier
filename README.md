@@ -6,7 +6,7 @@ Job Applier automates the job search lifecycle: scraping technical positions, ta
 
 ## Key Capabilities
 
-- **Unified Web Dashboard:** Full-stack FastAPI + Angular 21 interface with side-by-side PDF preview, cover letter editor, real-time notification tray, and sortable tracker.
+- **Unified Web Dashboard:** Full-stack Axum (Rust) + Angular 21 interface with side-by-side PDF preview, cover letter editor, real-time notification tray, and sortable tracker.
 - **Multi-Site Scraping:** Aggregates listings from LinkedIn, Indeed, Glassdoor, Google Jobs, Romanian portals (eJobs, BestJobs, Hipo, Undelucram, Jooble), direct ATSs (Greenhouse, Lever), and remote tech boards.
 - **AI Resume & Cover Letter Tailoring:** Analyzes job descriptions and dynamically tailors your master JSON resume and generates targeted cover letters using Google Gemini 3.8-Flash.
 - **Autonomous Execution & Safety Guard:** Durable SQLite execution queue with worker leasing, typed ATS adapters (Greenhouse, Lever, Ashby), canary verification gates, central submission safety guard, and rate-limited pacing (5/day, 300s spacing).
@@ -25,7 +25,7 @@ Job Applier automates the job search lifecycle: scraping technical positions, ta
 ```bash
 git clone https://github.com/ervinpopescu/job-applier.git
 cd job-applier
-just setup  # Installs Python (uv) and Angular (npm) dependencies
+just setup  # Fetches Rust crates (cargo) and installs Angular (npm) dependencies
 ```
 
 ### 2. Configure Environment
@@ -64,7 +64,7 @@ Run `just` to see all available automated recipes:
 
 | Task | Command | Description |
 | ------- | ------------- | ------------- |
-| **Start Web Dashboard** | `just web` | Runs FastAPI server hosting the Angular application on port 8000 |
+| **Start Web Dashboard** | `just web` | Runs the Rust (Axum) server hosting the Angular application on port 8000 |
 | **Angular Dev Server** | `just ui` | Runs `ng serve` on port 4200 with proxy to port 8000 |
 | **Build Frontend** | `just build-ui` | Compiles production Angular bundle into `frontend/dist/` |
 | **Autonomous Worker** | `just worker` | Runs background application queue worker with lease management |
@@ -84,9 +84,9 @@ Run `just` to see all available automated recipes:
 | **Clear Emergency Stop** | `just ops-unstop` | Clears stop flag (automation remains paused for safe resume) |
 | **Prune Duplicates** | `just prune-dupes` | Removes redundant packages with matching canonical URLs/roles |
 | **Prune Expired** | `just prune-expired` | Purges closed/expired job postings from queue |
-| **Run Python Tests** | `just test` | Runs the full `pytest` test suite |
+| **Run Rust Tests** | `just test` | Runs `cargo test --workspace` |
 | **Run Frontend Tests** | `just test-ui` | Runs Angular unit tests (Vitest) |
-| **Run All Checks** | `just check` | Runs linters, pytest tests, frontend tests, and UI build |
+| **Run All Checks** | `just check` | Runs format check, clippy, Rust tests, frontend tests, and UI build |
 
 ---
 
@@ -100,7 +100,7 @@ Detailed guides and references are split into specialized documentation:
 | 🤖 **[Autonomous Pipeline](docs/autonomous-pipeline.md)** | Queue state machine, typed ATS adapters, central safety guard, and canary gates. |
 | 🛡️ **[Edge Authentication & Zero-Trust](docs/edge_auth_deployment.md)** | Cloudflare Access RS256 JWT validation, identity allowlists, and gateway viewer gate. |
 | 🖥️ **[Web Dashboard Guide](docs/web_dashboard.md)** | Queue workflows, live HUD monitor, diagnostics, and tracker views. |
-| ⌨️ **[CLI Reference](docs/cli.md)** | Options for `orchestrator.py`, `apply_assistant.py`, `worker.py`, and `ops_cli.py`. |
+| ⌨️ **[CLI Reference](docs/cli.md)** | Subcommands and flags for `job-applier` (`pipeline`, `worker`, `ops`, `auth`, `sync`, `assistant`, `runtime-daemon`). |
 | 🔐 **[Authentication & Sessions](docs/authentication.md)** | Persistent browser profiles, desktop Chrome cookie sync, and 2FA handling. |
 | 📦 **[Database & Portable Sync](docs/sync.md)** | SQLite database model, backup bundle structure, and machine migration. |
 | 🚀 **[Deployment](docs/deployment.md)** | Docker Compose, GHCR releases, upgrades, private access, and secret-based CI/CD. |
@@ -109,10 +109,10 @@ Detailed guides and references are split into specialized documentation:
 
 ## Testing
 
-Run the test suite with `uv`:
+Run the workspace tests with Cargo (or `just check` for formatting, clippy, Rust tests, UI tests, and build):
 
 ```bash
-uv run pytest
+cargo test --workspace
 ```
 
 ---
