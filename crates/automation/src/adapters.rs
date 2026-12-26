@@ -425,6 +425,20 @@ async fn click_choice(page: &Page, question_selector: &str, target_selector: &st
     .await
 }
 
+pub(crate) fn profile_field_value<'a>(profile: &'a Value, field_key: &str) -> Option<&'a str> {
+    let keys: &[&str] = match field_key {
+        "linkedin" | "linkedin_url" => &["linkedin_url", "linkedin"],
+        "github" | "github_url" => &["github_url", "github"],
+        other => &[other],
+    };
+    keys.iter().find_map(|key| {
+        profile
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+    })
+}
+
 async fn fill_semantic_fields(
     page: &Page,
     safety: &FillSafety<'_>,
@@ -438,10 +452,7 @@ async fn fill_semantic_fields(
         let val = if field_key == "cover_letter" {
             cover_letter
         } else {
-            profile
-                .get(field_key)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
+            profile_field_value(profile, field_key).unwrap_or("")
         };
         if fill_selector(page, sel, val, safety, adapter).await? {
             filled.push(field_key.to_string());
@@ -951,6 +962,57 @@ mod tests {
             assert!(click_target_allowed(&target, true, true));
             assert!(!click_target_allowed(&target, false, true));
         }
+    }
+
+    #[test]
+    fn profile_field_value_prefers_canonical_link_keys_and_preserves_non_empty_fallback() {
+        let canonical = serde_json::json!({
+            "linkedin_url": "https://linkedin.example.test/in/canonical",
+            "github_url": "https://github.example.test/canonical",
+        });
+        assert_eq!(
+            profile_field_value(&canonical, "linkedin"),
+            Some("https://linkedin.example.test/in/canonical")
+        );
+        assert_eq!(
+            profile_field_value(&canonical, "github"),
+            Some("https://github.example.test/canonical")
+        );
+
+        let both = serde_json::json!({
+            "linkedin_url": "https://linkedin.example.test/in/new",
+            "linkedin": "https://linkedin.example.test/in/old",
+            "github_url": "   ",
+            "github": "https://github.example.test/legacy",
+        });
+        assert_eq!(
+            profile_field_value(&both, "linkedin"),
+            Some("https://linkedin.example.test/in/new")
+        );
+        assert_eq!(
+            profile_field_value(&both, "github"),
+            Some("https://github.example.test/legacy")
+        );
+
+        let empty_canonical_keeps_legacy = serde_json::json!({
+            "linkedin_url": "",
+            "linkedin": "https://linkedin.example.test/in/legacy",
+            "github_url": "https://github.example.test/new",
+            "github": "",
+        });
+        assert_eq!(
+            profile_field_value(&empty_canonical_keeps_legacy, "linkedin"),
+            Some("https://linkedin.example.test/in/legacy")
+        );
+        assert_eq!(
+            profile_field_value(&empty_canonical_keeps_legacy, "github"),
+            Some("https://github.example.test/new")
+        );
+
+        let empty = serde_json::json!({ "linkedin_url": "", "linkedin": "  ", "email": "" });
+        assert_eq!(profile_field_value(&empty, "linkedin"), None);
+        assert_eq!(profile_field_value(&empty, "github"), None);
+        assert_eq!(profile_field_value(&empty, "email"), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use job_applier_core::db::{get_connection, init_db};
-use job_applier_core::utils::{get_secret, now_local_str};
+use job_applier_core::utils::{get_secret, now_local_str, now_utc_str};
 use reqwest::Client;
 use rusqlite::params;
 use std::path::Path;
@@ -18,7 +18,7 @@ pub async fn dispatch_outbox(custom_db_path: Option<&Path>) -> Result<usize> {
 
     let pending: Vec<(String, String, String, String, i64)> = {
         let conn = get_connection(custom_db_path)?;
-        let now = now_local_str();
+        let now = now_utc_str();
         let mut stmt = conn.prepare(
             "SELECT id, title, message, urgency, attempt_count
              FROM notification_outbox
@@ -104,4 +104,126 @@ fn mark_outbox_retry(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use job_applier_core::queue::enqueue_notification;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn start_mock_ntfy(status_line: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    async fn run_child_scenario(scenario: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("outbox.db");
+        let id = enqueue_notification(
+            "test",
+            "Test Alert",
+            "Synthetic message",
+            "normal",
+            "info",
+            None,
+            None,
+            None,
+            None,
+            Some(&db_path),
+        )
+        .unwrap();
+
+        match scenario {
+            "east" => {
+                let (url, hits) = start_mock_ntfy("500 Internal Server Error").await;
+                std::env::set_var("NTFY_URL", url);
+                std::env::set_var("NTFY_TOPIC", "test-alerts");
+                std::env::remove_var("NTFY_TOKEN");
+
+                assert_eq!(dispatch_outbox(Some(&db_path)).await.unwrap(), 0);
+                assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+                // Retry backoff is 60s; an immediate second dispatch must not send again.
+                assert_eq!(dispatch_outbox(Some(&db_path)).await.unwrap(), 0);
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    1,
+                    "east of UTC (+02:00) retried immediately without honoring backoff"
+                );
+            }
+            "west" => {
+                let (url, hits) = start_mock_ntfy("200 OK").await;
+                std::env::set_var("NTFY_URL", url);
+                std::env::set_var("NTFY_TOPIC", "test-alerts");
+                std::env::remove_var("NTFY_TOKEN");
+
+                let due_utc = (Utc::now() - Duration::seconds(5))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                let conn = get_connection(Some(&db_path)).unwrap();
+                conn.execute(
+                    "UPDATE notification_outbox SET attempt_count = 1, next_retry_at = ?1 WHERE id = ?2;",
+                    params![due_utc, id],
+                )
+                .unwrap();
+
+                assert_eq!(
+                    dispatch_outbox(Some(&db_path)).await.unwrap(),
+                    1,
+                    "west of UTC (-05:00) stalled a retry that was already due in UTC"
+                );
+                assert_eq!(hits.load(Ordering::SeqCst), 1);
+            }
+            other => panic!("unknown scenario: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_retry_uses_utc_regardless_of_local_timezone() {
+        if let Ok(scenario) = std::env::var("NTFY_TZ_TEST_SCENARIO") {
+            run_child_scenario(&scenario).await;
+            return;
+        }
+
+        for (scenario, tz) in [("east", "<+02>-2"), ("west", "<-05>5")] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ntfy::tests::outbox_retry_uses_utc_regardless_of_local_timezone",
+                    "--nocapture",
+                ])
+                .env("NTFY_TZ_TEST_SCENARIO", scenario)
+                .env("TZ", tz)
+                .output()
+                .expect("re-exec ntfy tz test");
+            assert!(
+                out.status.success(),
+                "scenario '{scenario}' (TZ={tz}) failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
