@@ -2,6 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use tempfile::TempDir;
 
 fn repo_root() -> PathBuf {
@@ -25,8 +26,34 @@ fn write_executable(dir: &Path, name: &Path, body: &str) {
     fs::set_permissions(&path, perms).unwrap();
 }
 
+fn clear_local_git_env(cmd: &mut Command) {
+    static LOCAL_GIT_VARS: OnceLock<Vec<String>> = OnceLock::new();
+    let vars = LOCAL_GIT_VARS.get_or_init(|| {
+        let out = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .expect("list local git env vars");
+        assert!(
+            out.status.success(),
+            "git rev-parse --local-env-vars failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    for key in vars {
+        cmd.env_remove(key);
+    }
+}
+
 fn git(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    clear_local_git_env(&mut cmd);
+    let out = cmd
         .current_dir(cwd)
         .args(args)
         .env("GIT_AUTHOR_NAME", "Test User")
@@ -159,6 +186,7 @@ impl MockHarness {
             std::env::var("PATH").unwrap_or_default()
         );
         let mut cmd = Command::new("bash");
+        clear_local_git_env(&mut cmd);
         cmd.arg(script_path())
             .env("PATH", path_env)
             .env("DEPLOY_HEALTH_ATTEMPTS", "2")
@@ -332,4 +360,61 @@ fn workflow_and_script_forbid_git_reset_and_require_explicit_opt_in() {
         .any(|l| !l.trim_start().starts_with('#') && l.contains("git reset")));
     assert!(ci.contains("vars.DEPLOY_TARGET == 'systemd'"));
     assert!(ci.contains("DEPLOY_SHA"));
+}
+
+#[test]
+fn ignores_inherited_local_git_env_vars() {
+    if std::env::var_os("DEPLOY_SCRIPT_GIT_ENV_CHILD").is_some() {
+        let h = MockHarness::new();
+        let target_sha = h.push_remote_commit("step1.txt", "one\n");
+        let out = h.run_deploy(&[
+            ("DEPLOY_TARGET", "systemd"),
+            ("DEPLOY_PATH", h.checkout_dir.to_str().unwrap()),
+            ("DEPLOY_SHA", &target_sha),
+        ]);
+        assert!(
+            out.status.success(),
+            "deploy failed with inherited git env:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(git(&h.checkout_dir, &["rev-parse", "HEAD"]), target_sha);
+        return;
+    }
+
+    let tmp_repo = tempfile::tempdir().unwrap();
+    git(tmp_repo.path(), &["init", "-b", "main"]);
+    let config_path = tmp_repo.path().join(".git/config");
+    let config_before = fs::read(&config_path).unwrap();
+    let bare_before = git(tmp_repo.path(), &["config", "--bool", "core.bare"]);
+    assert_eq!(bare_before, "false");
+
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ignores_inherited_local_git_env_vars",
+            "--nocapture",
+        ])
+        .env("DEPLOY_SCRIPT_GIT_ENV_CHILD", "1")
+        .env("GIT_DIR", tmp_repo.path().join(".git"))
+        .env("GIT_INDEX_FILE", tmp_repo.path().join(".git/index"))
+        .output()
+        .expect("re-exec regression test");
+
+    let config_after = fs::read_to_string(&config_path).unwrap();
+    let config_before = String::from_utf8(config_before).unwrap();
+    assert_eq!(
+        config_after, config_before,
+        "inherited GIT_DIR/GIT_INDEX_FILE mutated temp repo config"
+    );
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        git(tmp_repo.path(), &["config", "--bool", "core.bare"]),
+        "false"
+    );
 }
