@@ -145,10 +145,6 @@ pub async fn serve_outbound_security_proxy(listener: TcpListener) -> Result<()> 
     }
 }
 
-pub async fn run_outbound_security_proxy(port: u16) -> Result<()> {
-    serve_outbound_security_proxy(bind_outbound_security_proxy(port).await?).await
-}
-
 /// Plain HTTP forwarding is disabled; only CONNECT tunnels are supported for HTTPS egress.
 async fn handle_proxy_conn(mut client: TcpStream) -> Result<()> {
     let mut reader = BufReader::new(&mut client);

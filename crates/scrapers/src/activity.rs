@@ -150,14 +150,6 @@ pub async fn check_job_active(url: &str) -> ActivityCheckResult {
     }
 }
 
-/// Resolves redirects to obtain the canonical destination URL for a job posting.
-pub async fn resolve_job_url(url: &str) -> String {
-    match send_checked(url, Method::HEAD, Duration::from_secs(10)).await {
-        Ok(resp) => resp.url().to_string(),
-        Err(_) => url.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{checked_client, send_checked_with, CheckedHop};
