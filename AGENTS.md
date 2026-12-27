@@ -65,3 +65,14 @@ must not be treated as the normal deployment contract. Do not copy application
 secrets into host configuration or repository documentation. See
 [`docs/host-config-ownership.md`](docs/host-config-ownership.md) for the route
 contract, handoff order, rollback order, and secret boundary.
+
+## Deploy and test data
+
+- A merge to `main` builds and publishes an image (`publish`) but does not
+  deploy: `deploy` in `.github/workflows/ci.yml` requires
+  `DEPLOY_ENABLED=true` and `DEPLOY_TARGET=systemd` (`DEPLOY_TARGET` is unset).
+  Production is deployed through `archnet-cfg`.
+- Tests and local runs must set all data paths to a temporary folder:
+  `JOB_APPLIER_ROOT` (base for `output/applications`), `JOB_APPLIER_DB_PATH`,
+  `JOB_APPLIER_TRACKER_PATH`, and `JOB_APPLIER_PROFILE_DIR`. Default paths can
+  modify real data.
