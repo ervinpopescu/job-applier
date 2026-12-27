@@ -20,6 +20,9 @@ Run commands from the repository root:
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`
+  - Ensure `frontend/dist` is absent before running `cargo test --workspace`;
+    `python_goldens_match_rust_responses` fails when a built `frontend/dist`
+    directory exists.
 - `cargo run --bin job-applier -- --help`
 - `just test-ui && just build-ui` for Angular changes (requires Node.js/npm).
 
