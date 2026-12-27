@@ -13,7 +13,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { DomSanitizer, type SafeResourceUrl } from '@angular/platform-browser';
 import { firstValueFrom, type Observable, forkJoin, of } from 'rxjs';
-import { catchError, tap } from 'rxjs/operators';
+import { catchError, switchMap, tap } from 'rxjs/operators';
 import { IconComponent } from './components/icon.component';
 import { ApiService, resolveFileUrl } from './services/api.service';
 import {
@@ -48,6 +48,11 @@ import {
 
 const RETRY_BACKOFF_STEPS = [5, 15, 30];
 const VNC_RETRY_DELAYS_MS = [1000, 2000, 5000];
+const APP_PAGE_SIZE = 24;
+const TRACKER_PAGE_SIZE = 150;
+const POLL_ACTIVE_MS = 2000;
+const POLL_IDLE_SSE_MS = 15000;
+const POLL_IDLE_FALLBACK_MS = 5000;
 const XK_PAGE_UP = 0xff55;
 const XK_PAGE_DOWN = 0xff56;
 const XK_RETURN = 0xff0d;
@@ -94,6 +99,23 @@ export class App implements OnInit, OnDestroy {
   stats = signal<TrackerStats | null>(null);
   automationFunnel = signal<AutomationFunnel | null>(null);
   applications = signal<ApplicationItem[]>([]);
+  applicationsTotal = signal(0);
+  isLoadingMoreApps = signal(false);
+  private appsRequest = 0;
+  private appsVersion: string | null = null;
+  hasMoreApplications = computed(
+    () => this.applications().length < this.applicationsTotal(),
+  );
+  private appsQueryKey = computed(() => JSON.stringify([this.appFilter(), this.searchQuery()]));
+  // Query of the rows on screen. Load More may only extend the active query.
+  private loadedAppsKey = signal<string | null>(null);
+  canLoadMoreApplications = computed(
+    () =>
+      this.hasMoreApplications() &&
+      !this.isLoadingMoreApps() &&
+      this.resourceStates().applications.status !== 'loading' &&
+      this.loadedAppsKey() === this.appsQueryKey(),
+  );
   appFilter = signal<'all' | 'queued' | 'action_required' | 'pending' | 'applied' | 'skipped'>(
     'all',
   );
@@ -118,6 +140,21 @@ export class App implements OnInit, OnDestroy {
   });
   selectedApp = signal<ApplicationDetail | null>(null);
   trackerRecords = signal<TrackerRecord[]>([]);
+  trackerTotal = signal(0);
+  isLoadingMoreTracker = signal(false);
+  private trackerRequest = 0;
+  private trackerVersion: string | null = null;
+  hasMoreTracker = computed(() => this.trackerRecords().length < this.trackerTotal());
+  private loadedTrackerKey = signal<string | null>(null);
+  canLoadMoreTracker = computed(
+    () =>
+      this.hasMoreTracker() &&
+      !this.isLoadingMoreTracker() &&
+      this.resourceStates().tracker.status !== 'loading' &&
+      this.loadedTrackerKey() === this.trackerFilter(),
+  );
+  private trackerLoaded = false;
+  private profileLoaded = false;
   pipelineStatus = signal<PipelineStatus | null>(null);
   automationStatus = signal<AutomationStatus | null>(null);
   profile = signal<CandidateProfile | null>(null);
@@ -231,7 +268,18 @@ export class App implements OnInit, OnDestroy {
   isRetrying = signal(false);
   isImporting = signal(false);
 
-  private pollIntervalId: ReturnType<typeof setInterval> | null = null;
+  private pollIntervalId: ReturnType<typeof setTimeout> | null = null;
+  private destroyed = false;
+  private readonly onVisibilityChange = () => {
+    if (this.destroyed || typeof document === 'undefined') return;
+    if (document.visibilityState === 'visible') {
+      this.refreshPoll();
+      this.scheduleNextPoll();
+    } else if (this.pollIntervalId) {
+      clearTimeout(this.pollIntervalId);
+      this.pollIntervalId = null;
+    }
+  };
   private countdownTimerId: ReturnType<typeof setInterval> | null = null;
 
   // Modals & Banners
@@ -390,18 +438,20 @@ export class App implements OnInit, OnDestroy {
   ngOnInit() {
     this.notifService.connectEventStream((msg, type) => this.showToast(msg, type));
     this.loadInitialData();
-    this.refreshTakeoverStatus();
-    // Periodic background poll
-    this.pollIntervalId = setInterval(() => {
-      this.refreshPoll();
-      if (this.vncModalOpen()) this.refreshTakeoverStatus();
-    }, 2000);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    this.scheduleNextPoll();
   }
 
   ngOnDestroy() {
+    this.destroyed = true;
     this.notifService.disconnectEventStream();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     if (this.pollIntervalId) {
-      clearInterval(this.pollIntervalId);
+      clearTimeout(this.pollIntervalId);
       this.pollIntervalId = null;
     }
     this.stopCountdownTimer();
@@ -413,6 +463,58 @@ export class App implements OnInit, OnDestroy {
     this.stopResumePolling();
     this.detachVncVisualViewport();
     this.disconnectRfb();
+  }
+
+  selectTab(
+    tab: 'applications' | 'metrics' | 'scraper' | 'console' | 'profile' | 'queue' | 'tracker',
+  ) {
+    this.activeTab.set(tab);
+    if ((tab === 'metrics' || tab === 'tracker') && !this.trackerLoaded) {
+      this.loadTracker();
+    }
+    if (tab === 'profile' && !this.profileLoaded) {
+      this.loadProfile();
+    }
+  }
+
+  trackByAppId(_index: number, app: ApplicationItem): string {
+    return app.id;
+  }
+
+  trackByTrackerRecord(index: number, record: TrackerRecord): string {
+    return record.job_url || record.folder_name || String(index);
+  }
+
+  private pollIntervalMs(): number {
+    const active =
+      Boolean(this.automationStatus()?.is_active) ||
+      Boolean(this.pipelineStatus()?.is_running) ||
+      this.vncModalOpen();
+    if (active) return POLL_ACTIVE_MS;
+    const sseConnected =
+      typeof this.notifService.streamConnected === 'function' &&
+      this.notifService.streamConnected();
+    return sseConnected ? POLL_IDLE_SSE_MS : POLL_IDLE_FALLBACK_MS;
+  }
+
+  private scheduleNextPoll() {
+    if (this.destroyed) return;
+    if (this.pollIntervalId) {
+      clearTimeout(this.pollIntervalId);
+      this.pollIntervalId = null;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+    this.pollIntervalId = setTimeout(() => {
+      this.pollIntervalId = null;
+      if (this.destroyed) return;
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        this.refreshPoll();
+        if (this.vncModalOpen()) this.refreshTakeoverStatus();
+      }
+      this.scheduleNextPoll();
+    }, this.pollIntervalMs());
   }
 
   setResourceStatus(
@@ -479,12 +581,13 @@ export class App implements OnInit, OnDestroy {
   async loadInitialData(): Promise<void> {
     this.isLoading.set(true);
 
+    const tab = this.activeTab();
     const observables = [
       this.fetchStats(),
       this.fetchApplications(),
       ...(typeof this.api.getAutomationFunnel === 'function' ? [this.fetchAutomationFunnel()] : []),
-      this.fetchTracker(),
-      this.fetchProfile(),
+      ...(tab === 'metrics' || tab === 'tracker' ? [this.fetchTracker()] : []),
+      ...(tab === 'profile' ? [this.fetchProfile()] : []),
       this.fetchAuthStatus(),
     ];
 
@@ -604,17 +707,75 @@ export class App implements OnInit, OnDestroy {
     }
   }
 
-  fetchApplications() {
-    this.setResourceStatus('applications', 'loading');
-    return this.api.getApplications(this.searchQuery(), 100, 0, undefined, this.appFilter()).pipe(
-      tap((data) => {
-        this.applications.set(data.items || []);
-        if (data.counts) {
-          this.appFilterCounts.set(data.counts);
+  fetchApplications(append = false) {
+    const search = this.searchQuery();
+    const filter = this.appFilter();
+    const queryKey = this.appsQueryKey();
+    // Only the newest request for the active query key may write.
+    const request = ++this.appsRequest;
+    const offset = append ? this.applications().length : 0;
+    const expectedVersion = append ? this.appsVersion : null;
+    this.isLoadingMoreApps.set(append);
+    if (!append) this.setResourceStatus('applications', 'loading');
+
+    const acceptsResponse = () => {
+      if (request !== this.appsRequest) return false;
+      if (queryKey === this.appsQueryKey()) return true;
+      this.isLoadingMoreApps.set(false);
+      return false;
+    };
+
+    const applyPage = (
+      data: {
+        items?: ApplicationItem[];
+        total?: number;
+        counts?: AppFilterCounts;
+        version?: string;
+      },
+      isAppend: boolean,
+    ) => {
+      const items = data.items || [];
+      if (isAppend) {
+        const seen = new Set(this.applications().map((item) => item.id));
+        this.applications.update((existing) => [
+          ...existing,
+          ...items.filter((item) => !seen.has(item.id)),
+        ]);
+      } else {
+        this.applications.set(items);
+      }
+      this.loadedAppsKey.set(queryKey);
+      this.appsVersion = data.version ?? null;
+      this.isLoadingMoreApps.set(false);
+      this.applicationsTotal.set(typeof data.total === 'number' ? data.total : items.length);
+      if (data.counts) {
+        this.appFilterCounts.set(data.counts);
+      }
+      this.setResourceStatus('applications', 'ready', null, true);
+    };
+
+    return this.api.getApplications(search, APP_PAGE_SIZE, offset, undefined, filter).pipe(
+      switchMap((data) => {
+        if (!acceptsResponse()) return of(null);
+        const nextVersion = data.version ?? null;
+        if (
+          append &&
+          expectedVersion !== null &&
+          nextVersion !== null &&
+          nextVersion !== expectedVersion
+        ) {
+          return this.api.getApplications(search, APP_PAGE_SIZE, 0, undefined, filter).pipe(
+            tap((fresh) => {
+              if (acceptsResponse()) applyPage(fresh, false);
+            }),
+          );
         }
-        this.setResourceStatus('applications', 'ready', null, true);
+        applyPage(data, append);
+        return of(data);
       }),
       catchError((err) => {
+        if (!acceptsResponse()) return of(null);
+        this.isLoadingMoreApps.set(false);
         this.setResourceStatus(
           'applications',
           'error',
@@ -627,6 +788,11 @@ export class App implements OnInit, OnDestroy {
 
   loadApplications() {
     this.fetchApplications().subscribe();
+  }
+
+  loadMoreApplications() {
+    if (!this.canLoadMoreApplications()) return;
+    this.fetchApplications(true).subscribe();
   }
 
   setAppFilter(filter: 'all' | 'queued' | 'action_required' | 'pending' | 'applied' | 'skipped') {
@@ -881,14 +1047,61 @@ export class App implements OnInit, OnDestroy {
     });
   }
 
-  fetchTracker() {
-    this.setResourceStatus('tracker', 'loading');
-    return this.api.getTracker(this.trackerFilter()).pipe(
-      tap((data) => {
-        this.trackerRecords.set(data.records || []);
-        this.setResourceStatus('tracker', 'ready', null, true);
+  fetchTracker(append = false) {
+    const status = this.trackerFilter();
+    const request = ++this.trackerRequest;
+    const offset = append ? this.trackerRecords().length : 0;
+    const expectedVersion = append ? this.trackerVersion : null;
+    this.isLoadingMoreTracker.set(append);
+    if (!append) this.setResourceStatus('tracker', 'loading');
+
+    const acceptsResponse = () => {
+      if (request !== this.trackerRequest) return false;
+      if (status === this.trackerFilter()) return true;
+      this.isLoadingMoreTracker.set(false);
+      return false;
+    };
+
+    const applyPage = (
+      data: { records?: TrackerRecord[]; total?: number; version?: string },
+      isAppend: boolean,
+    ) => {
+      const records = data.records || [];
+      this.trackerLoaded = true;
+      if (isAppend) {
+        this.trackerRecords.update((existing) => [...existing, ...records]);
+      } else {
+        this.trackerRecords.set(records);
+      }
+      this.loadedTrackerKey.set(status);
+      this.trackerVersion = data.version ?? null;
+      this.isLoadingMoreTracker.set(false);
+      this.trackerTotal.set(typeof data.total === 'number' ? data.total : records.length);
+      this.setResourceStatus('tracker', 'ready', null, true);
+    };
+
+    return this.api.getTracker(status, TRACKER_PAGE_SIZE, offset).pipe(
+      switchMap((data) => {
+        if (!acceptsResponse()) return of(null);
+        const nextVersion = data.version ?? null;
+        if (
+          append &&
+          expectedVersion !== null &&
+          nextVersion !== null &&
+          nextVersion !== expectedVersion
+        ) {
+          return this.api.getTracker(status, TRACKER_PAGE_SIZE, 0).pipe(
+            tap((fresh) => {
+              if (acceptsResponse()) applyPage(fresh, false);
+            }),
+          );
+        }
+        applyPage(data, append);
+        return of(data);
       }),
       catchError((err) => {
+        if (!acceptsResponse()) return of(null);
+        this.isLoadingMoreTracker.set(false);
         this.setResourceStatus('tracker', 'error', classifyHttpError(err, '/api/tracker'));
         return of(null);
       }),
@@ -899,10 +1112,16 @@ export class App implements OnInit, OnDestroy {
     this.fetchTracker().subscribe();
   }
 
+  loadMoreTracker() {
+    if (!this.canLoadMoreTracker()) return;
+    this.fetchTracker(true).subscribe();
+  }
+
   fetchProfile() {
     this.setResourceStatus('profile', 'loading');
     return this.api.getProfile().pipe(
       tap((data) => {
+        this.profileLoaded = true;
         this.profile.set(data);
         this.setResourceStatus('profile', 'ready', null, true);
       }),
@@ -1316,7 +1535,9 @@ export class App implements OnInit, OnDestroy {
     const records = this.filteredTrackerRecords();
     if (records.length === 0) return;
 
-    const count = records.length;
+    // With unloaded pages, the server selects the whole filtered set.
+    const all = this.hasMoreTracker();
+    const count = all ? this.trackerTotal() : records.length;
     const filterDesc = this.trackerFilter()
       ? `with status "${this.trackerFilter()}"`
       : 'currently displayed';
@@ -1335,8 +1556,8 @@ export class App implements OnInit, OnDestroy {
 
     this.api
       .batchRequeue({
-        items,
-        requeue_all: false,
+        ...(all ? { exclude_dismissed: true } : { items }),
+        requeue_all: all,
         status_filter: this.trackerFilter() || undefined,
       })
       .subscribe({
@@ -1724,6 +1945,11 @@ export class App implements OnInit, OnDestroy {
           // Clear search and filter so newly imported applications aren't hidden
           this.searchQuery.set('');
           this.trackerFilter.set('');
+          // Off-tab tracker rows belong to the old filter and data; reload on next open.
+          this.trackerLoaded = false;
+          // Drop a tracker answer that was requested before the import.
+          this.trackerRequest++;
+          this.isLoadingMoreTracker.set(false);
 
           try {
             await this.loadInitialData();
@@ -2210,11 +2436,22 @@ export class App implements OnInit, OnDestroy {
         this.vncCredentials = { password: credentials.password };
       }
       if (this.vncIntentionalDisconnect || !this.vncModalOpen() || !this.vncTarget) return;
-      this.rfb = this.vncClient.create(
-        this.vncTarget.nativeElement,
-        this.websocketUrl(),
-        this.vncCredentials,
-      );
+      this.rfb = this.vncClient.create
+        ? this.vncClient.create(
+            this.vncTarget.nativeElement,
+            this.websocketUrl(),
+            this.vncCredentials,
+          )
+        : await this.vncClient.createAsync(
+            this.vncTarget.nativeElement,
+            this.websocketUrl(),
+            this.vncCredentials,
+          );
+      if (this.vncIntentionalDisconnect || !this.vncModalOpen() || !this.vncTarget) {
+        this.rfb?.disconnect();
+        this.rfb = undefined;
+        return;
+      }
       this.rfb.addEventListener('connect', this.onRfbConnect);
       this.rfb.addEventListener('disconnect', this.onRfbDisconnect);
       this.rfb.addEventListener('securityfailure', this.onRfbSecurityFailure);

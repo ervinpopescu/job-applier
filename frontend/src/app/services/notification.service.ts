@@ -23,6 +23,7 @@ export class NotificationService {
   isStopped = signal<boolean>(false);
   activeJob = signal<Record<string, unknown> | null>(null);
   sessionExpired = signal<boolean>(false);
+  streamConnected = signal<boolean>(false);
 
   // Opt-in & Permission Signals (Per-Browser Preferences)
   permissionState = signal<NotificationPermissionState>('default');
@@ -239,6 +240,7 @@ export class NotificationService {
     this.eventSource = es;
 
     es.addEventListener('snapshot', (e: MessageEvent) => {
+      this.streamConnected.set(true);
       try {
         const data = JSON.parse(e.data);
         if (typeof data.latest_event_id === 'number') {
@@ -306,11 +308,13 @@ export class NotificationService {
     });
 
     es.onerror = () => {
+      this.streamConnected.set(false);
       // EventSource automatically retries with Last-Event-ID
     };
   }
 
   disconnectEventStream(): void {
+    this.streamConnected.set(false);
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
