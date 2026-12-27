@@ -206,6 +206,14 @@ Use this procedure when cutting over or reconciling a Docker Compose host, espec
 
 ## Staged rollback
 
+**Schema 10 warning:** the first start of this release migrates the database
+to schema 10. Images built for schema 9 refuse to open it. Take a backup before
+you deploy. To roll back past this release, restore that backup; changes made
+after the backup are lost.
+
+The migration stops, and the application does not start, if an application row
+has a NULL id. The error message gives the SQL statement that repairs the rows.
+
 1. **Quiesce automation and preserve data**: Pause or trigger emergency stop (`cargo run --bin job-applier -- ops emergency-stop` or via the dashboard) before rolling back. Never pass `docker compose down --volumes` and never delete `${DATA_DIR}` or `${OUTPUT_DIR}`.
 2. **Coordinate host routes first if the route contract changed**: Follow [host-config-ownership.md](host-config-ownership.md) so the host owner restores the previous `archnet-cfg` Nginx configuration before rolling back the application container.
 3. **Roll back the Docker Compose stack**:

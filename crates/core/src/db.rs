@@ -1,9 +1,10 @@
 use crate::config::get_platforms_config;
 use crate::utils::{get_project_root, now_local_str};
 use fs2::FileExt;
-use rusqlite::{backup::Backup, params, Connection, OptionalExtension};
+use rusqlite::{backup::Backup, params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -16,12 +17,54 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use url::Url;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_VERSION: i64 = 10;
 pub const SQLITE_BUSY_TIMEOUT_SECS: u64 = 300;
 
 // Lock ordering invariant: always acquire DB_MIGRATION_LOCK before any DB flock;
 // callers inside exclusive_db_operation must never invoke run_migrations or init_db.
 static DB_MIGRATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static INITIALIZED_DB_FILES: OnceLock<Mutex<HashMap<PathBuf, (u64, u64)>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn is_db_initialized_cached(path: &Path) -> bool {
+    let Some(id) = file_identity(path) else {
+        return false;
+    };
+    let map = INITIALIZED_DB_FILES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    map.get(path).copied() == Some(id)
+}
+
+fn mark_db_initialized(path: &Path) {
+    if let Some(id) = file_identity(path) {
+        let mut map = INITIALIZED_DB_FILES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap();
+        map.insert(path.to_path_buf(), id);
+    }
+}
+
+pub fn invalidate_db_initialized_cache(path: &Path) {
+    let mut map = INITIALIZED_DB_FILES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    map.remove(path);
+}
 
 thread_local! {
     static CURRENT_EXCLUSIVE_PATHS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
@@ -163,6 +206,7 @@ where
 
     acquire_flock(&lock_file, true, timeout)?;
     let _guard = ExclusivePathGuard::enter(path.clone(), lock_file);
+    invalidate_db_initialized_cache(&path);
     if check_recovery {
         crate::sync::ensure_publication_recovery_complete_for_database(
             &get_project_root(),
@@ -171,7 +215,9 @@ where
         .map_err(|error| DbError::Coordination(error.to_string()))?;
     }
 
-    op()
+    let result = op();
+    invalidate_db_initialized_cache(&path);
+    result
 }
 
 /// SQLite connection holding a shared operation flock for its lifetime.
@@ -238,11 +284,24 @@ pub fn get_connection_with_timeout(
 
     let conn = Connection::open(&path)?;
     conn.busy_timeout(timeout)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
-    )?;
+    if is_db_initialized_cached(&path) {
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 268435456;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+    } else {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 268435456;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+    }
 
     Ok(CoordinatedConnection {
         conn: Some(conn),
@@ -799,6 +858,11 @@ const MIGRATIONS: &[(i64, &str, MigrationFn)] = &[
         "worker_quiescence_acknowledgements",
         migration_9_worker_quiescence_acknowledgements,
     ),
+    (
+        10,
+        "dashboard_read_indexes_and_counters",
+        crate::dashboard_index::migration_10_dashboard_read_indexes_and_counters,
+    ),
 ];
 
 pub fn run_migrations(custom_path: Option<&Path>) -> Result<usize, DbError> {
@@ -822,16 +886,19 @@ pub fn run_migrations(custom_path: Option<&Path>) -> Result<usize, DbError> {
         .optional()?
         .unwrap_or(false);
 
+    // Another process can do this bootstrap at the same time, so take the write
+    // lock and accept its work.
     if !has_table {
-        conn.execute(
-            "CREATE TABLE schema_migrations (
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
                 name TEXT NOT NULL,
                 applied_at TEXT NOT NULL
             );",
             [],
         )?;
-        let has_legacy: bool = conn
+        let has_legacy: bool = tx
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='applications';",
                 [],
@@ -840,12 +907,13 @@ pub fn run_migrations(custom_path: Option<&Path>) -> Result<usize, DbError> {
             .optional()?
             .unwrap_or(false);
         if has_legacy {
-            conn.execute(
-                "INSERT INTO schema_migrations (version, name, applied_at)
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
                  VALUES (1, 'baseline_applications_processed_jobs', ?1);",
                 params![now_local_str()],
             )?;
         }
+        tx.commit()?;
     }
 
     let applied: HashSet<i64> = {
@@ -865,7 +933,16 @@ pub fn run_migrations(custom_path: Option<&Path>) -> Result<usize, DbError> {
     let mut applied_now = 0;
     for &(version, name, func) in MIGRATIONS {
         if !applied.contains(&version) {
-            let tx = conn.transaction()?;
+            // `applied` was read without the write lock: check again with it.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let done: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1);",
+                params![version],
+                |r| r.get(0),
+            )?;
+            if done {
+                continue;
+            }
             func(&tx)?;
             tx.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3);",
@@ -877,6 +954,7 @@ pub fn run_migrations(custom_path: Option<&Path>) -> Result<usize, DbError> {
     }
 
     ensure_runtime_control_columns(&conn)?;
+    mark_db_initialized(&get_db_path(custom_path));
     Ok(applied_now)
 }
 
@@ -1381,10 +1459,39 @@ fn schema_triggers(
 }
 
 pub fn init_db(custom_path: Option<&Path>) -> Result<(), DbError> {
+    let path = get_db_path(custom_path);
+    if is_db_initialized_cached(&path) {
+        return Ok(());
+    }
     run_migrations(custom_path)?;
-    let conn = get_connection(custom_path)?;
-    ensure_runtime_control_columns(&conn)?;
     Ok(())
+}
+
+fn tracking_query_params() -> &'static HashSet<String> {
+    static PARAMS: OnceLock<HashSet<String>> = OnceLock::new();
+    PARAMS.get_or_init(|| {
+        get_platforms_config()
+            .get("tracking_query_params")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Identifies the rules of `canonicalize_url`, so stored results expire when the
+/// configured tracking parameters change. Raise the salt when the code changes.
+pub fn canonical_url_rules() -> i64 {
+    static RULES: OnceLock<i64> = OnceLock::new();
+    *RULES.get_or_init(|| {
+        let mut params: Vec<&str> = tracking_query_params().iter().map(String::as_str).collect();
+        params.sort_unstable();
+        let digest = Sha256::digest(format!("v1\n{}", params.join("\n")));
+        i64::from_be_bytes(digest[..8].try_into().expect("8 bytes")) & i64::MAX | 1
+    })
 }
 
 /// Canonicalizes a job URL by stripping tracking query parameters and normalizing host/path.
@@ -1397,16 +1504,7 @@ pub fn canonicalize_url(raw: &str) -> String {
         return trimmed.to_lowercase();
     };
 
-    let tracking_params: HashSet<String> = get_platforms_config()
-        .get("tracking_query_params")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let tracking_params = tracking_query_params();
     let kept_pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .filter(|(k, _)| {
@@ -1727,58 +1825,7 @@ pub struct DashboardStats {
 }
 
 pub fn get_stats(custom_path: Option<&Path>) -> Result<DashboardStats, DbError> {
-    let apps = list_applications(None, custom_path)?;
-    let mut pending = 0;
-    let mut applied = 0;
-    let mut auto_filled = 0;
-    let mut failed = 0;
-    let mut validation_failed = 0;
-    let mut skipped = 0;
-    let mut platforms: HashMap<String, usize> = HashMap::new();
-    let mut tracker = TrackerStats {
-        total_records: 0,
-        applied: 0,
-        auto_filled: 0,
-        skipped: 0,
-        failed: 0,
-        platforms: HashMap::new(),
-    };
-
-    for app in &apps {
-        match app.status.as_str() {
-            "pending" => pending += 1,
-            "applied" => applied += 1,
-            "auto_filled" => auto_filled += 1,
-            "failed" => failed += 1,
-            "validation_failed" => validation_failed += 1,
-            "skipped" => skipped += 1,
-            _ => {}
-        }
-        *platforms.entry(app.platform.clone()).or_insert(0) += 1;
-        if !app.status.eq_ignore_ascii_case("dismissed") {
-            tracker.total_records += 1;
-            match app.status.as_str() {
-                "applied" => tracker.applied += 1,
-                "auto_filled" => tracker.auto_filled += 1,
-                "skipped" => tracker.skipped += 1,
-                "failed" => tracker.failed += 1,
-                _ => {}
-            }
-            *tracker.platforms.entry(app.platform.clone()).or_insert(0) += 1;
-        }
-    }
-
-    Ok(DashboardStats {
-        total: apps.len(),
-        pending: pending + auto_filled,
-        applied,
-        auto_filled,
-        failed,
-        validation_failed,
-        skipped,
-        platforms,
-        tracker,
-    })
+    crate::dashboard_index::get_dashboard_stats_fast(custom_path)
 }
 
 pub fn load_candidate_profile(custom_path: Option<&Path>) -> Value {
@@ -1968,8 +2015,11 @@ mod tests {
         let db_path = dir.path().join("test.db");
 
         let applied = run_migrations(Some(&db_path)).unwrap();
-        assert_eq!(applied, 9);
-        assert_eq!(get_schema_version(Some(&db_path)).unwrap(), 9);
+        assert_eq!(applied, CURRENT_SCHEMA_VERSION as usize);
+        assert_eq!(
+            get_schema_version(Some(&db_path)).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
         validate_supported_schema(&db_path).unwrap();
 
         // Idempotent re-run applies 0
@@ -1989,7 +2039,7 @@ mod tests {
             err,
             DbError::SchemaTooNew {
                 found: 99,
-                supported: 9
+                supported: CURRENT_SCHEMA_VERSION
             }
         ));
     }
@@ -2139,9 +2189,11 @@ mod tests {
             .join(", ");
         connection
             .execute_batch(&format!(
-                "INSERT INTO automation_events_bad ({quoted}) SELECT {quoted} FROM automation_events;
+                "PRAGMA legacy_alter_table = ON;
+                 INSERT INTO automation_events_bad ({quoted}) SELECT {quoted} FROM automation_events;
                  DROP TABLE automation_events;
-                 ALTER TABLE automation_events_bad RENAME TO automation_events;"
+                 ALTER TABLE automation_events_bad RENAME TO automation_events;
+                 PRAGMA legacy_alter_table = OFF;"
             ))
             .unwrap();
         for index in indexes {
@@ -2264,6 +2316,126 @@ mod tests {
         assert!(table_exists);
     }
 
+    /// A second process is another connection that holds the write lock while
+    /// `run_migrations` has already read the old state.
+    fn migrate_behind_another_writer(db_path: &Path, other_writer: impl FnOnce(&Connection)) {
+        let other = Connection::open(db_path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        other_writer(&other);
+        let path = db_path.to_path_buf();
+        let worker = std::thread::spawn(move || run_migrations(Some(&path)));
+        std::thread::sleep(Duration::from_millis(500));
+        other.execute_batch("COMMIT;").unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            get_schema_version(Some(db_path)).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+    }
+
+    fn schema_at(db_path: &Path, version: i64) -> Connection {
+        let mut conn = Connection::open(db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE schema_migrations (
+                 version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        for (v, name, migration) in MIGRATIONS.iter().filter(|m| m.0 <= version) {
+            let tx = conn.transaction().unwrap();
+            migration(&tx).unwrap();
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 'old');",
+                params![v, name],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn migration_skips_a_version_that_another_process_applied() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("race.db");
+        drop(schema_at(&db_path, 9));
+        migrate_behind_another_writer(&db_path, |other| {
+            let (version, name, migration) = MIGRATIONS[MIGRATIONS.len() - 1];
+            migration(other).unwrap();
+            other
+                .execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 'other');",
+                    params![version, name],
+                )
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn migration_bootstrap_accepts_a_table_another_process_created() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("bootstrap.db");
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .unwrap();
+        migrate_behind_another_writer(&db_path, |other| {
+            other
+                .execute_batch(
+                    "CREATE TABLE schema_migrations (
+                         version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
+                     );",
+                )
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn migration_10_handles_an_old_database_with_nulls_and_duplicates() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("old.db");
+        let conn = schema_at(&db_path, 9);
+        // Two rows with the same URL and folder, every nullable column NULL,
+        // and two NULL ids (SQLite allows that in a TEXT primary key).
+        for id in [Some("a"), Some("b"), None, None] {
+            conn.execute(
+                "INSERT INTO applications (
+                    id, company, title, job_url, platform, status, folder_name, cv_filename,
+                    has_cover_letter, proof_screenshot, notes, has_artifacts, created_at, updated_at
+                 ) VALUES (?1, 'Acme', 'Engineer', 'https://example.test/1', 'Generic', 'pending',
+                           'same', NULL, NULL, NULL, NULL, NULL, 'c', 'u');",
+                params![id],
+            )
+            .unwrap();
+        }
+        let rows = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM applications", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        let error = run_migrations(Some(&db_path)).unwrap_err().to_string();
+        assert!(error.contains("2 application row(s)"), "{error}");
+        assert_eq!(get_schema_version(Some(&db_path)).unwrap(), 9);
+        assert_eq!(rows(&conn), 4);
+
+        conn.execute(
+            "UPDATE applications SET id = 'recovered-' || rowid WHERE id IS NULL",
+            [],
+        )
+        .unwrap();
+        assert_eq!(run_migrations(Some(&db_path)).unwrap(), 1);
+        let pending: i64 = conn
+            .query_row(
+                "SELECT count FROM dashboard_counters WHERE bucket = 'app_status' AND key = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((rows(&conn), pending), (4, 4));
+        assert_eq!(list_applications(None, Some(&db_path)).unwrap().len(), 4);
+    }
+
     #[test]
     fn test_v4_to_v9_migration_backfills_python_job_status_projection() {
         let dir = tempdir().unwrap();
@@ -2328,7 +2500,10 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        assert_eq!(run_migrations(Some(&db_path)).unwrap(), 5);
+        assert_eq!(
+            run_migrations(Some(&db_path)).unwrap(),
+            (CURRENT_SCHEMA_VERSION - 4) as usize
+        );
         let conn = get_connection(Some(&db_path)).unwrap();
         assert!(table_columns(&conn, "notification_outbox")
             .unwrap()

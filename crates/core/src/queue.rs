@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-use crate::db::{get_connection, init_db, DbError};
+use crate::db::{get_connection, init_db, ApplicationRecord, DbError};
 use crate::utils::{now_local_str, now_utc_str};
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -134,9 +134,7 @@ pub struct AdapterControl {
     pub updated_at: String,
 }
 
-pub fn get_runtime_control(custom_path: Option<&Path>) -> Result<RuntimeControl, DbError> {
-    init_db(custom_path)?;
-    let conn = get_connection(custom_path)?;
+pub fn get_runtime_control_on_conn(conn: &rusqlite::Connection) -> Result<RuntimeControl, DbError> {
     let row = conn.query_row(
         "SELECT is_paused, is_stopped, manual_takeover_owner, manual_takeover_expires_at,
                 is_waiting_for_code, pending_verification_code, browser_active,
@@ -166,6 +164,12 @@ pub fn get_runtime_control(custom_path: Option<&Path>) -> Result<RuntimeControl,
         },
     )?;
     Ok(row)
+}
+
+pub fn get_runtime_control(custom_path: Option<&Path>) -> Result<RuntimeControl, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    get_runtime_control_on_conn(&conn)
 }
 
 pub fn worker_runtime_paused(custom_path: Option<&Path>) -> Result<bool, DbError> {
@@ -539,16 +543,16 @@ pub fn list_notifications(
     Ok(rows)
 }
 
-pub fn list_notifications_after(
+pub fn list_notifications_after_on_conn(
+    conn: &rusqlite::Connection,
     after: Option<&str>,
     only_unacked: bool,
     limit: i64,
-    custom_path: Option<&Path>,
 ) -> Result<Vec<NotificationRecord>, DbError> {
-    init_db(custom_path)?;
-    let conn = get_connection(custom_path)?;
     let after_id = match after {
-        Some(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => value.parse().ok(),
+        Some(value) if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+            value.parse().ok()
+        }
         Some(value) => conn
             .query_row(
                 "SELECT id FROM notifications WHERE notification_id = ?1;",
@@ -558,34 +562,75 @@ pub fn list_notifications_after(
             .optional()?,
         None => None,
     };
-    let mut statement = conn.prepare(
-        "SELECT id, notification_id, job_id, app_id, event_id, category, severity, title, message, url, details_json, acknowledged, acknowledged_at, created_at
-         FROM notifications
-         WHERE (?1 IS NULL OR id > ?1) AND (?2 = 0 OR acknowledged = 0)
-         ORDER BY CASE WHEN ?1 IS NULL THEN -id ELSE id END
-         LIMIT ?3;",
-    )?;
-    let rows = statement
-        .query_map(params![after_id, only_unacked as i64, limit], |row| {
-            Ok(NotificationRecord {
-                id: row.get(0)?,
-                notification_id: row.get(1)?,
-                job_id: row.get(2)?,
-                app_id: row.get(3)?,
-                event_id: row.get(4)?,
-                category: row.get(5)?,
-                severity: row.get(6)?,
-                title: row.get(7)?,
-                message: row.get(8)?,
-                url: row.get(9)?,
-                details_json: row.get(10)?,
-                acknowledged: row.get::<_, i64>(11)? != 0,
-                acknowledged_at: row.get(12)?,
-                created_at: row.get(13)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<NotificationRecord> {
+        Ok(NotificationRecord {
+            id: row.get(0)?,
+            notification_id: row.get(1)?,
+            job_id: row.get(2)?,
+            app_id: row.get(3)?,
+            event_id: row.get(4)?,
+            category: row.get(5)?,
+            severity: row.get(6)?,
+            title: row.get(7)?,
+            message: row.get(8)?,
+            url: row.get(9)?,
+            details_json: row.get(10)?,
+            acknowledged: row.get::<_, i64>(11)? != 0,
+            acknowledged_at: row.get(12)?,
+            created_at: row.get(13)?,
+        })
+    };
+    let cols = "id, notification_id, job_id, app_id, event_id, category, severity, title, message, url, details_json, acknowledged, acknowledged_at, created_at";
+    let rows = match (after_id, only_unacked) {
+        (None, false) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {cols} FROM notifications ORDER BY id DESC LIMIT ?1;"
+            ))?;
+            let r = stmt
+                .query_map(params![limit], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            r
+        }
+        (None, true) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {cols} FROM notifications WHERE acknowledged = 0 ORDER BY id DESC LIMIT ?1;"
+            ))?;
+            let r = stmt
+                .query_map(params![limit], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            r
+        }
+        (Some(aid), false) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {cols} FROM notifications WHERE id > ?1 ORDER BY id ASC LIMIT ?2;"
+            ))?;
+            let r = stmt
+                .query_map(params![aid, limit], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            r
+        }
+        (Some(aid), true) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {cols} FROM notifications WHERE acknowledged = 0 AND id > ?1 ORDER BY id ASC LIMIT ?2;"
+            ))?;
+            let r = stmt
+                .query_map(params![aid, limit], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            r
+        }
+    };
     Ok(rows)
+}
+
+pub fn list_notifications_after(
+    after: Option<&str>,
+    only_unacked: bool,
+    limit: i64,
+    custom_path: Option<&Path>,
+) -> Result<Vec<NotificationRecord>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    list_notifications_after_on_conn(&conn, after, only_unacked, limit)
 }
 
 pub fn ack_notification(
@@ -701,22 +746,28 @@ pub fn has_live_job(app_id: &str, custom_path: Option<&Path>) -> Result<bool, Db
     )?)
 }
 
-/// Enqueues a new automation job or resets the latest inactive job for `app_id` back to `'ready'`.
-///
-/// Active non-cancelled jobs (`ready`, `claimed`, `navigating`, `filling`, `validating`,
-/// `submit_intent`, `verifying`) are reused instead of inserting duplicate queue entries.
-pub fn enqueue_or_requeue_job(
+/// Eligibility predicate enforced atomically when requeuing an application.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequeueEligibility<'a> {
+    pub status_filter: Option<&'a str>,
+    pub exclude_dismissed: bool,
+}
+
+impl RequeueEligibility<'_> {
+    pub fn matches(&self, status: &str) -> bool {
+        self.status_filter
+            .is_none_or(|filter| status.eq_ignore_ascii_case(filter))
+            && !(self.exclude_dismissed && status.eq_ignore_ascii_case("dismissed"))
+    }
+}
+
+fn enqueue_or_requeue_job_on_tx(
+    tx: &Connection,
     app_id: &str,
     adapter: &str,
     priority: i64,
-    custom_path: Option<&Path>,
+    now: &str,
 ) -> Result<String, DbError> {
-    init_db(custom_path)?;
-    let _guard = queue_lock().lock().unwrap();
-    let mut conn = get_connection(custom_path)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let now = now_local_str();
-
     let active_job_id: Option<String> = tx
         .query_row(
             "SELECT id FROM automation_jobs
@@ -730,7 +781,6 @@ pub fn enqueue_or_requeue_job(
         )
         .optional()?;
     if let Some(job_id) = active_job_id {
-        tx.commit()?;
         return Ok(job_id);
     }
 
@@ -745,7 +795,7 @@ pub fn enqueue_or_requeue_job(
         )
         .optional()?;
 
-    let job_id = if let Some(job_id) = existing_job_id {
+    if let Some(job_id) = existing_job_id {
         tx.execute(
             "UPDATE automation_jobs
              SET adapter = ?1,
@@ -768,13 +818,153 @@ pub fn enqueue_or_requeue_job(
              VALUES (?1, ?2, 'ready', 'queued', ?3);",
             params![job_id, app_id, now],
         )?;
-        job_id
+        Ok(job_id)
     } else {
-        insert_ready_job(&tx, app_id, adapter, priority, &now)?
-    };
+        insert_ready_job(tx, app_id, adapter, priority, now)
+    }
+}
 
+/// Enqueues a new automation job or resets the latest inactive job for `app_id` back to `'ready'`.
+///
+/// Active non-cancelled jobs (`ready`, `claimed`, `navigating`, `filling`, `validating`,
+/// `submit_intent`, `verifying`) are reused instead of inserting duplicate queue entries.
+pub fn enqueue_or_requeue_job(
+    app_id: &str,
+    adapter: &str,
+    priority: i64,
+    custom_path: Option<&Path>,
+) -> Result<String, DbError> {
+    init_db(custom_path)?;
+    let _guard = queue_lock().lock().unwrap();
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_local_str();
+    let job_id = enqueue_or_requeue_job_on_tx(&tx, app_id, adapter, priority, &now)?;
     tx.commit()?;
     Ok(job_id)
+}
+
+/// Conditionally marks an application pending, enqueues its automation job,
+/// and runs `before_commit` (such as moving the applied folder) inside one
+/// immediate transaction. Returns `Ok(None)` without running `before_commit`
+/// when the row no longer satisfies `eligibility`. If the commit fails,
+/// `rollback_side_effect` runs while the write lock is still held, and its
+/// error is reported rather than ignored.
+pub fn requeue_application_and_enqueue_job<F, R>(
+    record: &ApplicationRecord,
+    is_existing: bool,
+    eligibility: RequeueEligibility<'_>,
+    priority: i64,
+    custom_path: Option<&Path>,
+    before_commit: F,
+    rollback_side_effect: R,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce() -> Result<(), String>,
+    R: FnOnce() -> Result<(), String>,
+{
+    init_db(custom_path).map_err(|e| format!("Failed to initialize database: {e}"))?;
+    let _guard = queue_lock().lock().unwrap();
+    let mut conn =
+        get_connection(custom_path).map_err(|e| format!("Failed to open database: {e}"))?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("Failed to start requeue transaction: {e}"))?;
+    let now = now_local_str();
+    let exclude_dismissed = i64::from(eligibility.exclude_dismissed);
+
+    let changed = if is_existing {
+        tx.execute(
+            "UPDATE applications
+             SET status = 'pending',
+                 folder_name = CASE WHEN ?1 != '' THEN ?1 ELSE folder_name END,
+                 platform = CASE WHEN TRIM(platform) = '' AND ?2 != '' THEN ?2 ELSE platform END,
+                 updated_at = ?3
+             WHERE id = ?4
+               AND (?5 IS NULL OR LOWER(status) = LOWER(?5))
+               AND (?6 = 0 OR LOWER(status) != 'dismissed');",
+            params![
+                record.folder_name,
+                record.platform,
+                now,
+                record.id,
+                eligibility.status_filter,
+                exclude_dismissed,
+            ],
+        )
+    } else {
+        tx.execute(
+            "INSERT INTO applications (
+                id, company, title, job_url, platform, status, submission_type,
+                folder_name, cv_filename, has_cover_letter, proof_screenshot,
+                notes, has_artifacts, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                 status = 'pending',
+                 folder_name = CASE WHEN applications.folder_name = '' AND excluded.folder_name != ''
+                                    THEN excluded.folder_name ELSE applications.folder_name END,
+                 platform = CASE WHEN TRIM(applications.platform) = '' AND excluded.platform != ''
+                                 THEN excluded.platform ELSE applications.platform END,
+                 updated_at = excluded.updated_at
+             WHERE (?15 IS NULL OR LOWER(applications.status) = LOWER(?15))
+               AND (?16 = 0 OR LOWER(applications.status) != 'dismissed');",
+            params![
+                record.id,
+                record.company,
+                record.title,
+                record.job_url,
+                record.platform,
+                record.submission_type,
+                record.folder_name,
+                record.cv_filename,
+                i64::from(record.has_cover_letter),
+                record.proof_screenshot,
+                record.notes,
+                i64::from(record.has_artifacts),
+                record.created_at,
+                now,
+                eligibility.status_filter,
+                exclude_dismissed,
+            ],
+        )
+    }
+    .map_err(|e| format!("Failed to update application record: {e}"))?;
+
+    if changed == 0 {
+        return Ok(None);
+    }
+
+    let current_platform: String = tx
+        .query_row(
+            "SELECT platform FROM applications WHERE id = ?1;",
+            params![record.id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| record.platform.clone());
+    let adapter = {
+        let lower = current_platform.trim().to_lowercase();
+        if lower.is_empty() {
+            "generic".to_string()
+        } else {
+            lower
+        }
+    };
+    let job_id = enqueue_or_requeue_job_on_tx(&tx, &record.id, &adapter, priority, &now)
+        .map_err(|e| format!("Failed to enqueue automation job: {e}"))?;
+    before_commit()?;
+    // Not `tx.commit()`: that releases the write lock on failure, before the
+    // folder is back. Here `tx` rolls back on drop, after the restore.
+    if let Err(commit_err) = tx.execute_batch("COMMIT;") {
+        return match rollback_side_effect() {
+            Ok(()) => Err(format!(
+                "Failed to commit requeue transaction: {commit_err}"
+            )),
+            Err(rb_err) => Err(format!(
+                "Failed to commit requeue transaction: {commit_err}; {rb_err}"
+            )),
+        };
+    }
+    Ok(Some(job_id))
 }
 
 fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationJob> {
@@ -840,7 +1030,7 @@ pub fn claim_next_job(
                    OR (j.state IN ('claimed','navigating','filling','validating')
                        AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at <= ?1)
                )
-             ORDER BY j.priority DESC, j.created_at ASC
+             ORDER BY j.priority DESC, j.created_at ASC, j.rowid ASC
              LIMIT 1;",
             params![now_str, retry_now_str],
             |r| r.get(0),
@@ -1310,26 +1500,11 @@ pub fn get_adapter_control(
 pub fn get_automation_funnel(custom_path: Option<&Path>) -> Result<HashMap<String, i64>, DbError> {
     init_db(custom_path)?;
     let conn = get_connection(custom_path)?;
-    let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM automation_jobs GROUP BY state;")?;
-    let mut out = HashMap::new();
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-    for r in rows {
-        let (k, v) = r?;
-        out.insert(k, v);
-    }
-    Ok(out)
+    crate::dashboard_index::read_job_state_counts_on_conn(&conn)
 }
 
 pub fn get_queue_stats(custom_path: Option<&Path>) -> Result<Value, DbError> {
-    init_db(custom_path)?;
-    let conn = get_connection(custom_path)?;
-    let mut statement =
-        conn.prepare("SELECT state, COUNT(*) FROM automation_jobs GROUP BY state")?;
-    let counts = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<HashMap<_, _>, _>>()?;
+    let counts = get_automation_funnel(custom_path)?;
     let count = |state: &str| counts.get(state).copied().unwrap_or(0);
     let exceptions = [
         "auth_required",
@@ -1517,6 +1692,81 @@ pub fn list_events(
         .query_map(params![limit], automation_event_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod requeue_tests {
+    use super::*;
+
+    #[test]
+    fn failed_commit_undoes_side_effect_while_write_lock_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("commit.db");
+        let record = ApplicationRecord {
+            id: "app-1".into(),
+            company: "Nova".into(),
+            title: "Engineer".into(),
+            job_url: "https://example.test/1".into(),
+            platform: "Generic".into(),
+            status: "applied".into(),
+            submission_type: "manual".into(),
+            folder_name: "app-1".into(),
+            cv_filename: String::new(),
+            has_cover_letter: false,
+            proof_screenshot: String::new(),
+            notes: String::new(),
+            has_artifacts: false,
+            created_at: "2026-01-01 00:00:00".into(),
+            updated_at: "2026-01-01 00:00:00".into(),
+        };
+        crate::db::upsert_application(&record, Some(&db_path)).unwrap();
+        // A deferred foreign key violation makes COMMIT itself fail.
+        let other = Connection::open(&db_path).unwrap();
+        other
+            .execute_batch(
+                "CREATE TABLE t_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE t_child (
+                     p INTEGER REFERENCES t_parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER t_fail AFTER INSERT ON automation_jobs
+                 BEGIN INSERT INTO t_child VALUES (1); END;",
+            )
+            .unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let moved = std::cell::Cell::new(false);
+        let error = requeue_application_and_enqueue_job(
+            &record,
+            true,
+            RequeueEligibility::default(),
+            5,
+            Some(&db_path),
+            || {
+                moved.set(true);
+                Ok(())
+            },
+            || {
+                assert!(moved.get());
+                assert!(
+                    other.execute_batch("BEGIN IMMEDIATE;").is_err(),
+                    "another writer must not run before the side effect is undone"
+                );
+                Err("folder restore failed".to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("Failed to commit"), "{error}");
+        assert!(error.contains("folder restore failed"), "{error}");
+
+        let (status, jobs): (String, i64) = other
+            .query_row(
+                "SELECT status, (SELECT COUNT(*) FROM automation_jobs) FROM applications;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), jobs), ("applied", 0));
+    }
 }
 
 #[cfg(test)]

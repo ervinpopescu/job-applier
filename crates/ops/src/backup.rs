@@ -1520,8 +1520,10 @@ mod tests {
         connection.execute_batch(&bad_sql).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE automation_events;
-                 ALTER TABLE automation_events_bad RENAME TO automation_events;",
+                "PRAGMA legacy_alter_table = ON;
+                 DROP TABLE automation_events;
+                 ALTER TABLE automation_events_bad RENAME TO automation_events;
+                 PRAGMA legacy_alter_table = OFF;",
             )
             .unwrap();
     }
@@ -2060,7 +2062,7 @@ mod tests {
             ),
             (
                 "newer-version",
-                "INSERT INTO schema_migrations VALUES (10, 'future', 'now');",
+                "INSERT INTO schema_migrations VALUES (99, 'future', 'now');",
             ),
             (
                 "unexpected-deleting-trigger",
