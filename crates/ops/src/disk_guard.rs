@@ -32,9 +32,12 @@ fn stat_disk(path: &Path) -> std::io::Result<(u64, u64)> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let frsize = stat.f_frsize;
-    let total = stat.f_blocks.saturating_mul(frsize);
-    let free = stat.f_bavail.saturating_mul(frsize);
+    #[allow(clippy::unnecessary_cast)]
+    let frsize = stat.f_frsize as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    #[allow(clippy::unnecessary_cast)]
+    let free = (stat.f_bavail as u64).saturating_mul(frsize);
     Ok((free, total))
 }
 

@@ -642,6 +642,7 @@ describe('App Component - State & Degraded Mode Recovery', () => {
     it('handles import success: clears filters, sets tab to queue, shows count toast', async () => {
       app.searchQuery.set('senior');
       app.trackerFilter.set('applied');
+      app.loadTracker();
 
       const mockReport = {
         status: 'success',
@@ -665,6 +666,36 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       expect(app.toast().visible).toBe(true);
       expect(app.toast().type).toBe('success');
       expect(app.toast().message).toContain('5 applications and 12 records');
+
+      // Tracker rows loaded before the import belong to the old filter and data.
+      app.selectTab('tracker');
+      expect(vi.mocked(mockApi.getTracker!).mock.calls.map((call: any[]) => call[0])).toEqual([
+        'applied',
+        '',
+      ]);
+    });
+
+    it('drops a tracker response that was requested before the import', async () => {
+      const beforeImport = new Subject<any>();
+      mockApi.getTracker = vi
+        .fn()
+        .mockReturnValueOnce(beforeImport)
+        .mockReturnValue(of({ records: [{ job_url: 'new' }], total: 1, version: '2' }));
+      mockApi.importBackup = vi
+        .fn()
+        .mockReturnValue(of({ report: { imported_applications: 1, merged_db_records: 1 } }));
+
+      app.selectTab('metrics');
+      app.selectTab('applications');
+      const fakeFile = new File(['mock'], 'backup.zip', { type: 'application/zip' });
+      await app.uploadBackup({
+        target: { files: [fakeFile], value: 'backup.zip' },
+      } as unknown as Event);
+      beforeImport.next({ records: [{ job_url: 'old' }], total: 1, version: '1' });
+      beforeImport.complete();
+
+      app.selectTab('tracker');
+      expect(app.trackerRecords().map((r) => r.job_url)).toEqual(['new']);
     });
 
     it('warns when import contains zero applications and zero records', async () => {
@@ -881,6 +912,7 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       app.takeoverStatus.set({ is_takeover_active: true } as any);
       (app as any).takeoverInputRevoked = false;
       mockRfb.viewOnly = false;
+      app.vncModalOpen.set(true);
       app.takeoverCountdown.set(1);
       (app as any).startTakeoverTimer();
       vi.advanceTimersByTime(1000);
@@ -1339,7 +1371,7 @@ describe('App Component - State & Degraded Mode Recovery', () => {
 
       app.setAppFilter('queued');
       expect(app.appFilter()).toBe('queued');
-      expect(mockApi.getApplications).toHaveBeenCalledWith('', 100, 0, undefined, 'queued');
+      expect(mockApi.getApplications).toHaveBeenCalledWith('', 24, 0, undefined, 'queued');
       expect(app.applications()).toHaveLength(1);
       expect(app.appFilterCounts().all).toBe(10);
       expect(app.appFilterCounts().queued).toBe(1);
@@ -1560,6 +1592,19 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       expect(app.toast().message).toContain('Nothing was requeued');
     });
 
+    it('lets the server select every row when the tracker has more pages', () => {
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      mockApi.batchRequeue = vi.fn().mockReturnValue(of({ success: true, count: 900 }));
+      app.trackerRecords.set([{ job_url: 'https://example.test/1' }] as never);
+      app.trackerTotal.set(900);
+      app.sendAllToQueue();
+      expect(mockApi.batchRequeue).toHaveBeenCalledWith({
+        exclude_dismissed: true,
+        requeue_all: true,
+        status_filter: undefined,
+      });
+    });
+
     const httpError = (detail: string) =>
       throwError(() => ({ status: 409, message: 'Http failure response', error: { detail } }));
 
@@ -1686,6 +1731,153 @@ describe('App Component - State & Degraded Mode Recovery', () => {
       expect(banner).toBeTruthy();
       const wrappedTexts = Array.from(banner.querySelectorAll('.\\[overflow-wrap\\:anywhere\\]'));
       expect(wrappedTexts.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  describe('paged lists', () => {
+    const rows = (...ids: string[]) => ids.map((id) => ({ id, job_url: id }));
+
+    it('appends one page without refetching prior pages when dataset version matches', () => {
+      mockApi.getApplications = vi
+        .fn()
+        .mockReturnValueOnce(of({ items: rows('a', 'b'), total: 4, version: '10' }))
+        .mockReturnValueOnce(of({ items: rows('c', 'd'), total: 4, version: '10' }));
+      app.loadApplications();
+      app.loadMoreApplications();
+      expect(vi.mocked(mockApi.getApplications).mock.calls).toEqual([
+        ['', 24, 0, undefined, 'all'],
+        ['', 24, 2, undefined, 'all'],
+      ]);
+      expect(app.applications().map((a) => a.id)).toEqual(['a', 'b', 'c', 'd']);
+
+      mockApi.getTracker = vi
+        .fn()
+        .mockReturnValueOnce(of({ records: rows('a', 'b'), total: 4, version: '10:0' }))
+        .mockReturnValueOnce(of({ records: rows('c', 'd'), total: 4, version: '10:0' }));
+      app.loadTracker();
+      app.loadMoreTracker();
+      expect(vi.mocked(mockApi.getTracker).mock.calls).toEqual([
+        ['', 150, 0],
+        ['', 150, 2],
+      ]);
+      expect(app.trackerRecords().map((r) => r.job_url)).toEqual(['a', 'b', 'c', 'd']);
+    });
+
+    it('restarts cleanly from page 1 when dataset version changes between pages', () => {
+      mockApi.getApplications = vi
+        .fn()
+        .mockReturnValueOnce(of({ items: rows('a', 'b'), total: 3, version: '10' }))
+        .mockReturnValueOnce(of({ items: rows('b', 'c'), total: 4, version: '11' }))
+        .mockReturnValueOnce(of({ items: rows('new', 'a'), total: 4, version: '11' }))
+        .mockReturnValueOnce(of({ items: rows('b', 'c'), total: 4, version: '11' }));
+      app.loadApplications();
+      app.loadMoreApplications();
+      expect(vi.mocked(mockApi.getApplications).mock.calls).toEqual([
+        ['', 24, 0, undefined, 'all'],
+        ['', 24, 2, undefined, 'all'],
+        ['', 24, 0, undefined, 'all'],
+      ]);
+      expect(app.applications().map((a) => a.id)).toEqual(['new', 'a']);
+      expect(app.applicationsTotal()).toBe(4);
+      expect(app.isLoadingMoreApps()).toBe(false);
+
+      // Next Load More at matching version '11' appends cleanly without restarting.
+      app.loadMoreApplications();
+      expect(app.applications().map((a) => a.id)).toEqual(['new', 'a', 'b', 'c']);
+
+      mockApi.getTracker = vi
+        .fn()
+        .mockReturnValueOnce(of({ records: rows('a', 'b'), total: 3, version: '10:0' }))
+        .mockReturnValueOnce(of({ records: rows('c'), total: 2, version: '11:0' }))
+        .mockReturnValueOnce(of({ records: rows('b', 'c'), total: 2, version: '11:0' }));
+      app.loadTracker();
+      app.loadMoreTracker();
+      expect(vi.mocked(mockApi.getTracker).mock.calls).toEqual([
+        ['', 150, 0],
+        ['', 150, 2],
+        ['', 150, 0],
+      ]);
+      expect(app.trackerRecords().map((r) => r.job_url)).toEqual(['b', 'c']);
+      expect(app.trackerTotal()).toBe(2);
+      expect(app.isLoadingMoreTracker()).toBe(false);
+    });
+
+    it('drops a late answer for an older filter', () => {
+      const apps = [new Subject<any>(), new Subject<any>()];
+      const tracker = [new Subject<any>(), new Subject<any>()];
+      mockApi.getApplications = vi.fn().mockReturnValueOnce(apps[0]).mockReturnValueOnce(apps[1]);
+      mockApi.getTracker = vi.fn().mockReturnValueOnce(tracker[0]).mockReturnValueOnce(tracker[1]);
+      app.loadApplications();
+      app.setAppFilter('applied');
+      app.loadTracker();
+      app.loadTracker();
+      const answer = (subject: Subject<any>, value: unknown) => {
+        subject.next(value);
+        subject.complete();
+      };
+      answer(apps[1], { items: rows('new'), total: 1, version: '2' });
+      answer(tracker[1], { records: rows('new'), total: 1, version: '2:0' });
+      answer(apps[0], { items: rows('old'), total: 1, version: '1' });
+      tracker[0].error({ status: 500 });
+      expect(app.applications().map((a) => a.id)).toEqual(['new']);
+      expect(app.trackerRecords().map((r) => r.job_url)).toEqual(['new']);
+      expect(app.resourceStates().tracker.error).toBeNull();
+    });
+
+    it('blocks Load More while a filter change is in flight and drops mismatched query responses', () => {
+      const answer = (subject: Subject<any>, value: unknown) => {
+        subject.next(value);
+        subject.complete();
+      };
+
+      const appliedPage1 = new Subject<any>();
+      const appsMoreStale = new Subject<any>();
+      mockApi.getApplications = vi
+        .fn()
+        .mockReturnValueOnce(of({ items: rows('a1', 'a2'), total: 10, version: '10' }))
+        .mockReturnValueOnce(appliedPage1)
+        .mockReturnValueOnce(appsMoreStale);
+
+      app.loadApplications();
+      app.setAppFilter('applied');
+      // Clicking Load More while the new filter's page 1 is loading must be ignored.
+      app.loadMoreApplications();
+      expect(vi.mocked(mockApi.getApplications).mock.calls).toEqual([
+        ['', 24, 0, undefined, 'all'],
+        ['', 24, 0, undefined, 'applied'],
+      ]);
+      answer(appliedPage1, { items: rows('p1', 'p2'), total: 4, version: '10' });
+      expect(app.applications().map((a) => a.id)).toEqual(['p1', 'p2']);
+
+      // A response whose query key no longer matches must also be dropped.
+      app.loadMoreApplications();
+      app.searchQuery.set('rust');
+      answer(appsMoreStale, { items: rows('p3', 'p4'), total: 4, version: '10' });
+      expect(app.applications().map((a) => a.id)).toEqual(['p1', 'p2']);
+
+      const trackerAppliedPage1 = new Subject<any>();
+      const trackerMoreStale = new Subject<any>();
+      mockApi.getTracker = vi
+        .fn()
+        .mockReturnValueOnce(of({ records: rows('t1', 't2'), total: 10, version: '10:0' }))
+        .mockReturnValueOnce(trackerAppliedPage1)
+        .mockReturnValueOnce(trackerMoreStale);
+
+      app.loadTracker();
+      app.trackerFilter.set('applied');
+      app.loadTracker();
+      app.loadMoreTracker();
+      expect(vi.mocked(mockApi.getTracker).mock.calls).toEqual([
+        ['', 150, 0],
+        ['applied', 150, 0],
+      ]);
+      answer(trackerAppliedPage1, { records: rows('tp1', 'tp2'), total: 4, version: '10:0' });
+      expect(app.trackerRecords().map((r) => r.job_url)).toEqual(['tp1', 'tp2']);
+
+      app.loadMoreTracker();
+      app.trackerFilter.set('failed');
+      answer(trackerMoreStale, { records: rows('tp3', 'tp4'), total: 4, version: '10:0' });
+      expect(app.trackerRecords().map((r) => r.job_url)).toEqual(['tp1', 'tp2']);
     });
   });
 });

@@ -12,7 +12,7 @@
         <!-- Logo & Brand -->
         <div
           class="brand flex min-w-0 shrink items-center space-x-2.5 sm:space-x-3.5 cursor-pointer select-none"
-          (click)="activeTab.set('applications')"
+          (click)="selectTab('applications')"
         >
           <div
             class="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-400 flex items-center justify-center shadow-md shadow-emerald-950/60 ring-1 ring-emerald-400/30"
@@ -45,7 +45,7 @@
             type="button"
             title="Unified applications dashboard"
             aria-label="Applications dashboard"
-            (click)="activeTab.set('applications')"
+            (click)="selectTab('applications')"
             [class]="
               activeTab() === 'applications' || activeTab() === 'queue' || activeTab() === 'tracker'
                 ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
@@ -78,7 +78,7 @@
             type="button"
             title="Automation and pipeline metrics"
             aria-label="Automation metrics"
-            (click)="activeTab.set('metrics')"
+            (click)="selectTab('metrics')"
             [class]="
               activeTab() === 'metrics'
                 ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
@@ -95,7 +95,7 @@
             type="button"
             title="Scraper configuration"
             aria-label="Scraper configuration"
-            (click)="activeTab.set('scraper')"
+            (click)="selectTab('scraper')"
             [class]="
               activeTab() === 'scraper'
                 ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
@@ -112,7 +112,7 @@
             type="button"
             title="Execution console"
             aria-label="Execution console"
-            (click)="activeTab.set('console')"
+            (click)="selectTab('console')"
             [class]="
               activeTab() === 'console'
                 ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
@@ -133,7 +133,7 @@
             type="button"
             title="Candidate profile"
             aria-label="Candidate profile"
-            (click)="activeTab.set('profile')"
+            (click)="selectTab('profile')"
             [class]="
               activeTab() === 'profile'
                 ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
@@ -1352,7 +1352,7 @@
       <!-- Applications Grid -->
       <div class="applications-grid grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 lg:gap-5">
         <div
-          *ngFor="let app of applications()"
+          *ngFor="let app of applications(); trackBy: trackByAppId"
           class="application-card bg-slate-900/90 border border-slate-800 hover:border-emerald-500/40 rounded-2xl p-4 sm:p-5 transition-all duration-300 flex flex-col justify-between shadow-sm hover:shadow-lg hover:shadow-emerald-950/20 group"
         >
           <div>
@@ -1602,6 +1602,24 @@
           </div>
         </div>
       </div>
+
+      <div
+        *ngIf="applicationsTotal() > applications().length"
+        class="mt-6 flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 bg-slate-900/70 border border-slate-800 rounded-2xl text-xs text-slate-400"
+      >
+        <span>
+          Showing {{ applications().length | number }} of {{ applicationsTotal() | number }}
+          applications
+        </span>
+        <button
+          type="button"
+          (click)="loadMoreApplications()"
+          [disabled]="!canLoadMoreApplications()"
+          class="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 rounded-xl text-xs font-semibold border border-slate-700 transition"
+        >
+          {{ isLoadingMoreApps() ? 'Loading...' : 'Load More' }}
+        </button>
+      </div>
     </section>
 
     <!-- TAB 2: AUTOMATION & PIPELINE METRICS -->
@@ -1638,7 +1656,7 @@
               title="Enqueue all currently displayed applications into the automation queue"
             >
               <app-icon name="layers" className="w-3.5 h-3.5"></app-icon>
-              <span>Send All ({{ filteredTrackerRecords().length }}) to Queue</span>
+              <span>Send All ({{ hasMoreTracker() ? trackerTotal() : filteredTrackerRecords().length }}) to Queue</span>
             </button>
             <select
               [ngModel]="trackerFilter()"
@@ -1711,7 +1729,7 @@
             </thead>
             <tbody class="divide-y divide-slate-800/60">
               <tr
-                *ngFor="let rec of filteredTrackerRecords()"
+                *ngFor="let rec of filteredTrackerRecords(); trackBy: trackByTrackerRecord"
                 class="hover:bg-slate-800/40 transition"
               >
                 <td data-label="Select" class="py-3 px-4 text-center">
@@ -1806,6 +1824,23 @@
               </tr>
             </tbody>
           </table>
+        </div>
+        <div
+          *ngIf="hasMoreTracker()"
+          class="p-4 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400"
+        >
+          <span>
+            Showing {{ trackerRecords().length | number }} of {{ trackerTotal() | number }}
+            records
+          </span>
+          <button
+            type="button"
+            (click)="loadMoreTracker()"
+            [disabled]="!canLoadMoreTracker()"
+            class="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 rounded-xl text-xs font-semibold border border-slate-700 transition"
+          >
+            {{ isLoadingMoreTracker() ? 'Loading...' : 'Load More' }}
+          </button>
         </div>
       </div>
     </section>

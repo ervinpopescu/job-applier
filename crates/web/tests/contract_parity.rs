@@ -7,7 +7,7 @@ use ipnet::IpNet;
 use job_applier_core::db::{
     get_connection, init_db, list_applications, upsert_application, ApplicationRecord,
 };
-use job_applier_core::queue::{ack_notification, enqueue_notification};
+use job_applier_core::queue::{ack_notification, enqueue_job, enqueue_notification};
 use job_applier_core::sync::export_bundle;
 use job_applier_core::utils::now_local_str;
 use job_applier_web::edge_auth::{EdgeAuthConfig, EdgeAuthState, JwksCache, SessionExpiry};
@@ -435,6 +435,24 @@ async fn files_serve_application_and_applied_roots_safely() {
     let mut state = AppState::new(Some(db));
     state.output_dir = output;
     let app = build_router(state);
+    // Authenticated files must never be shared-cacheable, whatever the extension.
+    for uri in [
+        "/files/applications/legacy-app/active.js",
+        "/files/applied/tracker.csv",
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .header("host", "localhost:8000")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let cache = response.headers().get("cache-control");
+        assert!(
+            cache.is_none_or(|v| !v.to_str().unwrap().contains("public")),
+            "{uri}: {cache:?}"
+        );
+    }
     for (uri, content_type, expected) in [
         (
             "/files/applications/legacy-app/resume.pdf",
@@ -1062,10 +1080,21 @@ fn apply_sqlite_migration_divergence(
     actual: &mut Value,
     rule: &Value,
 ) -> Result<(), String> {
-    let migration = json!({
+    let mut declared_migrations = vec![json!({
         "version": rule["migration_version"],
         "name": rule["migration_name"]
-    });
+    })];
+    let extra_migrations = rule
+        .get("extra_migrations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for extra in &extra_migrations {
+        declared_migrations.push(json!({
+            "version": extra["version"],
+            "name": extra["name"]
+        }));
+    }
     let expected_migrations = expected["migrations"]
         .as_array()
         .ok_or("expected migration list missing")?;
@@ -1073,14 +1102,12 @@ fn apply_sqlite_migration_divergence(
         .as_array()
         .cloned()
         .ok_or("actual migration list missing")?;
-    if actual_migrations.len() != expected_migrations.len() + 1
-        || actual_migrations.last() != Some(&migration)
-    {
-        return Err("migration metadata is not the declared single migration".into());
+    if actual_migrations.len() != expected_migrations.len() + declared_migrations.len() {
+        return Err("migration metadata count does not match declared migrations".into());
     }
-    actual_migrations.pop();
-    if actual_migrations != *expected_migrations {
-        return Err("preexisting migration metadata changed".into());
+    let tail = actual_migrations.split_off(expected_migrations.len());
+    if tail != declared_migrations || actual_migrations != *expected_migrations {
+        return Err("migration metadata does not match declared migrations".into());
     }
 
     let added_table = rule["added_table"]
@@ -1097,6 +1124,32 @@ fn apply_sqlite_migration_divergence(
         return Err("migration table SQL differs from the declared structure".into());
     }
     actual_sqlite_schema.remove(table_position);
+
+    let mut extra_table_names = Vec::new();
+    for extra in &extra_migrations {
+        for (kind, field) in [
+            ("table", "added_tables"),
+            ("index", "added_indexes"),
+            ("trigger", "added_triggers"),
+        ] {
+            for item in extra
+                .get(field)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let name = item.as_str().ok_or("declared extra schema name invalid")?;
+                let pos = actual_sqlite_schema
+                    .iter()
+                    .position(|entry| entry["type"] == kind && entry["name"] == name)
+                    .ok_or_else(|| format!("declared extra {kind} {name} missing"))?;
+                actual_sqlite_schema.remove(pos);
+                if kind == "table" {
+                    extra_table_names.push(name.to_owned());
+                }
+            }
+        }
+    }
 
     let runtime_schema = actual_sqlite_schema
         .iter_mut()
@@ -1185,13 +1238,24 @@ fn apply_sqlite_migration_divergence(
         .ok_or("actual table counts missing")?
         .remove(added_table);
 
+    for table in &extra_table_names {
+        actual["table_info"]
+            .as_object_mut()
+            .ok_or("actual table_info missing")?
+            .remove(table);
+        actual["table_row_counts"]
+            .as_object_mut()
+            .ok_or("actual table counts missing")?
+            .remove(table);
+    }
+
     let expected_migration_count = expected["table_row_counts"]["schema_migrations"]
         .as_i64()
         .ok_or("expected migration count missing")?;
     if actual["table_row_counts"]["schema_migrations"].as_i64()
-        != Some(expected_migration_count + 1)
+        != Some(expected_migration_count + declared_migrations.len() as i64)
     {
-        return Err("schema_migrations row count differs by more than this migration".into());
+        return Err("schema_migrations row count differs by more than declared migrations".into());
     }
     actual["table_row_counts"]["schema_migrations"] = json!(expected_migration_count);
     actual["migrations"] = json!(expected_migrations);
@@ -1256,11 +1320,13 @@ fn zip_diff(
                         "manifest schema version differs without a declared migration".into(),
                     );
                 };
-                if actual_version != expected_version + 1
-                    || rule["migration_version"].as_i64() != Some(actual_version)
-                {
+                let declared_latest = rule
+                    .get("latest_migration_version")
+                    .and_then(Value::as_i64)
+                    .or_else(|| rule["migration_version"].as_i64());
+                if declared_latest != Some(actual_version) || actual_version <= expected_version {
                     return Some(
-                        "manifest schema version is not the declared next migration".into(),
+                        "manifest schema version is not the declared latest migration".into(),
                     );
                 }
                 actual_json["schema_version"] = json!(expected_version);
@@ -1794,16 +1860,17 @@ async fn pipeline_status_logs_have_python_entry_shape() {
 }
 
 #[tokio::test]
-async fn dev_database_application_regression_if_available() {
-    let db_path = std::path::Path::new("/home/ervin/prjs/job-applier/dev-data/job_applier.db");
-    let output_path = std::path::Path::new("/home/ervin/prjs/job-applier/dev-output");
-    if !db_path.exists() || !output_path.exists() {
-        return;
-    }
+async fn application_filters_separate_dismissed_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let copy = dir.path().join("job_applier.db");
-    std::fs::copy(db_path, &copy).unwrap();
-    let app = build_router(AppState::new(Some(copy)));
+    let db = dir.path().join("filters.db");
+    init_db(Some(&db)).unwrap();
+    for (id, status) in [("app_open", "pending"), ("app_dismissed", "dismissed")] {
+        upsert_application(&record(id, status), Some(&db)).unwrap();
+    }
+    enqueue_job("app_open", "generic", 0, Some(&db)).unwrap();
+    let mut state = AppState::new(Some(db));
+    state.output_dir = dir.path().join("output");
+    let app = build_router(state);
     let (status, body) = get_json(&app, "/api/applications?filter=all").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["total"], 1);
