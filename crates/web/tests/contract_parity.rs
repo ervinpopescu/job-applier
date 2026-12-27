@@ -7,7 +7,7 @@ use ipnet::IpNet;
 use job_applier_core::db::{
     get_connection, init_db, list_applications, upsert_application, ApplicationRecord,
 };
-use job_applier_core::queue::{ack_notification, enqueue_notification};
+use job_applier_core::queue::{ack_notification, enqueue_job, enqueue_notification};
 use job_applier_core::sync::export_bundle;
 use job_applier_core::utils::now_local_str;
 use job_applier_web::edge_auth::{EdgeAuthConfig, EdgeAuthState, JwksCache, SessionExpiry};
@@ -1794,16 +1794,17 @@ async fn pipeline_status_logs_have_python_entry_shape() {
 }
 
 #[tokio::test]
-async fn dev_database_application_regression_if_available() {
-    let db_path = std::path::Path::new("/home/ervin/prjs/job-applier/dev-data/job_applier.db");
-    let output_path = std::path::Path::new("/home/ervin/prjs/job-applier/dev-output");
-    if !db_path.exists() || !output_path.exists() {
-        return;
-    }
+async fn application_filters_separate_dismissed_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let copy = dir.path().join("job_applier.db");
-    std::fs::copy(db_path, &copy).unwrap();
-    let app = build_router(AppState::new(Some(copy)));
+    let db = dir.path().join("filters.db");
+    init_db(Some(&db)).unwrap();
+    for (id, status) in [("app_open", "pending"), ("app_dismissed", "dismissed")] {
+        upsert_application(&record(id, status), Some(&db)).unwrap();
+    }
+    enqueue_job("app_open", "generic", 0, Some(&db)).unwrap();
+    let mut state = AppState::new(Some(db));
+    state.output_dir = dir.path().join("output");
+    let app = build_router(state);
     let (status, body) = get_json(&app, "/api/applications?filter=all").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["total"], 1);
