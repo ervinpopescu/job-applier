@@ -5,13 +5,11 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 job-applier-core.workspace = true
 printpdf.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
