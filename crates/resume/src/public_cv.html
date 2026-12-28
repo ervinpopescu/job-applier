@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{name} | CV</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #1a2532; background: #edf0f3; }
+  body { margin: 0; line-height: 1.55; }
+  main { box-sizing: border-box; max-width: 52rem; margin: 2rem auto; padding: clamp(1.25rem, 5vw, 3.5rem); background: white; overflow-wrap: anywhere; }
+  header { border-top: 4px solid #124a65; padding-top: 1.25rem; }
+  h1, h2, h3, p, ul { margin: 0; }
+  h1 { font-size: clamp(1.9rem, 6vw, 3rem); line-height: 1.1; }
+  h2 { font-size: 1.2rem; color: #124a65; border-bottom: 1px solid #adb9c4; padding-bottom: .3rem; }
+  h3 { font-size: 1rem; }
+  p, ul { margin-top: .35rem; }
+  ul { padding-inline-start: 1.2em; }
+  .links { list-style: none; padding: 0; }
+  a { color: #124a65; }
+  .dates { color: #495c6b; }
+  section { margin-top: 1.6rem; }
+  .entry { margin-top: .75rem; }
+  @media (max-width: 40rem) { main { margin: 0 auto; } }
+  @page { size: A4; margin: 14mm; }
+  @media print {
+    :root { font-size: 10pt; background: white; }
+    main { max-width: none; margin: 0; padding: 0; }
+    h1 { font-size: 20pt; }
+    h2, h3 { break-after: avoid; }
+    li { break-inside: avoid; }
+    p { orphans: 3; widows: 3; }
+  }
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>{name}</h1>

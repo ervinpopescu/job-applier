@@ -15,6 +15,7 @@ use job_applier_ops::backup::{apply_retention_policy, create_backup, restore_bac
 use job_applier_ops::disk_guard::{check_disk_pressure, enforce_disk_pressure_guard};
 use job_applier_ops::emergency_stop::{clear_emergency_stop, emergency_stop};
 use job_applier_resume::pdf::generate_resume_pdf;
+use job_applier_resume::public_cv::render_public_cv;
 use job_applier_resume::tailor::load_master_resume;
 use job_applier_scrapers::pipeline::{run_pipeline, PipelineConfig};
 use job_applier_web::routes::serve_web;
@@ -73,6 +74,15 @@ enum Commands {
         input: Option<PathBuf>,
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Render a public CV as static HTML and PDF
+    PublicCv {
+        /// Explicit path to the master resume JSON
+        #[arg(long)]
+        input: PathBuf,
+        /// Directory to create or update index.html and cv.pdf in
+        #[arg(long)]
+        output_dir: PathBuf,
     },
     /// Operational backup, restore, retention, disk guard, and emergency stop
     Ops {
@@ -173,15 +183,22 @@ fn resolve_restore_identity(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = dotenvy::dotenv();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
     let cli = Cli::parse();
+    if !matches!(cli.command, Commands::PublicCv { .. }) {
+        let _ = dotenvy::dotenv();
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
+            )
+            .init();
+    }
+
     match cli.command {
+        Commands::PublicCv { input, output_dir } => {
+            render_public_cv(&input, &output_dir)?;
+            println!("Generated public CV index.html and cv.pdf");
+        }
         Commands::Web { host, port } => serve_web(&host, port, None).await?,
         Commands::Worker {
             poll_interval,

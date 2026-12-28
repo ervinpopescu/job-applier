@@ -1,3 +1,4 @@
+use crate::public_cv::PublicCv;
 use anyhow::Result;
 use printpdf::*;
 use serde_json::Value;
@@ -28,26 +29,79 @@ pub fn sanitize_text(input: &str) -> String {
         .collect()
 }
 
-fn wrap_lines(text: &str, max_chars: usize) -> Vec<String> {
+fn wrap_lines(text: &str, max_width: usize, glyph_width: impl Fn(char) -> usize) -> Vec<String> {
     let mut lines = Vec::new();
+    let space = glyph_width(' ');
     for para in text.split('\n') {
-        let mut current = String::new();
+        let mut line = String::new();
+        let mut width = 0;
         for word in para.split_whitespace() {
-            if current.is_empty() {
-                current.push_str(word);
-            } else if current.len() + 1 + word.len() <= max_chars {
-                current.push(' ');
-                current.push_str(word);
+            let word_width: usize = word.chars().map(&glyph_width).sum();
+            if !line.is_empty() && width + space + word_width > max_width {
+                lines.push(std::mem::take(&mut line));
+                width = 0;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+                width += space;
+            }
+            if word_width <= max_width {
+                line.push_str(word);
+                width += word_width;
             } else {
-                lines.push(current);
-                current = word.to_string();
+                for c in word.chars() {
+                    let advance = glyph_width(c);
+                    if !line.is_empty() && width + advance > max_width {
+                        lines.push(std::mem::take(&mut line));
+                        width = 0;
+                    }
+                    line.push(c);
+                    width += advance;
+                }
             }
         }
-        if !current.is_empty() {
-            lines.push(current);
+        if !line.is_empty() {
+            lines.push(line);
         }
     }
     lines
+}
+
+// Helvetica advances in 1/1000 em, in ASCII then Latin-1 code point order.
+// Helvetica Oblique has the same advances as regular Helvetica.
+fn helvetica_width(c: char, bold: bool) -> usize {
+    const REGULAR: [u16; 191] = [
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722,
+        722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
+        556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500,
+        500, 334, 260, 334, 584, 278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584,
+        333, 737, 333, 400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834,
+        611, 667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, 722,
+        722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, 556, 556, 556,
+        556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278, 556, 556, 556, 556, 556,
+        556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
+    ];
+    const BOLD: [u16; 191] = [
+        278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722,
+        722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611,
+        611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556,
+        500, 389, 280, 389, 584, 278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584,
+        333, 737, 333, 400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834,
+        611, 722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, 722,
+        722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, 556, 556, 556,
+        556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278, 611, 611, 611, 611, 611,
+        611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
+    ];
+    let index = match c as usize {
+        code @ 0x20..=0x7e => code - 0x20,
+        code @ 0xa0..=0xff => code - 0xa0 + 95,
+        _ => b'?' as usize - 0x20,
+    };
+    usize::from(if bold { BOLD[index] } else { REGULAR[index] })
 }
 
 struct PdfCursor {
@@ -142,10 +196,78 @@ impl PdfCursor {
 
     fn write_wrapped(&mut self, text: &str, size: f32, x_mm: f32, max_chars: usize, step_mm: f32) {
         let font = self.font_reg.clone();
-        for line in wrap_lines(&sanitize_text(text), max_chars) {
+        for line in wrap_lines(&sanitize_text(text), max_chars, |_| 1) {
             self.write_line(&line, size, &font, x_mm, step_mm);
         }
     }
+
+    fn write_public_text(
+        &mut self,
+        text: &str,
+        size: f32,
+        font: &IndirectFontRef,
+        x_mm: f32,
+        step_mm: f32,
+        link: Option<&str>,
+    ) {
+        let max_width = ((198.0 - x_mm) * 72.0 / 25.4 / size * 1000.0) as usize;
+        let bold = font == &self.font_bold;
+        for line in wrap_lines(&sanitize_text(text), max_width, |c| {
+            helvetica_width(c, bold)
+        }) {
+            self.ensure_space(step_mm);
+            if let Some(url) = link {
+                self.current_layer()
+                    .add_link_annotation(LinkAnnotation::new(
+                        Rect::new(
+                            Mm(x_mm),
+                            Mm(self.y_mm - 1.0),
+                            Mm(198.0),
+                            Mm(self.y_mm + 3.5),
+                        ),
+                        Some(BorderArray::Solid([0.0, 0.0, 0.0])),
+                        None,
+                        Actions::uri(url.to_owned()),
+                        None,
+                    ));
+            }
+            self.write_line(&line, size, font, x_mm, step_mm);
+        }
+    }
+}
+
+pub(super) fn render_public_pdf(cv: &PublicCv<'_>) -> Result<Vec<u8>> {
+    let mut cur = PdfCursor::new(&sanitize_text(cv.name));
+    let bold = cur.font_bold.clone();
+    let regular = cur.font_reg.clone();
+    let italic = cur.font_italic.clone();
+    cur.write_public_text(cv.name, 16.0, &bold, 12.0, 7.0, None);
+    cur.write_public_text(&cv.location, 10.0, &regular, 12.0, 4.5, None);
+    for (label, url) in &cv.links {
+        cur.write_public_text(
+            &format!("{label} {url}"),
+            10.0,
+            &regular,
+            12.0,
+            4.5,
+            Some(url.as_str()),
+        );
+    }
+    for (section, entries) in &cv.sections {
+        cur.ensure_space(19.0);
+        cur.section_title(section);
+        for entry in entries {
+            cur.ensure_space(9.0);
+            cur.write_public_text(&entry.title, 11.0, &bold, 12.0, 5.0, None);
+            cur.write_public_text(entry.dates, 9.0, &italic, 12.0, 4.5, None);
+            cur.write_public_text(&entry.text, 10.0, &regular, 12.0, 4.5, None);
+            for bullet in &entry.bullets {
+                cur.write_public_text(&format!("- {bullet}"), 10.0, &regular, 14.0, 4.5, None);
+            }
+            cur.y_mm -= 2.0;
+        }
+    }
+    Ok(cur.doc.save_to_bytes()?)
 }
 
 /// Compiles structured resume JSON into a clean A4 PDF file.

@@ -47,6 +47,26 @@ just web
 
 Open **`http://127.0.0.1:8000`** in your browser to start scraping, reviewing, and applying.
 
+### Generate a public CV
+
+```bash
+cargo run --bin job-applier -- public-cv --input /path/to/master_resume.json --output-dir ./public-cv
+```
+
+Use a new or existing output directory. The command creates a static
+`index.html` with print styles and a matching A4 `cv.pdf`. It replaces each
+file atomically on later runs and leaves other files alone.
+
+The public CV uses the name, summary, experience, projects, and education. It
+reads skills from the list of plain strings in `skills`. Contact details come from
+`contact.github`, `contact.linkedin`, `contact.website`, and the city and
+country in `contact.location`. Use a `{ "city": "…", "country": "…" }` object
+or a legacy `"City, Country"` string. Links must be absolute HTTP or HTTPS
+URLs. The command rejects localhost and non-public IP addresses and drops
+query strings and fragments. Review the text and link paths in the generated
+files before publishing. The PDF uses the same Helvetica character support as
+the existing resume PDF.
+
 ### Deploy with Docker
 
 ```bash

@@ -1,0 +1,52 @@
+{
+  "contact": {
+    "name": "Robin & North",
+    "github": "https://github.com/example-robin",
+    "linkedin": "https://www.linkedin.com/in/example-robin",
+    "website": "https://cv.example.org/robin?token=PRIVATE_QUERY#PRIVATE_FRAGMENT",
+    "email": "private-mail@example.org",
+    "phone": "+1 555 0100",
+    "location": {
+      "city": "Example City",
+      "country": "Example Country",
+      "street": "PRIVATE_STREET",
+      "coordinates": ["PRIVATE_COORDINATES"]
+    },
+    "languages": "PRIVATE_CONTACT_LANGUAGES",
+    "address": {"street": "PRIVATE_ADDRESS"}
+  },
+  "summary": "Builds public software & writes clear guides.\nUses Result<T, E> with >10 years of work and <20ms latency.",
+  "private_notes": "PRIVATE_ROOT_NOTE",
+  "experience": [
+    {
+      "title": "Engineer",
+      "company": "Example Works",
+      "period": "2022 - Present",
+      "details": null,
+      "bullets": [
+        "Built a synthetic service.",
+        {"private_notes": "PRIVATE_OBJECT_IN_BULLETS"},
+        "<b>Literal markup</b>",
+        "\u0007PRIVATE_CONTROL"
+      ],
+      "private_notes": {"details": ["PRIVATE_ROLE_NOTE"]}
+    }
+  ],
+  "education": {
+    "institution": "Example College",
+    "degree": "Example Degree",
+    "details": "Completed coursework.",
+    "address": "PRIVATE_SCHOOL_ADDRESS"
+  },
+  "projects": [
+    {
+      "name": "Synthetic Project",
+      "description": "Built with open tools.",
+      "website": "javascript:PRIVATE_PROJECT_URL",
+      "details": ["A public project detail."]
+    },
+    {"unknown": "PRIVATE_UNKNOWN_PROJECT"}
+  ],
+  "skills": ["Rust", "SQL", {"secret": "PRIVATE_SKILL"}],
+  "other": {"name": "PRIVATE_UNKNOWN_NAME"}
+}
