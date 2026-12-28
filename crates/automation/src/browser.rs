@@ -2297,12 +2297,13 @@ mod tests {
         clear_snapshot_only_after_exit_is_confirmed, close_browser_and_confirm_exit,
         close_unguarded_target_with, completed_job_state, effective_fill_only, field_matches_key,
         form_submit_guard_script, is_blocked_submission_request, is_submit_endpoint,
-        live_browser_config, live_browser_config_with_executable, live_chromium_args,
-        offline_baseline_allowed_target_ids, offline_browser_config, offline_chromium_args,
-        offline_request_allowed, offline_startup_newtab_ids, offline_targets_to_deny,
-        request_allowed_for_job, sanitize_snapshot_html, transport_policy_script,
-        write_offline_preview_artifacts, OfflineSnapshot, PreviewField,
+        live_browser_config, live_chromium_args, offline_baseline_allowed_target_ids,
+        offline_chromium_args, offline_request_allowed, offline_startup_newtab_ids,
+        offline_targets_to_deny, request_allowed_for_job, sanitize_snapshot_html,
+        transport_policy_script, write_offline_preview_artifacts, OfflineSnapshot, PreviewField,
     };
+    #[cfg(target_os = "linux")]
+    use super::{live_browser_config_with_executable, offline_browser_config};
 
     #[test]
     fn offline_target_denylist_uses_recorded_baseline_ids() {
