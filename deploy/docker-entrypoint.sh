@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-mkdir -p /app/data /app/output/applications /app/output/applied /app/.browser_profile /app/.browser_profile_firefox
+mkdir -p /app/data /app/output/applications /app/output/applied /app/.browser_profile
 
 seed_file() {
     destination="$1"
