@@ -435,6 +435,24 @@ async fn files_serve_application_and_applied_roots_safely() {
     let mut state = AppState::new(Some(db));
     state.output_dir = output;
     let app = build_router(state);
+    // Authenticated files must never be shared-cacheable, whatever the extension.
+    for uri in [
+        "/files/applications/legacy-app/active.js",
+        "/files/applied/tracker.csv",
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .header("host", "localhost:8000")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let cache = response.headers().get("cache-control");
+        assert!(
+            cache.is_none_or(|v| !v.to_str().unwrap().contains("public")),
+            "{uri}: {cache:?}"
+        );
+    }
     for (uri, content_type, expected) in [
         (
             "/files/applications/legacy-app/resume.pdf",
@@ -878,7 +896,7 @@ async fn python_goldens_match_rust_responses() {
         "Company,Title,Status\nExample,Engineer,Applied\n",
     )
     .unwrap();
-    let mut state = AppState::new(Some(db));
+    let mut state = AppState::new(Some(db.clone()));
     state.output_dir = output;
     let app = build_router(state);
     let pending: Value =
@@ -904,7 +922,19 @@ async fn python_goldens_match_rust_responses() {
             .uri(path)
             .header("host", "localhost:8000")
             .header("origin", "http://localhost:8000");
-        let body = fixture.get("requestBody").filter(|v| !v.is_null());
+        let name = fixture["name"].as_str().unwrap();
+        let injected = (name == "post_api_applications_app_one_mark-done").then(|| {
+            let rev = job_applier_core::dashboard_index::read_app_revision_on_conn(
+                &get_connection(Some(&db)).unwrap(),
+                "app_one",
+            )
+            .unwrap()
+            .unwrap();
+            json!({"expected_revision": rev})
+        });
+        let body = injected
+            .as_ref()
+            .or_else(|| fixture.get("requestBody").filter(|v| !v.is_null()));
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
         }
@@ -916,7 +946,6 @@ async fn python_goldens_match_rust_responses() {
             .unwrap();
         let status = response.status().as_u16();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let name = fixture["name"].as_str().unwrap();
         if status != fixture["status"].as_u64().unwrap() as u16 {
             failures.push((
                 name.to_owned(),
@@ -940,7 +969,7 @@ async fn python_goldens_match_rust_responses() {
             continue;
         }
         if fixture["kind"] == "json" {
-            let actual: Value = match serde_json::from_slice(&bytes) {
+            let mut actual: Value = match serde_json::from_slice(&bytes) {
                 Ok(value) => value,
                 Err(error) => {
                     failures.push((
@@ -970,6 +999,22 @@ async fn python_goldens_match_rust_responses() {
                         name.to_owned(),
                         format!("duplicate intentional divergence {key}"),
                     ));
+                    continue;
+                }
+                if let Some(added_key) = divergence["added_integer_key"].as_str() {
+                    let items = actual
+                        .get_mut(path.trim_start_matches("$."))
+                        .and_then(Value::as_array_mut);
+                    for obj in items.into_iter().flatten().filter_map(Value::as_object_mut) {
+                        if obj.contains_key("id")
+                            && !obj
+                                .remove(added_key)
+                                .and_then(|v| v.as_i64())
+                                .is_some_and(|n| n >= 1)
+                        {
+                            failures.push((name.to_owned(), format!("{path}[*].{added_key}")));
+                        }
+                    }
                     continue;
                 }
                 match (
@@ -1062,10 +1107,21 @@ fn apply_sqlite_migration_divergence(
     actual: &mut Value,
     rule: &Value,
 ) -> Result<(), String> {
-    let migration = json!({
+    let mut declared_migrations = vec![json!({
         "version": rule["migration_version"],
         "name": rule["migration_name"]
-    });
+    })];
+    let extra_migrations = rule
+        .get("extra_migrations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for extra in &extra_migrations {
+        declared_migrations.push(json!({
+            "version": extra["version"],
+            "name": extra["name"]
+        }));
+    }
     let expected_migrations = expected["migrations"]
         .as_array()
         .ok_or("expected migration list missing")?;
@@ -1073,14 +1129,12 @@ fn apply_sqlite_migration_divergence(
         .as_array()
         .cloned()
         .ok_or("actual migration list missing")?;
-    if actual_migrations.len() != expected_migrations.len() + 1
-        || actual_migrations.last() != Some(&migration)
-    {
-        return Err("migration metadata is not the declared single migration".into());
+    if actual_migrations.len() != expected_migrations.len() + declared_migrations.len() {
+        return Err("migration metadata count does not match declared migrations".into());
     }
-    actual_migrations.pop();
-    if actual_migrations != *expected_migrations {
-        return Err("preexisting migration metadata changed".into());
+    let tail = actual_migrations.split_off(expected_migrations.len());
+    if tail != declared_migrations || actual_migrations != *expected_migrations {
+        return Err("migration metadata does not match declared migrations".into());
     }
 
     let added_table = rule["added_table"]
@@ -1097,6 +1151,32 @@ fn apply_sqlite_migration_divergence(
         return Err("migration table SQL differs from the declared structure".into());
     }
     actual_sqlite_schema.remove(table_position);
+
+    let mut extra_table_names = Vec::new();
+    for extra in &extra_migrations {
+        for (kind, field) in [
+            ("table", "added_tables"),
+            ("index", "added_indexes"),
+            ("trigger", "added_triggers"),
+        ] {
+            for item in extra
+                .get(field)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let name = item.as_str().ok_or("declared extra schema name invalid")?;
+                let pos = actual_sqlite_schema
+                    .iter()
+                    .position(|entry| entry["type"] == kind && entry["name"] == name)
+                    .ok_or_else(|| format!("declared extra {kind} {name} missing"))?;
+                actual_sqlite_schema.remove(pos);
+                if kind == "table" {
+                    extra_table_names.push(name.to_owned());
+                }
+            }
+        }
+    }
 
     let runtime_schema = actual_sqlite_schema
         .iter_mut()
@@ -1185,13 +1265,24 @@ fn apply_sqlite_migration_divergence(
         .ok_or("actual table counts missing")?
         .remove(added_table);
 
+    for table in &extra_table_names {
+        actual["table_info"]
+            .as_object_mut()
+            .ok_or("actual table_info missing")?
+            .remove(table);
+        actual["table_row_counts"]
+            .as_object_mut()
+            .ok_or("actual table counts missing")?
+            .remove(table);
+    }
+
     let expected_migration_count = expected["table_row_counts"]["schema_migrations"]
         .as_i64()
         .ok_or("expected migration count missing")?;
     if actual["table_row_counts"]["schema_migrations"].as_i64()
-        != Some(expected_migration_count + 1)
+        != Some(expected_migration_count + declared_migrations.len() as i64)
     {
-        return Err("schema_migrations row count differs by more than this migration".into());
+        return Err("schema_migrations row count differs by more than declared migrations".into());
     }
     actual["table_row_counts"]["schema_migrations"] = json!(expected_migration_count);
     actual["migrations"] = json!(expected_migrations);
@@ -1256,11 +1347,13 @@ fn zip_diff(
                         "manifest schema version differs without a declared migration".into(),
                     );
                 };
-                if actual_version != expected_version + 1
-                    || rule["migration_version"].as_i64() != Some(actual_version)
-                {
+                let declared_latest = rule
+                    .get("latest_migration_version")
+                    .and_then(Value::as_i64)
+                    .or_else(|| rule["migration_version"].as_i64());
+                if declared_latest != Some(actual_version) || actual_version <= expected_version {
                     return Some(
-                        "manifest schema version is not the declared next migration".into(),
+                        "manifest schema version is not the declared latest migration".into(),
                     );
                 }
                 actual_json["schema_version"] = json!(expected_version);
