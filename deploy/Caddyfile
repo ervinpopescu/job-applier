@@ -4,6 +4,8 @@
 }
 
 :80 {
+	encode zstd gzip
+
 	# Enforced policy for the same-origin dashboard, noVNC modules, API/SSE,
 	# and the authenticated viewer WebSocket.
 	header Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' wss://jobs.archnet.lol wss://aslan.archnet.lol; frame-src 'self'; worker-src 'self' blob:; form-action 'self'; frame-ancestors 'self'"

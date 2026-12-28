@@ -106,11 +106,12 @@ async fn application_notification_and_takeover_routes_work_together() {
         "A short test letter"
     );
 
+    let rev = listed["items"][0]["state_revision"].as_i64().unwrap();
     let (status, marked) = call(
         &app,
         "POST",
         "/api/applications/route-app/mark-done",
-        Value::Null,
+        json!({"expected_revision": rev}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
