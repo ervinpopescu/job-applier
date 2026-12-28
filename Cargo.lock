@@ -1847,7 +1847,9 @@ dependencies = [
  "job-applier-resume",
  "job-applier-scrapers",
  "job-applier-web",
+ "printpdf",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
 ]
@@ -1906,6 +1908,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
