@@ -717,68 +717,22 @@ fn write_offline_preview_artifacts(
     Ok(())
 }
 
-fn proposal_value(
-    key: &str,
-    profile: &Value,
-    cover_letter: &str,
-    cv_path: Option<&Path>,
-) -> Option<String> {
-    match key {
-        "cover_letter" => Some(cover_letter.to_owned()).filter(|value| !value.is_empty()),
-        "full_name" => {
-            let first = profile.get("first_name")?.as_str().unwrap_or_default();
-            let last = profile.get("last_name")?.as_str().unwrap_or_default();
-            Some(format!("{first} {last}").trim().to_owned()).filter(|value| !value.is_empty())
-        }
-        "cv" => cv_path
-            .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned()),
-        _ => profile.get(key).and_then(Value::as_str).map(str::to_owned),
-    }
-}
-
-fn field_matches_key(field: &PreviewField, key: &str) -> bool {
-    let haystack = format!("{} {}", field.name, field.label)
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
-    let aliases: &[&str] = match key {
-        "first_name" => &["firstname", "givenname"],
-        "last_name" => &["lastname", "familyname", "surname"],
-        "full_name" => &["fullname", "name"],
-        "email" => &["email"],
-        "phone" => &["phone", "mobile"],
-        "linkedin" => &["linkedin"],
-        "github" => &["github"],
-        "cover_letter" => &["coverletter", "comments"],
-        _ => &[],
-    };
-    aliases.iter().any(|needle| haystack.contains(needle))
-}
-
 fn build_preview_report(
     job_url: &str,
-    profile: &Value,
-    cover_letter: &str,
-    cv_path: Option<&Path>,
     snapshot: &OfflineSnapshot,
     fill: &crate::adapters::AdapterFillReport,
 ) -> Result<Value> {
+    let written: HashMap<usize, &str> = fill
+        .written_fields
+        .iter()
+        .map(|(idx, val)| (*idx, val.as_str()))
+        .collect();
     let fields = snapshot
         .fields
         .iter()
-        .map(|field| {
-            let matched_key = fill
-                .filled_fields
-                .iter()
-                .find(|key| field_matches_key(field, key));
-            let cv_proposal = field.field_type == "file" && fill.uploaded_cv;
-            let proposal = if cv_proposal {
-                proposal_value("cv", profile, cover_letter, cv_path)
-            } else {
-                matched_key.and_then(|key| proposal_value(key, profile, cover_letter, cv_path))
-            };
+        .enumerate()
+        .map(|(idx, field)| {
+            let proposal = written.get(&idx).map(|val| (*val).to_owned());
             PreviewFieldProposal {
                 name: &field.name,
                 label: &field.label,
@@ -1466,14 +1420,7 @@ async fn fill_offline_preview(
     session.check_targets().await?;
     let screenshot = capture_preview_screenshot(&session.page).await?;
     session.check_targets().await?;
-    let report = build_preview_report(
-        input.job_url,
-        input.profile,
-        input.cover_letter,
-        input.cv_path,
-        snapshot,
-        &fill,
-    )?;
+    let report = build_preview_report(input.job_url, snapshot, &fill)?;
     session.check_targets().await?;
     Ok((fill, report, screenshot))
 }
@@ -2295,13 +2242,13 @@ mod tests {
     use super::{
         autonomous_submission_enabled, build_preview_report,
         clear_snapshot_only_after_exit_is_confirmed, close_browser_and_confirm_exit,
-        close_unguarded_target_with, completed_job_state, effective_fill_only, field_matches_key,
+        close_unguarded_target_with, completed_job_state, effective_fill_only,
         form_submit_guard_script, is_blocked_submission_request, is_submit_endpoint,
         live_browser_config, live_browser_config_with_executable, live_chromium_args,
         offline_baseline_allowed_target_ids, offline_browser_config, offline_chromium_args,
         offline_request_allowed, offline_startup_newtab_ids, offline_targets_to_deny,
         request_allowed_for_job, sanitize_snapshot_html, transport_policy_script,
-        write_offline_preview_artifacts, OfflineSnapshot, PreviewField,
+        write_offline_preview_artifacts,
     };
 
     #[test]
@@ -2959,61 +2906,121 @@ mod tests {
         }
     }
 
-    #[test]
-    fn structured_preview_reports_proposals_confidence_and_unanswered_required_fields() {
-        let profile = serde_json::json!({"email": "candidate@example.test"});
-        let snapshot = OfflineSnapshot {
-            html: String::new(),
-            fields: vec![
-                PreviewField {
-                    label: "Email address".into(),
-                    name: "email".into(),
-                    field_type: "email".into(),
-                    required: true,
-                },
-                PreviewField {
-                    label: "Work authorization".into(),
-                    name: "work_auth".into(),
-                    field_type: "select-one".into(),
-                    required: true,
-                },
-                PreviewField {
-                    label: "Resume".into(),
-                    name: "resume".into(),
-                    field_type: "file".into(),
-                    required: false,
-                },
-            ],
-        };
-        let fill = crate::adapters::AdapterFillReport {
-            adapter: "generic".into(),
-            filled_fields: vec!["email".into()],
-            uploaded_cv: true,
-            submitted: false,
-            confirmation_text: None,
-        };
-        let report = build_preview_report(
-            "https://careers.example.test/jobs/1",
-            &profile,
-            "",
-            Some(std::path::Path::new("/tmp/CV.pdf")),
-            &snapshot,
-            &fill,
-        )
-        .unwrap();
-        assert_eq!(
-            report["fields"][0]["proposed_value"],
-            "candidate@example.test"
-        );
-        assert_eq!(report["fields"][0]["matched_confidence"], "high");
-        assert_eq!(
-            report["fields"][1]["proposed_value"],
-            serde_json::Value::Null
-        );
-        assert_eq!(report["fields"][2]["proposed_value"], "CV.pdf");
-        assert_eq!(report["unanswered_questions"][0]["name"], "work_auth");
-        assert!(!field_matches_key(&snapshot.fields[1], "email"));
-        assert_eq!(report["submitted"], false);
+    #[tokio::test]
+    async fn adapters_fill_profile_links_from_example_profile() {
+        let mut profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../../data/candidate_profile.example.json"))
+                .unwrap();
+        profile["first_name"] = serde_json::json!("Ada");
+        profile["last_name"] = serde_json::json!("Lovelace");
+        profile["email"] = serde_json::json!("ada@example.test");
+        profile["phone"] = serde_json::json!("+1-555-0100");
+        profile["linkedin_url"] = serde_json::json!("https://linkedin.example.test/in/ada");
+        profile["github_url"] = serde_json::json!("https://github.example.test/ada");
+
+        let li = "https://linkedin.example.test/in/ada";
+        let gh = "https://github.example.test/ada";
+        let cv_dir = tempfile::tempdir().unwrap();
+        let cv_path = cv_dir.path().join("CV.pdf");
+        std::fs::write(&cv_path, b"%PDF-1.4\n%%EOF\n").unwrap();
+        let cases = [
+            (
+                "https://boards.greenhouse.io/acme/jobs/1",
+                r#"<form><input id="first_name"><input id="last_name"><input id="email" type="email"><input id="phone" type="tel"><input name="website" autocomplete="url"><span id="ref_li_lbl">Referrer's LinkedIn</span><input name="linkedin" aria-labelledby="ref_li_lbl"><span id="my_li_lbl">Your LinkedIn</span><input name="q_li" aria-labelledby="my_li_lbl"><label for="gh">GitHub</label><input id="gh"><input type="file" name="photo"><input type="file" name="resume"><input type="checkbox" name="consent"><select name="source"><option value="board">Board</option></select></form>"#,
+                vec![
+                    ("website", None),
+                    ("linkedin", None),
+                    ("q_li", Some(li)),
+                    ("gh", Some(gh)),
+                    ("photo", None),
+                    ("resume", Some("CV.pdf")),
+                    ("consent", None),
+                    ("source", None),
+                ],
+            ),
+            (
+                "https://jobs.lever.co/acme/1",
+                r#"<form><input name="name"><input name="email"><input name="phone"><span id="lev_ref">Referrer's LinkedIn</span><input name="urls[LinkedIn]" aria-labelledby="lev_ref"><input name="urls[GitHub]"></form>"#,
+                vec![("urls[LinkedIn]", None), ("urls[GitHub]", Some(gh))],
+            ),
+            (
+                "https://jobs.ashbyhq.com/acme/1",
+                r#"<form><input placeholder="Name"><input type="email"><input type="tel"><label for="li_c">LinkedIn</label><input id="li_c" name="li" aria-label="Referrer's LinkedIn"><input name="gh1" placeholder="GitHub"><input name="gh2" placeholder="GitHub profile"><input type="file" name="resume1" aria-label="Resume"><input type="file" name="resume2" aria-label="CV"></form>"#,
+                vec![
+                    ("li", None),
+                    ("gh1", None),
+                    ("gh2", None),
+                    ("resume1", None),
+                    ("resume2", None),
+                ],
+            ),
+            (
+                "https://careers.example.test/jobs/1",
+                r#"<form><input name="first"><input name="last"><input name="email" type="email"><input name="phone" type="tel"><span id="gen_li">Your LinkedIn</span><input name="linkedin" aria-labelledby="gen_li"><label for="gen_gh_c">GitHub</label><span id="gen_gh_r">Referrer's GitHub</span><input id="gen_gh_c" name="github" aria-labelledby="gen_gh_r"></form>"#,
+                vec![("linkedin", Some(li)), ("github", None)],
+            ),
+        ];
+
+        for (job_url, form_html, expected_dom) in cases {
+            let adapter = super::select_adapter(job_url);
+            let snapshot = super::sanitize_snapshot_html(&format!(
+                "<!DOCTYPE html><html><body>{form_html}</body></html>"
+            ))
+            .unwrap();
+            let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+                .await
+                .unwrap();
+            let guard = || Ok(true);
+            let safety = super::FillSafety {
+                expected_url: job_url,
+                mutation_guard: &guard,
+                offline_preview: true,
+                context: super::CandidateDataContext::OfflinePreview,
+                execution_context_id: Some(session.execution_context_id),
+                recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+            };
+            let fill = adapter
+                .fill_form(&session.page, &safety, &profile, Some(&cv_path), "", false)
+                .await
+                .unwrap();
+            let dom_files: Vec<Option<String>> = {
+                let mut params = chromiumoxide::cdp::js_protocol::runtime::EvaluateParams::new(
+                    "Array.from(document.querySelectorAll('input,textarea,select,[contenteditable=\"true\"]')).map(el => el.files && el.files[0] ? el.files[0].name : null)",
+                );
+                params.context_id = Some(session.execution_context_id);
+                params.return_by_value = Some(true);
+                params.allow_unsafe_eval_blocked_by_csp = Some(true);
+                let eval = session.page.execute(params).await.unwrap();
+                serde_json::from_value(eval.result.result.value.unwrap()).unwrap()
+            };
+            let report = build_preview_report(job_url, &snapshot, &fill).unwrap();
+            session.close().await.unwrap();
+
+            for (field_name, expected_val) in expected_dom {
+                let idx = snapshot
+                    .fields
+                    .iter()
+                    .position(|f| f.name == field_name)
+                    .unwrap_or_else(|| panic!("{}: field '{field_name}' missing", adapter.name()));
+                if snapshot.fields[idx].field_type == "file" {
+                    assert_eq!(
+                        dom_files[idx].as_deref(),
+                        expected_val,
+                        "{}: file input '{field_name}' attachment mismatch",
+                        adapter.name()
+                    );
+                }
+                let expected_json = expected_val
+                    .map(|v| serde_json::Value::String(v.to_string()))
+                    .unwrap_or(serde_json::Value::Null);
+                assert_eq!(
+                    report["fields"][idx]["proposed_value"],
+                    expected_json,
+                    "{}: preview report mismatch for '{field_name}'",
+                    adapter.name()
+                );
+            }
+        }
     }
 
     #[tokio::test]

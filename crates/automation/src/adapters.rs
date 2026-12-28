@@ -12,6 +12,8 @@ use std::path::Path;
 pub struct AdapterFillReport {
     pub adapter: String,
     pub filled_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written_fields: Vec<(usize, String)>,
     pub uploaded_cv: bool,
     pub submitted: bool,
     pub confirmation_text: Option<String>,
@@ -248,18 +250,63 @@ pub fn select_adapter(url: &str) -> Box<dyn AtsAdapter> {
     }
 }
 
+const LABEL_MATCH_JS: &str = "const norm = (s, extra) => (s || '').toLowerCase().replace(/[^a-z0-9\\s]+/g, ' ').replace(extra, ' ').replace(/\\s+/g, ' ').trim();
+const matchesTarget = (el, extra, allowed) => {
+    const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => document.getElementById(id)?.textContent || '').join(' ');
+    const labels = el.labels ? Array.from(el.labels).map(l => l.textContent || '') : [];
+    const explicit = [labelledBy, el.getAttribute('aria-label') || '', ...labels].filter(s => s.trim() !== '');
+    if (explicit.length > 0) return explicit.every(s => allowed.includes(norm(s, extra)));
+    return [el.getAttribute('name'), el.getAttribute('id'), el.getAttribute('placeholder')].some(s => allowed.includes(norm(s, extra)));
+};";
+
 async fn upload_cv(
     page: &Page,
     cv_path: Option<&Path>,
     safety: &FillSafety<'_>,
     adapter: &str,
+    written: &mut Vec<(usize, String)>,
 ) -> Result<bool> {
     ensure_destination(page, safety, adapter).await?;
     ensure_mutation_allowed(safety.mutation_guard)?;
     let Some(path) = cv_path.filter(|path| path.is_file()) else {
         return Ok(false);
     };
-    let Ok(input) = page.find_element("input[type='file']").await else {
+    let execution_context_id = safety
+        .execution_context_id
+        .context("offline fill requires its trusted isolated execution world")?;
+    let mut params = EvaluateParams::new(format!(
+        "(()=>{{
+            {LABEL_MATCH_JS}
+            const extra = /\\b(your|upload|attach|file|pdf|doc|docx)\\b/g;
+            const allowed = ['resume', 'cv', 'resume cv', 'cv resume'];
+            const files = Array.from(document.querySelectorAll(\"input[type='file']\"));
+            const matches = files.filter(el => !el.disabled && !el.readOnly && matchesTarget(el, extra, allowed));
+            if (matches.length !== 1) return null;
+            const el = matches[0];
+            return [files.indexOf(el), Array.from(document.querySelectorAll('input,textarea,select,[contenteditable=\"true\"]')).indexOf(el)];
+        }})()"
+    ));
+    params.context_id = Some(execution_context_id);
+    params.return_by_value = Some(true);
+    params.allow_unsafe_eval_blocked_by_csp = Some(true);
+    let eval = page.execute(params).await?;
+    anyhow::ensure!(
+        eval.result.exception_details.is_none(),
+        "trusted resume input lookup failed in its isolated world"
+    );
+    let Some(pair) = eval
+        .result
+        .result
+        .value
+        .and_then(|v| serde_json::from_value::<(usize, usize)>(v).ok())
+    else {
+        return Ok(false);
+    };
+    let (file_pos, snapshot_idx) = pair;
+    let Ok(inputs) = page.find_elements("input[type='file']").await else {
+        return Ok(false);
+    };
+    let Some(input) = inputs.into_iter().nth(file_pos) else {
         return Ok(false);
     };
     ensure_destination(page, safety, adapter).await?;
@@ -284,53 +331,78 @@ async fn upload_cv(
     })
     .await??;
     ensure_destination(page, safety, adapter).await?;
+    if uploaded {
+        if let Some(name) = path.file_name() {
+            written.push((snapshot_idx, name.to_string_lossy().into_owned()));
+        }
+    }
     Ok(uploaded)
 }
 
 async fn fill_selector(
     page: &Page,
     selector: &str,
+    exact_link: Option<&str>,
     value: &str,
     safety: &FillSafety<'_>,
     adapter: &str,
-) -> Result<bool> {
+) -> Result<Option<usize>> {
     ensure_destination(page, safety, adapter).await?;
     ensure_mutation_allowed(safety.mutation_guard)?;
     if value.trim().is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let selector = serde_json::to_string(selector).expect("string serialization cannot fail");
+    let exact_link =
+        serde_json::to_string(&exact_link).expect("option string serialization cannot fail");
     let value = serde_json::to_string(value).expect("string serialization cannot fail");
     let expression = format!(
         "(()=>{{
-            const element = document.querySelector({selector});
-            if (!element) return false;
+            const skipTypes = ['button', 'submit', 'image', 'reset', 'hidden', 'file', 'checkbox', 'radio'];
+            const isEditable = (el) => {{
+                if (!el || el.disabled || el.readOnly) return false;
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'input') return !skipTypes.includes(el.type.toLowerCase());
+                return tag === 'textarea' || tag === 'select' || el.isContentEditable;
+            }};
+            {LABEL_MATCH_JS}
+            const target = {exact_link};
+            let element = null;
+            if (target) {{
+                const extra = /\\b(your|profile|urls?|link)\\b/g;
+                const matches = Array.from(document.querySelectorAll('input, textarea')).filter(el =>
+                    isEditable(el) && matchesTarget(el, extra, [target])
+                );
+                if (matches.length !== 1) return null;
+                element = matches[0];
+            }} else {{
+                element = Array.from(document.querySelectorAll({selector})).find(isEditable) || null;
+            }}
+            if (!element) return null;
             const value = {value};
             const tag = element.tagName.toLowerCase();
-            if (element.disabled || element.readOnly) return false;
             if (tag === 'input') {{
-                if (['button', 'submit', 'image', 'reset', 'hidden', 'file', 'checkbox', 'radio'].includes(element.type.toLowerCase())) return false;
                 Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value);
             }} else if (tag === 'textarea') {{
                 Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(element, value);
             }} else if (tag === 'select') {{
-                if (!Array.from(element.options).some(option => option.value === value)) return false;
+                if (!Array.from(element.options).some(option => option.value === value)) return null;
                 Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(element, value);
             }} else if (element.isContentEditable) {{
                 element.textContent = value;
             }} else {{
-                return false;
+                return null;
             }}
             element.dispatchEvent(new Event('input', {{ bubbles: true }}));
             element.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            return true;
+            return Array.from(document.querySelectorAll('input,textarea,select,[contenteditable=\"true\"]')).indexOf(element);
         }})()"
     );
     let current_url = page
         .url()
         .await?
         .context("browser returned no current URL")?;
-    let filled = run_at_allowed_destination(safety, adapter, &current_url, || async {
+    let index = run_at_allowed_destination(safety, adapter, &current_url, || async {
         candidate_mutation(safety, CandidateMutationKind::Fill, || async {
             let execution_context_id = safety
                 .execution_context_id
@@ -348,14 +420,14 @@ async fn fill_selector(
                 .result
                 .result
                 .value
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false))
+                .and_then(|value| value.as_u64())
+                .map(|i| i as usize))
         })
         .await
     })
     .await??;
     ensure_destination(page, safety, adapter).await?;
-    Ok(filled)
+    Ok(index)
 }
 
 #[derive(Debug, Deserialize)]
@@ -425,6 +497,20 @@ async fn click_choice(page: &Page, question_selector: &str, target_selector: &st
     .await
 }
 
+pub(crate) fn profile_field_value<'a>(profile: &'a Value, field_key: &str) -> Option<&'a str> {
+    let keys: &[&str] = match field_key {
+        "linkedin" => &["linkedin_url", "linkedin"],
+        "github" => &["github_url", "github"],
+        other => &[other],
+    };
+    keys.iter().find_map(|key| {
+        profile
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+    })
+}
+
 async fn fill_semantic_fields(
     page: &Page,
     safety: &FillSafety<'_>,
@@ -432,22 +518,22 @@ async fn fill_semantic_fields(
     profile: &Value,
     cover_letter: &str,
     selectors: &[(&str, &str)],
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<(usize, String)>)> {
     let mut filled = Vec::new();
+    let mut written = Vec::new();
     for &(field_key, sel) in selectors {
         let val = if field_key == "cover_letter" {
             cover_letter
         } else {
-            profile
-                .get(field_key)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
+            profile_field_value(profile, field_key).unwrap_or("")
         };
-        if fill_selector(page, sel, val, safety, adapter).await? {
+        let exact_link = matches!(field_key, "linkedin" | "github").then_some(field_key);
+        if let Some(index) = fill_selector(page, sel, exact_link, val, safety, adapter).await? {
             filled.push(field_key.to_string());
+            written.push((index, val.to_string()));
         }
     }
-    Ok(filled)
+    Ok((filled, written))
 }
 
 pub struct GreenhouseAdapter;
@@ -470,7 +556,7 @@ impl AtsAdapter for GreenhouseAdapter {
         cover_letter: &str,
         _submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        let (filled, mut written) = fill_semantic_fields(
             page,
             safety,
             self.name(),
@@ -481,18 +567,17 @@ impl AtsAdapter for GreenhouseAdapter {
                 ("last_name", "#last_name, input[name*='last_name']"),
                 ("email", "#email, input[type='email']"),
                 ("phone", "#phone, input[type='tel']"),
-                (
-                    "linkedin",
-                    "input[autocomplete='url'], input[name*='linkedin']",
-                ),
+                ("linkedin", ""),
+                ("github", ""),
                 ("cover_letter", "textarea[name*='cover']"),
             ],
         )
         .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv = upload_cv(page, cv_path, safety, self.name(), &mut written).await?;
         Ok(AdapterFillReport {
             adapter: self.name().into(),
             filled_fields: filled,
+            written_fields: written,
             uploaded_cv,
             submitted: false,
             confirmation_text: None,
@@ -528,7 +613,7 @@ impl AtsAdapter for LeverAdapter {
                 obj.insert("full_name".into(), Value::String(full));
             }
         }
-        let filled = fill_semantic_fields(
+        let (filled, mut written) = fill_semantic_fields(
             page,
             safety,
             self.name(),
@@ -544,10 +629,11 @@ impl AtsAdapter for LeverAdapter {
             ],
         )
         .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv = upload_cv(page, cv_path, safety, self.name(), &mut written).await?;
         Ok(AdapterFillReport {
             adapter: self.name().into(),
             filled_fields: filled,
+            written_fields: written,
             uploaded_cv,
             submitted: false,
             confirmation_text: None,
@@ -570,7 +656,7 @@ impl AtsAdapter for AshbyAdapter {
         cover_letter: &str,
         submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        let (filled, mut written) = fill_semantic_fields(
             page,
             safety,
             self.name(),
@@ -583,16 +669,18 @@ impl AtsAdapter for AshbyAdapter {
                 ),
                 ("email", "input[type='email']"),
                 ("phone", "input[type='tel']"),
-                ("linkedin", "input[placeholder*='LinkedIn']"),
+                ("linkedin", ""),
+                ("github", ""),
                 ("cover_letter", "textarea"),
             ],
         )
         .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv = upload_cv(page, cv_path, safety, self.name(), &mut written).await?;
         let _ = submit;
         Ok(AdapterFillReport {
             adapter: self.name().into(),
             filled_fields: filled,
+            written_fields: written,
             uploaded_cv,
             submitted: false,
             confirmation_text: None,
@@ -615,7 +703,7 @@ impl AtsAdapter for GenericAdapter {
         cover_letter: &str,
         _submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        let (filled, mut written) = fill_semantic_fields(
             page,
             safety,
             self.name(),
@@ -626,7 +714,8 @@ impl AtsAdapter for GenericAdapter {
                 ("last_name", "input[name*='last'], input[id*='last']"),
                 ("email", "input[type='email'], input[name*='email']"),
                 ("phone", "input[type='tel'], input[name*='phone']"),
-                ("linkedin", "input[name*='linkedin']"),
+                ("linkedin", ""),
+                ("github", ""),
                 (
                     "cover_letter",
                     "textarea[name*='cover'], textarea[id*='cover']",
@@ -634,10 +723,11 @@ impl AtsAdapter for GenericAdapter {
             ],
         )
         .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv = upload_cv(page, cv_path, safety, self.name(), &mut written).await?;
         Ok(AdapterFillReport {
             adapter: self.name().into(),
             filled_fields: filled,
+            written_fields: written,
             uploaded_cv,
             submitted: false,
             confirmation_text: None,
@@ -951,6 +1041,57 @@ mod tests {
             assert!(click_target_allowed(&target, true, true));
             assert!(!click_target_allowed(&target, false, true));
         }
+    }
+
+    #[test]
+    fn profile_field_value_prefers_canonical_link_keys_and_preserves_non_empty_fallback() {
+        let canonical = serde_json::json!({
+            "linkedin_url": "https://linkedin.example.test/in/canonical",
+            "github_url": "https://github.example.test/canonical",
+        });
+        assert_eq!(
+            profile_field_value(&canonical, "linkedin"),
+            Some("https://linkedin.example.test/in/canonical")
+        );
+        assert_eq!(
+            profile_field_value(&canonical, "github"),
+            Some("https://github.example.test/canonical")
+        );
+
+        let both = serde_json::json!({
+            "linkedin_url": "https://linkedin.example.test/in/new",
+            "linkedin": "https://linkedin.example.test/in/old",
+            "github_url": "   ",
+            "github": "https://github.example.test/legacy",
+        });
+        assert_eq!(
+            profile_field_value(&both, "linkedin"),
+            Some("https://linkedin.example.test/in/new")
+        );
+        assert_eq!(
+            profile_field_value(&both, "github"),
+            Some("https://github.example.test/legacy")
+        );
+
+        let empty_canonical_keeps_legacy = serde_json::json!({
+            "linkedin_url": "",
+            "linkedin": "https://linkedin.example.test/in/legacy",
+            "github_url": "https://github.example.test/new",
+            "github": "",
+        });
+        assert_eq!(
+            profile_field_value(&empty_canonical_keeps_legacy, "linkedin"),
+            Some("https://linkedin.example.test/in/legacy")
+        );
+        assert_eq!(
+            profile_field_value(&empty_canonical_keeps_legacy, "github"),
+            Some("https://github.example.test/new")
+        );
+
+        let empty = serde_json::json!({ "linkedin_url": "", "linkedin": "  ", "email": "" });
+        assert_eq!(profile_field_value(&empty, "linkedin"), None);
+        assert_eq!(profile_field_value(&empty, "github"), None);
+        assert_eq!(profile_field_value(&empty, "email"), None);
     }
 
     #[test]
