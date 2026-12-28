@@ -20,6 +20,7 @@ export interface ApplicationItem {
   attempt_status?: string | null;
   error_message?: string | null;
   folder_name?: string;
+  state_revision?: number;
 }
 
 export interface AppFilterCounts {
@@ -150,6 +151,7 @@ export interface ApplicationDetail {
 }
 
 export interface TrackerRecord {
+  id?: string;
   timestamp: string;
   company: string;
   title: string;
@@ -161,6 +163,7 @@ export interface TrackerRecord {
   proof_path?: string;
   notes?: string;
   folder_name?: string;
+  state_revision?: number;
 }
 
 export interface TrackerStats {

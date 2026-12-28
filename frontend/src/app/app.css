@@ -1,3 +1,8 @@
+.application-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 260px;
+}
+
 .vnc-target,
 .vnc-target > div {
   width: 100%;

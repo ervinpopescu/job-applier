@@ -1,6 +1,7 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import type { Observable } from 'rxjs';
+import { map } from 'rxjs/operators';
 import type {
   AppFilterCounts,
   ApplicationDetail,
@@ -93,6 +94,7 @@ export class ApiService {
     total: number;
     scope?: string;
     counts?: AppFilterCounts;
+    version?: string;
   }> {
     let url = `/api/applications?limit=${limit}&offset=${offset}`;
     if (filter) {
@@ -101,12 +103,20 @@ export class ApiService {
       url += `&queue_only=${queueOnly}`;
     }
     if (search) url += `&search=${encodeURIComponent(search)}`;
-    return this.http.get<{
-      items: ApplicationItem[];
-      total: number;
-      scope?: string;
-      counts?: AppFilterCounts;
-    }>(this.resolveUrl(url));
+    return this.http
+      .get<{
+        items: ApplicationItem[];
+        total: number;
+        scope?: string;
+        counts?: AppFilterCounts;
+      }>(this.resolveUrl(url), { observe: 'response' })
+      .pipe(
+        map((res) => {
+          const body = res.body ?? { items: [], total: 0 };
+          const version = res.headers.get('x-dataset-version') ?? undefined;
+          return version !== undefined ? { ...body, version } : body;
+        }),
+      );
   }
 
   getTrackerExportCsvUrl(): string {
@@ -167,10 +177,25 @@ export class ApiService {
     });
   }
 
-  markDone(appId: string): Observable<Record<string, unknown>> {
+  markDone(
+    appId: string,
+    expected?: {
+      expected_status?: string;
+      expected_job_state?: string;
+      expected_revision?: number;
+    },
+  ): Observable<Record<string, unknown>> {
+    const body: Record<string, string | number> = {};
+    if (expected?.expected_status) body['expected_status'] = expected.expected_status;
+    if (expected?.expected_job_state !== undefined) {
+      body['expected_job_state'] = expected.expected_job_state;
+    }
+    if (expected?.expected_revision !== undefined) {
+      body['expected_revision'] = expected.expected_revision;
+    }
     return this.http.post<Record<string, unknown>>(
       this.resolveUrl(`/api/applications/${encodeURIComponent(appId)}/mark-done`),
-      {},
+      body,
     );
   }
 
@@ -233,10 +258,24 @@ export class ApiService {
     );
   }
 
-  getTracker(status = '', limit = 150): Observable<{ records: TrackerRecord[]; total: number }> {
-    let url = `/api/tracker?limit=${limit}`;
+  getTracker(
+    status = '',
+    limit = 150,
+    offset = 0,
+  ): Observable<{ records: TrackerRecord[]; total: number; version?: string }> {
+    let url = `/api/tracker?limit=${limit}&offset=${offset}`;
     if (status) url += `&status=${encodeURIComponent(status)}`;
-    return this.http.get<{ records: TrackerRecord[]; total: number }>(this.resolveUrl(url));
+    return this.http
+      .get<{ records: TrackerRecord[]; total: number }>(this.resolveUrl(url), {
+        observe: 'response',
+      })
+      .pipe(
+        map((res) => {
+          const body = res.body ?? { records: [], total: 0 };
+          const version = res.headers.get('x-dataset-version') ?? undefined;
+          return version !== undefined ? { ...body, version } : body;
+        }),
+      );
   }
 
   updateTrackerStatus(
@@ -251,17 +290,30 @@ export class ApiService {
     });
   }
 
-  requeue(jobUrl: string, folderName = ''): Observable<Record<string, unknown>> {
+  requeue(
+    jobUrl: string,
+    folderName = '',
+    expectedStatus?: string,
+    expectedRevision?: number,
+  ): Observable<Record<string, unknown>> {
     return this.http.post<Record<string, unknown>>(this.resolveUrl('/api/tracker/requeue'), {
       job_url: jobUrl,
       folder_name: folderName,
+      ...(expectedStatus ? { expected_status: expectedStatus } : {}),
+      ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
     });
   }
 
   batchRequeue(payload: {
-    items?: { job_url: string; folder_name: string }[];
+    items?: {
+      job_url: string;
+      folder_name: string;
+      expected_status?: string;
+      expected_revision?: number;
+    }[];
     requeue_all?: boolean;
     status_filter?: string;
+    exclude_dismissed?: boolean;
   }): Observable<Record<string, unknown>> {
     return this.http.post<Record<string, unknown>>(
       this.resolveUrl('/api/tracker/batch-requeue'),
