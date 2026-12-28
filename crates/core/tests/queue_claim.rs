@@ -99,3 +99,26 @@ fn claim_compares_expiry_against_utc_time() {
     assert_eq!(reclaimed.id, original.id);
     assert_eq!(reclaimed.lease_owner.as_deref(), Some("second-worker"));
 }
+
+#[test]
+fn jobs_of_the_same_second_are_claimed_in_queue_order() {
+    let temp = tempdir().unwrap();
+    let db_path = temp.path().join("fifo.db");
+    let first = create_job(&db_path, "first", "pending");
+    create_job(&db_path, "second", "pending");
+    create_job(&db_path, "third", "pending");
+    let conn = get_connection(Some(&db_path)).unwrap();
+    // Same creation second; the first job has a different update time, as after
+    // a released claim.
+    conn.execute(
+        "UPDATE automation_jobs SET created_at = '2026-01-01 00:00:00',
+             updated_at = CASE id WHEN ?1 THEN '2026-01-01' ELSE '2026-01-02' END",
+        [&first],
+    )
+    .unwrap();
+    drop(conn);
+    let claimed = claim_next_job("worker", 60, Some(&db_path))
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, first);
+}
