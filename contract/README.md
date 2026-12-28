@@ -12,23 +12,18 @@ The mark-done capture requires that URL to update the existing row rather than
 create a second record; the export golden includes the seeded file. Two stable
 notification rows cover unread filtering and the `after` cursor.
 
-To refresh from a Python `main` checkout without changing the primary checkout,
-create a detached worktree and an external virtual environment, then run the
-capture script from this Rust checkout:
+To refresh from the historical Python revision `c2b9b7c` (the last commit containing both `src/job_applier/` and `contract/capture_python.py`), check it out in a detached worktree, run its capture script into `contract/`, and verify parity against Rust (ensure `frontend/dist` is absent before running `contract_parity`):
 
 ```sh
-git -C /home/ervin/prjs/job-applier worktree add --detach /tmp/ja-main main
-uv venv /tmp/ja-main-venv
-uv pip install -e /tmp/ja-main httpx --python /tmp/ja-main-venv/bin/python
-/tmp/ja-main-venv/bin/python contract/capture_python.py /tmp/ja-main --output contract
-git -C /home/ervin/prjs/job-applier worktree remove --force /tmp/ja-main
+git worktree add --detach /tmp/ja-python c2b9b7c
+uv venv /tmp/ja-python-venv
+uv pip install -e /tmp/ja-python httpx --python /tmp/ja-python-venv/bin/python
+/tmp/ja-python-venv/bin/python /tmp/ja-python/contract/capture_python.py /tmp/ja-python --output contract
+git worktree remove --force /tmp/ja-python
+cargo test -p job-applier-web --test contract_parity
 ```
 
-`JOB_APPLIER_DB_PATH` and edge-auth settings are set by the script for its
-isolated TestClient process; its database and output seed live in a temporary
-directory. It makes no writes to the Python checkout. A standalone `httpx`
-install is needed by Python's browser-asset endpoint in addition to the project
-editable install. Do not copy fixture artifacts manually from a Rust response.
+The Python capture script was removed after the Rust cutover; do not regenerate fixture artifacts from a Rust response.
 
 `cargo test -p job-applier-web --test contract_parity` replays every Python
 response fixture against the Rust router, comparing status, recursive JSON
@@ -36,7 +31,7 @@ structure/types/values, and exact text. ZIP response bodies are base64-captured;
 the replay compares archive member names, exact nonvolatile member contents,
 manifest fields, and SQLite schema/table row counts. Only paths explicitly
 marked volatile in each fixture are ignored. The test seed uses the same two
-application rows and output files as `capture_python.py` in a temporary directory.
+application rows and output files as the original Python capture seed in a temporary directory.
 
 `pending-fixtures.json` is a temporary parity ratchet: every failing fixture
 must be listed with a concrete mismatch reason, and the test fails if an

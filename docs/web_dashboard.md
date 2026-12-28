@@ -1,13 +1,13 @@
 # Web Dashboard Guide
 
-The Job Applier dashboard is a unified, real-time web application built with FastAPI, Angular 21, and Tailwind CSS. It runs on `http://127.0.0.1:8000`.
+The Job Applier dashboard is a unified, real-time web application built with Axum (Rust), Angular 21, and Tailwind CSS. It runs on `http://127.0.0.1:8000`.
 
 ## Launching the Dashboard
 
 ```bash
 # Production server (hosting compiled Angular SPA):
 just web
-# or: DISPLAY=:20 python src/job_applier/cli/web_app.py
+# or: cargo run --bin job-applier -- web --host 127.0.0.1 --port 8000
 
 # Frontend development server with hot-reload (port 4200):
 just ui
