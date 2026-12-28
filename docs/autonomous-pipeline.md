@@ -25,10 +25,11 @@ The system enables automated, mostly unattended job application processing for t
 - **Base Commit**: `475d62c` (`main`), containing verified UI error handling and degraded state recovery contracts.
 - **Dedicated Integration Branch**: `feat/autonomous-pipeline-foundation` in `/home/ervin/prjs/job-applier`.
 - **Integrated Features**:
-  - **Browser Runtime & Display Management** (`src/job_applier/automation/browser_runtime.py`): Platform OS detection, Xvfb virtual display lifecycle management with display collision avoidance (`find_free_display_num`), engine resolution for Chrome/Chromium and Firefox, and profile directory isolation (`.browser_profile` vs `.browser_profile_firefox`).
-  - **Engine-Aware Automator & Auth Manager** (`src/job_applier/automation/browser_automator.py`, `src/job_applier/automation/auth_manager.py`): Non-interactive display fallback error raising, SQLite cookie inspection for platform sessions (`inspect_firefox_profile_cookies`), and browser selection parameter wiring.
-  - **Secret Management Utility** (`src/job_applier/utils.py`): `get_secret(name)` prioritizes `/run/secrets/` file mounts over environment variables.
-  - **Atomic SQLite Online Backup** (`src/job_applier/db.py`, `src/job_applier/sync.py`): Online backup API integration (`backup_db`) captures live WAL pages cleanly into `.zip` export bundles without locking readers or writers.
+  - Note: Historical baseline references below describe the pre-Rust Python layout (`src/job_applier/`), which has been replaced by the Rust Cargo workspace (`crates/`) and `job-applier` binary.
+  - **Browser Runtime & Display Management** (`crates/automation/src/browser.rs`, `crates/automation/src/runtime_daemon.rs`): Virtual display supervision and Chromium profile isolation (`.browser_profile`).
+  - **Auth Manager** (`crates/automation/src/auth_manager.rs`): Chromium profile cookie inspection and session sync.
+  - **Secret Management Utility** (`crates/core/src/utils.rs`): `get_secret(name, default)` prioritizes `/run/secrets/` file mounts over environment variables.
+  - **Atomic SQLite Online Backup** (`crates/core/src/db.rs`, `crates/core/src/sync.rs`, `crates/ops/src/backup.rs`): Online backup API captures live WAL pages cleanly into `.zip` export bundles without locking readers or writers.
 
 ### Preserved Worktrees & Live Services
 
@@ -202,7 +203,7 @@ When an exception occurs (CAPTCHA, MFA challenge, novel screening question, or a
   - `NTFY_AUTH_DEFAULT_ACCESS: "deny-all"`: Anonymous access is denied. All read and write actions require authenticated tokens.
   - Topic-restricted publisher token for the backend worker and subscriber token for the operator's mobile device.
   - Rate limiting enforced at ntfy (`NTFY_VISITOR_SUBSCRIPTION_LIMIT: 30`, `NTFY_VISITOR_REQUEST_LIMIT_BURST: 60`, `NTFY_VISITOR_REQUEST_LIMIT_REPLENISH: 1s`).
-- **Outbox Processor (`src/job_applier/automation/ntfy.py`)**:
+- **Outbox Processor (`crates/automation/src/ntfy.rs`)**:
   - Background dispatcher reads pending records from SQLite `notification_outbox`.
   - Dispatches HTTP POST to `{NTFY_URL}/{NTFY_TOPIC}` with Bearer token authentication, mapped urgency levels, and category emoji tags.
   - Bounded exponential retries (up to 5 attempts); on permanent failure, records error details in database without unpausing or crashing automation.
@@ -252,119 +253,78 @@ When an exception occurs (CAPTCHA, MFA challenge, novel screening question, or a
 
 ## 6. Backup & Recovery Tooling
 
-### SQLite Online Backup Protocol
+SQLite databases running with Write-Ahead Logging (`PRAGMA journal_mode=WAL`) must not be backed up using a raw filesystem copy (`cp`) while active, as WAL pages may be in flight or uncheckpointed.
 
-SQLite databases running with Write-Ahead Logging (`PRAGMA journal_mode=WAL`) must not be backed up using standard filesystem copy (`cp`) while active, as WAL pages may be in flight or uncheckpointed.
+The Rust `job-applier` binary uses SQLite's online backup API (`job_applier_core::db::backup_db` in `crates/core/src/db.rs`) for both `job-applier ops backup` (`crates/ops/src/backup.rs`) and `job-applier sync export` (`crates/core/src/sync.rs`). See [Section 8.1](#81-sqlite-online-snapshot--artifact-consistency) and [Section 8.2](#82-stopped-profile-consistency--lock-sanitization) for the default redacted backup versus full `--include-profile` backup runbook, and [Section 8.3](#83-age-encryption--off-server-key-management) through [Section 8.5](#85-restore-drill--downgrade-refusal-protection) for encryption, retention, and restore contracts.
 
-The system uses `job_applier.db.backup_db(target_path)`:
-
-```python
-from job_applier.db import backup_db
-
-# Creates an atomic, non-blocking snapshot of data/job_applier.db
-backup_db("/path/to/backup/job_applier_snapshot.db")
-```
-
-Export bundles generated via `job_applier.sync.export_bundle` automatically invoke `backup_db` to package a consistent database snapshot.
-
-### Backup & Restore Gate Contracts
-
-1. **Fail-Closed Snapshot Integrity**:
-   - `export_bundle` strictly disallows raw filesystem fallback (`cp`) if `backup_db` fails. Any backup exception immediately aborts the export, purges temporary staging artifacts, and raises an unhandled error rather than publishing a partial or corrupted ZIP.
-2. **Collision-Free Concurrency**:
-   - Export operations utilize isolated per-export temporary staging directories and unique temporary archive paths (`.tmp_*_<uuid>`) before atomic rename (`os.replace`) into the destination path.
-3. **Privacy Compliance**:
-   - Setting `include_profile=False` strictly excludes `candidate_profile.json` and `master_resume.json` from the generated bundle.
-4. **Honest Gate Status**:
-   - **Automated Verification (PASSED)**: WAL online consistency, self-contained single-file snapshot extraction without `.db-wal`, concurrent export collision prevention, fail-closed abort on backup error, and profile inclusion/exclusion are regression-tested in `tests/test_backup.py` (7 passing tests).
-   - **Live Production Deployment Drill (PENDING)**: Off-server age-encrypted disaster recovery drill on Hetzner production volume and live container environment is deferred to Phase 7 Canary & Hardening before production traffic cutover.
+- **Live Production Deployment Drill (PENDING)**: Off-server age-encrypted disaster recovery drill on Hetzner production volume and live container environment is deferred to Phase 7 Canary & Hardening before production traffic cutover.
 
 ---
 
-## 7. Versioned ATS Adapters & Central Safety Model
+## 7. ATS Adapters, Offline Fill Preview & Pipeline Behavior
 
-### Supported ATS Platforms & Versioned Typed Contracts
+### Supported ATS Platforms & Offline Fill Preview
 
-The application automation engine executes through versioned, typed adapters implementing the `BaseATSAdapter` interface (`src/job_applier/automation/adapters/`):
+`crates/automation/src/adapters.rs` implements `AtsAdapter` for `GreenhouseAdapter`, `LeverAdapter`, `AshbyAdapter`, and `GenericAdapter`.
 
-- **Greenhouse (`GreenhouseAdapter` v1.0.0)**: URL detection (`boards.greenhouse.io`, `grnh.se`), form discovery, standard and custom field filling, document attachment (`#resume`), field validation error inspection, submit button resolution (`#submit_app`), and adapter-specific confirmation extraction (`#application_confirmation`, reference ID).
-- **Lever (`LeverAdapter` v1.0.0)**: URL detection (`jobs.lever.co`), form discovery, standard personal info and custom screening questions, document attachment (`input[name="resume"]`), validation error checking, submit button resolution (`[data-qa="btn-submit"]`), and confirmation extraction (`.confirmation-message`, `/applied`).
-- **Ashby (`AshbyAdapter` v1.0.0)**: URL detection (`jobs.ashbyhq.com`), multi-step form navigation (`advance_step`), question discovery across step containers, document upload, submit button resolution, and Ashby confirmation receipt verification (`[data-qa="application-success"]`).
-- **Generic Forms (`GenericFormAdapter` v1.0.0)**: Fallback adapter for unclassified application forms. **SAFETY GUARANTEE**: Generic forms are **STRICTLY FILL-ONLY** (`can_submit = False`). Attempting to call `submit()` or `confirm_submission()` raises `GenericAdapterCannotSubmitError` and halts execution.
+In the Rust worker (`crates/automation/src/browser.rs`), a successful job produces an **Offline Fill Preview** (passing `--submit` fails closed and still completes fill-only):
 
-### Central Submission Safety Guard (`SubmissionSafetyGuard`)
+- The live job page stays GET-only and read-only; no candidate data or CV is sent to the live page.
+- A sanitized DOM snapshot is filled in an isolated offline browser context with JavaScript denied by CSP and all network requests blocked.
+- The worker writes a preview screenshot and structured proposed-field report to the application artifact folder and records `filled_only` with an `offline_preview_ready` event.
+- Live autonomous submission remains disabled until `crates/automation/src/safety_guard.rs` (`check_submission_safety`) reaches parity for canary approvals (3 confirmed canaries), rolling 24-hour cap, 300-second pacing, 20-second lease margin, frozen profile/CV revisions, attempt-bound fencing, and explicit confirmation or ambiguous-outcome pausing. See [`docs/autonomous-submission.md`](autonomous-submission.md).
 
-Every submission path is centrally intercepted and validated by `SubmissionSafetyGuard.validate_pre_submit_safety()`:
+### Pipeline Persistence (`crates/scrapers/src/pipeline.rs`)
 
-1. **Ownership & Lease Fencing**: Validates active worker lease ownership, unexpired lease timestamp, and matching fencing generation. Halts on stale worker or lost lease.
-2. **Runtime Controls**: Rechecks `is_paused`, `is_stopped`, and `manual_takeover_owner`. Aborts if operator takeover or pause is engaged.
-3. **Generic Form Submission Denial**: Rejects submission attempts for generic unapproved forms.
-4. **Canary & Enablement Gate**:
-   - Real autonomous submission is permanently disabled until an adapter has accumulated at least **3 operator-approved confirmed canaries** in `adapter_canaries` (`confirmed_canary_count >= 3`) and has been explicitly enabled by the operator (`is_enabled = 1`).
-   - Mock/fixture test executions bypass the real canary prerequisite without submitting live applications.
-5. **Rate Limiting & Pacing**:
-   - Maximum daily submissions: Default **5 submissions per 24 hours**.
-   - Minimum submission interval: Default **300 seconds (5 minutes)** spacing between consecutive submissions.
-6. **Frozen Revisions Validation**:
-   - Validates candidate profile snapshot against current profile (detects email/name changes mid-flight).
-   - Validates document artifacts against disk (detects CV file deletion, truncation, or mtime mutation).
-7. **Atomic Submit Intent**:
-   - Commits `submit_intent` to SQLite before the physical submission action is triggered in the browser.
-8. **Adapter-Specific Confirmation Verification**:
-   - Requires structured, platform-specific proof elements (receipt token, confirmation ID, definitive confirmation container).
-   - Ambiguous submission outcomes (`is_ambiguous = True`) fail closed: the whole worker is paused, a critical notification is emitted, and the system **NEVER** re-clicks submit automatically.
+`run_pipeline()` scrapes enabled sources, filters by `--remote` and `RegionScope`, deduplicates by canonical URL against the current run and `processed_jobs`, tailors the resume and cover letter, writes the PDF under `output/applications/<folder_name>`, saves a `pending` row in `applications` (`upsert_application`) and marks the job in `processed_jobs`, and syncs `data/applications_tracker.csv`.
 
-### Durable Integrated Pipeline
-
-The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) durably coordinates the full lifecycle:
-`scrape → deduplicate → filter → tailor → validate artifacts → enqueue → apply → verify → archive/report`
-
-- **Conservative Deduplication**: Deduplicates using canonical URL normalization (stripping tracking parameters while preserving job IDs) and `(company, title)` normalized role signatures.
-- **Missing-Artifact Blocks**: Validates that tailored CV PDFs exist and are non-empty (> 100 bytes). Missing artifacts block queue enqueueing (`MissingArtifactError`) without deleting or hiding existing files.
-- **Durable Enqueueing**: Enqueues verified applications into SQLite WAL `automation_jobs` with detected ATS adapter and priority.
-- **Atomic Archival**: Moves application folders from `output/applications/<app_id>` to `output/applied/<app_id>` only after confirmed submission evidence is verified.
-
-### Gate Status
-
-- **Automated Fixture Verification (PASSED)**: 226 passing automated tests covering ATS adapters (Greenhouse, Lever, Ashby, Generic), safety guard (pacing, daily cap, canaries, fencing, frozen revisions), and pipeline integration.
-- **Live ATS Canary Applications (PENDING)**: Real employer canaries are disabled pending operator selection of 3 approved jobs per adapter during Phase 7 release hardening. Fixture tests only were executed.
+It does **not** create an `automation_jobs` queue entry, run browser automation, or archive folders into `output/applied/`. Queue entries are created separately from the web dashboard, API, or CLI assistant (`job-applier assistant`, `crates/automation/src/assistant.rs`).
 
 ---
 
 ## 8. Operations, Disaster Recovery & Hygiene Runbooks
 
-### 8.1 SQLite Online Snapshot & Quiesced Artifact Consistency
+### 8.1 SQLite Online Snapshot & Artifact Consistency
 
-- **Snapshot Mechanism**: The database uses SQLite's native `Connection.backup` API (`job_applier.db.backup_db`) rather than filesystem file copies. WAL journal pages are cleanly integrated into the snapshot database without blocking concurrent readers or writers.
-- **Quiesced Queue Snapshotting**: When creating a comprehensive system backup (`create_backup(quiesce_worker=True)`), the operations manager automatically sets `is_paused = 1` in `runtime_control` to prevent queue state mutations or in-flight step transitions during artifact collection, restoring the prior execution state immediately upon completion.
-- **Runbook Command**:
+- **Snapshot Mechanism**: `crates/ops/src/backup.rs` calls SQLite's online backup API (`job_applier_core::db::backup_db`) to capture a transactionally consistent database snapshot without pausing the queue or mutating `runtime_control`.
+- **Default Redacted Backup (`just ops-backup`)**:
+  - Redacts sensitive DB columns (including `profile_snapshot`, `resume_snapshot`, `approved_answers.answer_value`, `applications.notes`, notifications, `runtime_control` session fields, and `automation_events` messages) and runs `VACUUM`.
+  - Regenerates `data/applications_tracker.csv` from the redacted snapshot if a live CSV exists, and includes `data/processed_jobs.txt` if present.
+  - Excludes `data/candidate_profile.json`, `data/master_resume.json`, and `.browser_profile`.
+  - Omits all files under `output/applications/` and `output/applied/` except `APPLY_HERE.txt` (`artifact_allowed_in_backup` in `crates/ops/src/backup.rs`).
+- **Full Backup (`just ops-backup --include-profile --recipient "age1ql3z7hjy..."`)**:
+  - Keeps the unredacted database snapshot and copies, if present, `data/applications_tracker.csv`, `data/processed_jobs.txt`, `data/candidate_profile.json`, `data/master_resume.json`, all files under `output/applications/` and `output/applied/`, and `.browser_profile` (excluding lock files listed in Section 8.2).
+- **Artifact Consistency**: Because `ops backup` does not pause queue execution or lock `output/` while copying files, stop the runtime and all database and artifact writers (including the web dashboard/API, which can edit `cover_letter.txt` and other application files, and the scraping pipeline) before taking a full backup so disk artifacts match the database snapshot and `.browser_profile` is unlocked.
+- **Encryption vs. Plaintext Output**: `create_backup` encrypts to `.zip.age` only when a recipient is configured via `--recipient`, `BACKUP_AGE_RECIPIENT`, or `AGE_RECIPIENT` (`/run/secrets/` file mount preferred over environment variables). With no recipient, `JOB_APPLIER_RUNTIME_MODE=service` fails closed unless `JOB_APPLIER_ALLOW_UNENCRYPTED_BACKUP` is `1`, `true`, or `yes`; otherwise `ops backup` writes a plaintext `.zip` with owner-only permissions (`0600` on Unix).
+- **Runbook Commands**:
 
   ```bash
-  # Trigger an online quiesced backup
+  # Default redacted backup (DB snapshot redacted; only APPLY_HERE.txt under output/)
   just ops-backup
-  # Or via CLI
-  uv run python -m job_applier.cli.ops_cli backup
+
+  # Full age-encrypted backup (stop the runtime and all database and artifact writers first)
+  just ops-backup --include-profile --recipient "age1ql3z7hjy..."
   ```
 
 ### 8.2 Stopped-Profile Consistency & Lock Sanitization
 
-- **Exclusive Lock Probing**: Before archiving the Chromium browser profile (`.browser_profile`), the backup tool attempts a non-blocking lock acquisition using `ProfileOwnershipLock(profile_dir, owner_type="backup_probe")`. If another process (e.g. `runtime_daemon`) holds the profile lock, `create_backup` fails closed with `ProfileConsistencyError` to prevent backing up half-written or corrupted browser state.
-- **Lock & Ephemeral Sanitization**: When archiving, `sanitize_profile_copy` strips runtime lockfiles and ephemeral IPC sockets (`.profile_ownership.lock`, `SingletonLock`, `SingletonCookie`, `SingletonSocket`, `parent.lock`, `lockfile`, `Default/Sessions/`) so restored profiles never inherit stale locks.
+- **Exclusive Lock Probing**: When `--include-profile` is set, `create_backup` acquires `ProfileOwnershipLock::new(&profile_dir, "backup")` before archiving `.browser_profile`. If another process (for example, `runtime_daemon`) holds the profile lock, `create_backup` fails closed to avoid backing up half-written browser state.
+- **Lock File Exclusion**: When archiving `.browser_profile`, `is_profile_excluded` skips `.profile_ownership.lock`, `lockfile`, `SingletonLock`, `SingletonCookie`, and `SingletonSocket` so restored profiles never inherit stale locks.
 
 ### 8.3 Age Encryption & Off-Server Key Management
 
 - **Security Architecture**:
-  - The server only holds the **public age recipient key** (`age1...`), stored in `/run/secrets/age_recipient` or env `AGE_RECIPIENT`.
+  - The server only holds the **public age recipient key** (`age1...`), read from `--recipient`, `BACKUP_AGE_RECIPIENT`, or `AGE_RECIPIENT` (`/run/secrets/` file mount preferred over env).
   - The **private age identity key** (`AGE-SECRET-KEY-1...`) remains strictly **off-server** on the operator's private workstation.
-  - Backups are encrypted at creation time using `pyrage` (with fallback to the `age` binary). Unencrypted staging archives are purged immediately.
+  - When a recipient is configured, backups are encrypted at creation time using the `age` crate to `.zip.age` and the temporary staging archive is removed when the command finishes. Without a recipient, `ops backup` fails closed when `JOB_APPLIER_RUNTIME_MODE=service` (unless `JOB_APPLIER_ALLOW_UNENCRYPTED_BACKUP` is `1`, `true`, or `yes`); otherwise it writes a plaintext `.zip` with `0600` permissions on Unix.
 - **Runbook Commands**:
 
   ```bash
   # Create age-encrypted backup with explicit recipient
-  uv run python -m job_applier.cli.ops_cli backup --recipient "age1ql3z7hjy..."
+  cargo run --bin job-applier -- ops backup --recipient "age1ql3z7hjy..."
 
-  # Decrypt and restore on disaster recovery host
-  uv run python -m job_applier.cli.ops_cli restore /path/to/backup.zip.age --identity "AGE-SECRET-KEY-1..."
+  # Decrypt and restore on disaster recovery host (prefer --identity-file)
+  cargo run --bin job-applier -- ops restore /path/to/backup.zip.age --identity-file /path/to/key.txt
   ```
 
 ### 8.4 Backup Retention Rotation (7 Daily / 4 Weekly)
@@ -373,13 +333,10 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
   - Retains the latest backup for each of the last **7 distinct calendar days**.
   - Retains the latest backup for each of the last **4 distinct ISO calendar weeks**.
   - Prunes all backups outside the union of these two retention sets.
-- **Runbook Commands**:
+- **Runbook Command**:
 
   ```bash
-  # Check retention policy in dry-run mode
-  uv run python -m job_applier.cli.ops_cli retention --dry-run
-
-  # Apply retention policy and prune expired archives
+  # Apply retention policy (defaults: 7 daily, 4 weekly)
   just ops-retention
   ```
 
@@ -434,7 +391,7 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
   just ops-disk-guard
 
   # Enforce guard (engages pause if headroom critical)
-  uv run python -m job_applier.cli.ops_cli disk-guard --enforce
+  cargo run --bin job-applier -- ops disk-guard --enforce
   ```
 
 ### 8.8 Debug Artifact TTL & Redaction Runbook
@@ -442,15 +399,9 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
 - **Redaction Policy**:
   - Diagnostic DOM dumps and failure screenshots are strictly suppressed on authentication, login, SSO, and MFA screens via `BrowserAutomator.is_auth_or_challenge_screen()`.
   - Authentication screen DOMs are replaced with security policy notices; fields filled and validation errors are redacted.
-- **Debug TTL Sweeping (7 Days)**:
-  - Transient failure screenshots (`submission_failed.png`, `submission_fill_only.png`), diagnostic DOMs (`diagnostic_dom.html`), and Playwright trace archives (`output/traces/`) older than 7 days are pruned.
-  - Confirmation screenshots (`submission_proof.png`) and tailored resumes are preserved permanently.
-- **Runbook Commands**:
-
-  ```bash
-  # Sweep expired debug traces and diagnostic dumps older than 7 days
-  uv run python -m job_applier.cli.ops_cli cleanup-debug --ttl-days 7
-  ```
+- **Debug TTL Sweeping (Not Automatic in Rust)**:
+  - `crates/ops/src/disk_guard.rs` defines `cleanup_expired_debug_artifacts` to prune `diagnostic_dom.html`, `submission_failed.png`, `submission_fill_only.png`, `diagnostics.json`, and `output/traces/` entries older than `max_age_days`, while keeping `submission_proof.png` and tailored resumes.
+  - That helper has no callers, and the Rust `job-applier ops` CLI does not expose a `cleanup-debug` subcommand, so Rust does not automatically delete these diagnostic files. `ops disk-guard` and `ops retention` only handle headroom checks and backup rotation.
 
 ### 8.9 Compose Multi-Service Topology & Resource Sandboxing
 
@@ -464,7 +415,7 @@ The scraping, tailoring, and queuing pipeline (`src/job_applier/pipeline.py`) du
 
 ---
 
-## 9. Exact Phase Evidence & Pending External Gates Summary
+## 9. Exact Phase Evidence & Pending External Gates Summary (Historical Pre-Rust Python Phases)
 
 | Phase | Description | Status | Automated Test Evidence |
 | :--- | :--- | :--- | :--- |

@@ -44,12 +44,12 @@ If you need to log in to a platform for the first time:
 
 ```bash
 # Check status:
-python src/job_applier/cli/auth_cli.py status
+cargo run --bin job-applier -- auth status
 
 # Launch guided login:
-python src/job_applier/cli/auth_cli.py login bestjobs
-python src/job_applier/cli/auth_cli.py login linkedin
-python src/job_applier/cli/auth_cli.py login ejobs
+cargo run --bin job-applier -- auth login bestjobs
+cargo run --bin job-applier -- auth login linkedin
+cargo run --bin job-applier -- auth login ejobs
 ```
 
 ---
