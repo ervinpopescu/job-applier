@@ -144,4 +144,19 @@ describe('ApiService - HTTP Requests', () => {
     req.flush({ app_id: 'app-1', jobs: [] });
     httpMock.verify();
   });
+
+  it('reads X-Dataset-Version header on paged applications and tracker requests', () => {
+    let appsRes: { version?: string } | undefined;
+    service.getApplications('', 24, 0, undefined, 'all').subscribe((res) => (appsRes = res));
+    const appsReq = httpMock.expectOne((r) => r.url.includes('/api/applications'));
+    appsReq.flush({ items: [], total: 0 }, { headers: { 'X-Dataset-Version': '12' } });
+    expect(appsRes?.version).toBe('12');
+
+    let trackerRes: { version?: string } | undefined;
+    service.getTracker('', 150, 0).subscribe((res) => (trackerRes = res));
+    const trackerReq = httpMock.expectOne((r) => r.url.includes('/api/tracker'));
+    trackerReq.flush({ records: [], total: 0 }, { headers: { 'X-Dataset-Version': '12:0' } });
+    expect(trackerRes?.version).toBe('12:0');
+    httpMock.verify();
+  });
 });

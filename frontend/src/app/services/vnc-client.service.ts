@@ -1,5 +1,4 @@
 import { Injectable } from '@angular/core';
-import RFB from '@novnc/novnc';
 
 export type RfbConnectionEvent =
   | Event
@@ -32,7 +31,18 @@ export type RfbFactory = (
 
 @Injectable({ providedIn: 'root' })
 export class VncClientService {
-  readonly create: RfbFactory = (target, url, credentials) =>
+  readonly create?: RfbFactory;
+
+  async createAsync(
+    target: HTMLElement,
+    url: string,
+    credentials: { password: string },
+  ): Promise<RfbLike> {
+    if (this.create) {
+      return this.create(target, url, credentials);
+    }
+    const { default: RFB } = await import('@novnc/novnc');
     // SAFETY: @novnc/novnc exposes the runtime RFB API without declaration metadata.
-    new RFB(target, url, { shared: true, credentials }) as unknown as RfbLike;
+    return new RFB(target, url, { shared: true, credentials }) as unknown as RfbLike;
+  }
 }
