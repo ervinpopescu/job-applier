@@ -377,6 +377,19 @@ mod tests {
         assert!(super::ensure_proxy_listening_sync(port).is_ok());
         assert!(bind_outbound_security_proxy(port).await.is_err());
         drop(occupied);
-        assert!(super::ensure_proxy_listening_sync(port).is_err());
+        // Parallel tests spawning Chromium can briefly hold inherited CLOEXEC FDs
+        // between fork() and exec(); wait briefly for the listener socket to close.
+        let mut closed = false;
+        for _ in 0..25 {
+            if super::ensure_proxy_listening_sync(port).is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            closed,
+            "port {port} remained reachable after dropping listener"
+        );
     }
 }

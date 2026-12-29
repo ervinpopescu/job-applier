@@ -1007,10 +1007,10 @@ async fn python_goldens_match_rust_responses() {
                         .and_then(Value::as_array_mut);
                     for obj in items.into_iter().flatten().filter_map(Value::as_object_mut) {
                         if obj.contains_key("id")
-                            && !obj
+                            && obj
                                 .remove(added_key)
                                 .and_then(|v| v.as_i64())
-                                .is_some_and(|n| n >= 1)
+                                .is_none_or(|n| n < 1)
                         {
                             failures.push((name.to_owned(), format!("{path}[*].{added_key}")));
                         }
