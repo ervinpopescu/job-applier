@@ -204,6 +204,21 @@ impl EdgeAuthConfig {
 #[derive(Clone, Copy)]
 pub struct SessionExpiry(pub u64);
 
+#[derive(Clone, Debug)]
+pub struct SessionIdentity {
+    pub email: String,
+    pub expires_at: u64,
+}
+
+pub fn clear_access_cookie_header(secure: bool) -> axum::http::HeaderValue {
+    let value = if secure {
+        "CF_Authorization=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax; Secure"
+    } else {
+        "CF_Authorization=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax"
+    };
+    axum::http::HeaderValue::from_static(value)
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CfAccessClaims {
     pub email: Option<String>,
@@ -480,8 +495,10 @@ pub async fn edge_auth_middleware(
                 .into_response();
         };
         match auth.verify_cf_jwt(&token).await {
-            Ok((_, _, expires_at)) => {
+            Ok((email, _, expires_at)) => {
                 req.extensions_mut().insert(SessionExpiry(expires_at));
+                req.extensions_mut()
+                    .insert(SessionIdentity { email, expires_at });
             }
             Err(error) => {
                 return (

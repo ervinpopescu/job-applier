@@ -109,25 +109,45 @@ pub enum DbError {
     Io(#[from] std::io::Error),
 }
 
-pub fn get_db_path(custom_path: Option<&Path>) -> PathBuf {
+/// Resolves the SQLite database path without creating parent directories or files.
+pub fn resolve_db_path(custom_path: Option<&Path>) -> PathBuf {
     if let Some(p) = custom_path {
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         return p.to_path_buf();
     }
     if let Ok(env_path) = env::var("JOB_APPLIER_DB_PATH") {
-        let p = PathBuf::from(env_path);
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        return p;
+        return PathBuf::from(env_path);
     }
-    let db_file = get_project_root().join("data").join("job_applier.db");
-    if let Some(parent) = db_file.parent() {
+    get_project_root().join("data").join("job_applier.db")
+}
+
+pub fn get_db_path(custom_path: Option<&Path>) -> PathBuf {
+    let path = resolve_db_path(custom_path);
+    if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    db_file
+    path
+}
+
+/// Opens an existing SQLite database file read-only without creating missing
+/// directories, lock files, or database files.
+pub fn get_existing_readonly_connection(
+    custom_path: Option<&Path>,
+    timeout: Duration,
+) -> Result<Connection, DbError> {
+    let path = resolve_db_path(custom_path);
+    let meta = fs::metadata(&path)?;
+    if !meta.is_file() {
+        return Err(DbError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("database path is not a regular file: {}", path.display()),
+        )));
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(timeout)?;
+    Ok(conn)
 }
 
 fn operation_lock_path(db_path: &Path) -> PathBuf {

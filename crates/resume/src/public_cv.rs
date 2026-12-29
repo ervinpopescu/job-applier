@@ -1,6 +1,7 @@
 use crate::pdf::render_public_pdf;
 use anyhow::{bail, Context, Result};
 use job_applier_core::egress::is_blocked_ip;
+use serde::Serialize;
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -261,6 +262,61 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicCvLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicCvPreview {
+    pub name: String,
+    pub location: String,
+    pub links: Vec<PublicCvLink>,
+    pub section_titles: Vec<String>,
+    pub section_count: usize,
+    pub html: String,
+    pub stripped_pii_fields: Vec<&'static str>,
+}
+
+/// Projects master resume JSON through the strict zero-PII public CV allowlist.
+pub fn preview_public_cv(data: &Value) -> PublicCvPreview {
+    let cv = PublicCv::project(data);
+    let contact = data.get("contact").and_then(Value::as_object);
+    let stripped_pii_fields = ["email", "phone", "address", "postal_code"]
+        .into_iter()
+        .filter(|field| {
+            contact
+                .and_then(|c| c.get(*field))
+                .is_some_and(|v| match v {
+                    Value::String(s) => !s.trim().is_empty(),
+                    Value::Null => false,
+                    _ => true,
+                })
+        })
+        .collect();
+    PublicCvPreview {
+        name: cv.name.to_string(),
+        location: cv.location.clone(),
+        links: cv
+            .links
+            .iter()
+            .map(|(label, url)| PublicCvLink {
+                label: (*label).to_string(),
+                url: url.to_string(),
+            })
+            .collect(),
+        section_titles: cv
+            .sections
+            .iter()
+            .map(|(title, _)| (*title).to_string())
+            .collect(),
+        section_count: cv.sections.len(),
+        html: cv.html(),
+        stripped_pii_fields,
+    }
+}
+
 /// Render a public CV and atomically replace each published file.
 pub fn render_public_cv(input: &Path, output_dir: &Path) -> Result<()> {
     let input_path = fs::canonicalize(input).context("could not resolve master resume")?;
@@ -310,4 +366,38 @@ fn stage_output(dir: &Path, bytes: &[u8]) -> std::io::Result<NamedTempFile> {
         .set_permissions(fs::Permissions::from_mode(0o644))?;
     temp.as_file().sync_all()?;
     Ok(temp)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::preview_public_cv;
+    use serde_json::json;
+
+    #[test]
+    fn preview_public_cv_excludes_pii_and_keeps_allowlisted_fields() {
+        let data = json!({
+            "contact": {
+                "name": "Ada Lovelace",
+                "email": "ada.private@example.test",
+                "phone": "+40-700-555-1234",
+                "address": "123 Secret Lane",
+                "postal_code": "010101",
+                "city": "London",
+                "country": "UK",
+                "github": "https://github.com/adalovelace",
+                "linkedin": "https://www.linkedin.com/in/adalovelace"
+            },
+            "summary": "Systems engineer.",
+            "skills": ["Rust", "Angular"]
+        });
+        let preview = preview_public_cv(&data);
+        assert_eq!(preview.name, "Ada Lovelace");
+        assert_eq!(preview.location, "London, UK");
+        assert_eq!(preview.links.len(), 2);
+        assert_eq!(preview.section_count, 2);
+        assert!(!preview.html.contains("ada.private@example.test"));
+        assert!(!preview.html.contains("+40-700-555-1234"));
+        assert!(!preview.html.contains("123 Secret Lane"));
+        assert!(!preview.html.contains("010101"));
+    }
 }

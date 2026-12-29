@@ -1,5 +1,8 @@
 use crate::auth_manager::get_default_profile_dir;
 use crate::browser::run_worker_loop;
+use crate::control_socket::{
+    bind_control_socket, configured_control_socket_path, serve_control_socket, CONTROL_IO_TIMEOUT,
+};
 use crate::network_security::{
     bind_outbound_security_proxy, configured_proxy_port, ensure_proxy_listening,
     serve_outbound_security_proxy,
@@ -16,6 +19,7 @@ use tracing::{info, warn};
 pub struct RuntimeDaemonConfig {
     pub display_backend: String,
     pub rfb_socket: PathBuf,
+    pub control_socket: PathBuf,
     pub proxy_port: u16,
     pub poll_interval: Duration,
 }
@@ -29,6 +33,7 @@ impl Default for RuntimeDaemonConfig {
                 std::env::var("RUNTIME_RFB_SOCKET")
                     .unwrap_or_else(|_| "/run/job-applier-viewer/rfb.sock".into()),
             ),
+            control_socket: configured_control_socket_path(),
             proxy_port: configured_proxy_port(),
             poll_interval: Duration::from_secs(3),
         }
@@ -145,8 +150,20 @@ pub async fn run_runtime_daemon(
         fs::set_permissions(&cfg.rfb_socket, fs::Permissions::from_mode(0o660))?;
         info!(socket = %cfg.rfb_socket.display(), "Headless Wayland display and private RFB socket ready");
     }
-    // Run the worker only while the required egress proxy remains alive.
+    // Start the private runtime control socket for cookie logout.
     let db_owned = custom_db_path.map(PathBuf::from);
+    let control_listener = bind_control_socket(&cfg.control_socket)
+        .context("binding private runtime control socket")?;
+    let control_task = tokio::spawn(serve_control_socket(
+        control_listener,
+        profile_dir.clone(),
+        db_owned.clone(),
+        true,
+        CONTROL_IO_TIMEOUT,
+    ));
+    info!(socket = %cfg.control_socket.display(), "Private runtime control socket ready");
+
+    // Run the worker only while the required egress proxy remains alive.
     let proxy_failure = tokio::select! {
         res = run_worker_loop(cfg.poll_interval, false, false, db_owned.as_deref(), Some(&profile_lock)) => {
             if let Err(e) = res {
@@ -166,6 +183,7 @@ pub async fn run_runtime_daemon(
             None
         }
     };
+    control_task.abort();
     proxy_task.abort();
 
     for mut child in children {
@@ -175,6 +193,7 @@ pub async fn run_runtime_daemon(
     if cfg.display_backend == "wayland" {
         let _ = fs::remove_file(&cfg.rfb_socket);
     }
+    let _ = fs::remove_file(&cfg.control_socket);
     profile_lock.release();
     singleton.release();
     if let Some(error) = proxy_failure {
