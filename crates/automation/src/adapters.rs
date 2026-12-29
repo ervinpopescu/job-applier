@@ -368,18 +368,18 @@ struct ClickTargetFacts {
 }
 
 #[cfg(test)]
-fn click_target_allowed(target: &ClickTargetFacts, within_question: bool, fill_only: bool) -> bool {
+fn click_target_allowed(
+    target: &ClickTargetFacts,
+    within_question: bool,
+    _fill_only: bool,
+) -> bool {
     let choice = target.tag == "option"
         || (target.tag == "input" && matches!(target.input_type.as_str(), "radio" | "checkbox"));
     let action_text = target.action_text.to_ascii_lowercase();
     let action_match = ["apply", "submit", "send"]
         .iter()
         .any(|action| action_text.contains(action));
-    (!fill_only || choice)
-        && choice
-        && within_question
-        && !target.inside_submit_control
-        && !action_match
+    choice && within_question && !target.inside_submit_control && !action_match
 }
 
 #[cfg(test)]

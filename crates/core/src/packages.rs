@@ -611,7 +611,7 @@ impl DirPackageCache {
         }
         for name in &names {
             let rev = folder_marker_revision(&dir.join(name));
-            if !cached.entries.get(name).is_some_and(|(old, _)| *old == rev) {
+            if cached.entries.get(name).is_none_or(|(old, _)| *old != rev) {
                 self.marker_reads.fetch_add(1, Ordering::Relaxed);
                 cached
                     .entries
