@@ -1,3365 +1,404 @@
-<div
-  class="app-shell min-h-full flex min-w-0 flex-col bg-slate-950 text-slate-100 selection:bg-emerald-500 selection:text-white"
+<a
+  href="#main-content"
+  class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-3 focus:py-2 focus:rounded-xl focus:bg-slate-100 focus:text-slate-950 focus:text-xs focus:font-semibold"
 >
-  <!-- Top Navigation Bar -->
-  <header
-    class="topbar bg-slate-900/90 backdrop-blur-md border-b border-slate-800/80 sticky top-0 z-40 shadow-sm"
+  Skip to main content
+</a>
+
+<div class="app-shell min-h-[100dvh] bg-slate-950 text-slate-100 flex">
+  <!-- Mobile Drawer Backdrop -->
+  <div
+    *ngIf="mobileNavOpen()"
+    (click)="closeMobileNav()"
+    class="fixed inset-0 z-40 bg-slate-950/75 backdrop-blur-sm lg:hidden"
+  ></div>
+
+  <!-- Collapsible Sidebar -->
+  <aside
+    aria-label="Primary navigation"
+    class="sidebar fixed inset-y-0 left-0 z-40 lg:sticky lg:top-0 lg:h-[100dvh] bg-slate-950 border-r border-slate-800/90 flex flex-col transition-all duration-200"
+    [ngClass]="[
+      sidebarCollapsed() ? 'lg:w-[72px]' : 'lg:w-60',
+      mobileNavOpen()
+        ? 'translate-x-0 w-64 visible pointer-events-auto'
+        : '-translate-x-full invisible pointer-events-none lg:translate-x-0 lg:visible lg:pointer-events-auto',
+    ]"
   >
-    <div class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
-      <div
-        class="topbar-inner flex flex-wrap items-center justify-between min-h-16 py-2 gap-2 lg:gap-6"
+    <!-- Brand -->
+    <div
+      class="h-14 px-3.5 border-b border-slate-800/90 flex items-center justify-between gap-2 shrink-0"
+    >
+      <a
+        routerLink="/overview"
+        (click)="closeMobileNav()"
+        class="flex items-center gap-2.5 min-w-0 focus:outline-none"
       >
-        <!-- Logo & Brand -->
         <div
-          class="brand flex min-w-0 shrink items-center space-x-2.5 sm:space-x-3.5 cursor-pointer select-none"
-          (click)="selectTab('applications')"
+          class="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0"
         >
-          <div
-            class="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-400 flex items-center justify-center shadow-md shadow-emerald-950/60 ring-1 ring-emerald-400/30"
-          >
-            <app-icon name="zap" className="w-4 h-4 text-white fill-white"></app-icon>
+          <app-icon name="zap" className="w-4 h-4"></app-icon>
+        </div>
+        <div *ngIf="!sidebarCollapsed()" class="min-w-0">
+          <div class="text-sm font-semibold tracking-tight text-slate-50 truncate">Job Applier</div>
+          <div class="text-[10px] text-slate-400 truncate">Control Console</div>
+        </div>
+      </a>
+
+      <button
+        type="button"
+        (click)="toggleSidebar()"
+        class="hidden lg:inline-flex p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-900 transition"
+        [attr.aria-label]="sidebarCollapsed() ? 'Expand sidebar' : 'Collapse sidebar'"
+        [title]="sidebarCollapsed() ? 'Expand sidebar' : 'Collapse sidebar'"
+      >
+        <app-icon name="panel-left" className="w-4 h-4"></app-icon>
+      </button>
+
+      <button
+        type="button"
+        (click)="closeMobileNav()"
+        aria-label="Close navigation menu"
+        class="lg:hidden p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-900 transition"
+      >
+        <app-icon name="x" className="w-4 h-4"></app-icon>
+      </button>
+    </div>
+
+    <!-- Navigation Links -->
+    <nav class="flex-1 overflow-y-auto p-2.5 space-y-1">
+      <a
+        *ngFor="let item of navItems"
+        [routerLink]="item.route"
+        routerLinkActive="bg-slate-900 text-slate-50 border-slate-700/80"
+        (click)="closeMobileNav()"
+        [title]="item.label + ' (Alt+' + item.shortcut + ')'"
+        class="group flex items-center gap-3 px-2.5 py-2 rounded-xl text-xs font-medium text-slate-400 hover:text-slate-100 hover:bg-slate-900/60 border border-transparent transition min-h-[40px]"
+        [class.justify-center]="sidebarCollapsed()"
+      >
+        <app-icon [name]="item.icon" className="w-4 h-4 shrink-0"></app-icon>
+        <span *ngIf="!sidebarCollapsed()" class="flex-1 truncate">{{ item.label }}</span>
+        <span
+          *ngIf="!sidebarCollapsed() && navBadge(item.id) as badge"
+          class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums"
+          [ngClass]="
+            item.id === 'console'
+              ? 'bg-rose-950 text-rose-300 border border-rose-800/70'
+              : 'bg-amber-950 text-amber-300 border border-amber-800/70'
+          "
+        >
+          {{ badge }}
+        </span>
+      </a>
+    </nav>
+
+    <!-- Persistent System Health & Worker Status Footer -->
+    <div class="p-2.5 border-t border-slate-800/90 space-y-2 shrink-0">
+      <div
+        class="rounded-xl bg-slate-900/90 border border-slate-800 p-2.5 flex items-center gap-2.5"
+        [class.justify-center]="sidebarCollapsed()"
+        [title]="state.systemHealthLabel()"
+      >
+        <span
+          class="w-2.5 h-2.5 rounded-full shrink-0"
+          [ngClass]="{
+            'bg-emerald-400': state.systemHealthStatus() === 'healthy',
+            'bg-sky-400 animate-pulse': state.systemHealthStatus() === 'running',
+            'bg-amber-400':
+              state.systemHealthStatus() === 'paused' || state.systemHealthStatus() === 'degraded',
+            'bg-rose-500':
+              state.systemHealthStatus() === 'stopped' ||
+              state.systemHealthStatus() === 'auth_blocked',
+          }"
+        ></span>
+        <div *ngIf="!sidebarCollapsed()" class="min-w-0 flex-1">
+          <div class="text-xs font-semibold text-slate-100 truncate">
+            {{ state.systemHealthLabel() }}
           </div>
-          <div class="flex flex-col">
-            <span
-              class="font-bold text-base tracking-tight text-white flex items-center gap-1.5 leading-none"
-            >
-              JobApplier
-              <span
-                class="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-mono"
-                >NG-21</span
-              >
-            </span>
-            <span class="brand-subtitle text-[11px] text-slate-400 mt-1 font-medium"
-              >Autonomous Application Suite</span
-            >
+          <div class="text-[10px] text-slate-400 truncate">
+            {{ state.connectedPlatformCount() }}/{{ state.totalPlatformCount() }} boards connected
           </div>
         </div>
+      </div>
 
-        <!-- Center: Navigation Tabs -->
-        <nav
-          class="primary-nav order-3 flex min-w-0 w-full items-center gap-1 overflow-visible bg-slate-950/70 p-1 rounded-xl border border-slate-800/80 shadow-inner lg:order-none lg:w-auto lg:gap-1.5 lg:p-1.5"
-          aria-label="Dashboard sections"
+      <div
+        *ngIf="!sidebarCollapsed()"
+        class="flex items-center justify-between gap-1.5 px-1 text-[11px]"
+      >
+        <a
+          [href]="state.api.getExportUrl()"
+          download="job_applier_backup.zip"
+          class="text-slate-400 hover:text-slate-100 inline-flex items-center gap-1 transition"
         >
-          <!-- Applications Tab -->
-          <button
-            type="button"
-            title="Unified applications dashboard"
-            aria-label="Applications dashboard"
-            (click)="selectTab('applications')"
-            [class]="
-              activeTab() === 'applications' || activeTab() === 'queue' || activeTab() === 'tracker'
-                ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
-                : 'text-slate-400 hover:text-slate-200'
-            "
-            class="min-w-0 flex-1 justify-center px-1 py-1.5 text-xs rounded-lg transition-all flex items-center gap-1 select-none sm:flex-none sm:justify-start sm:gap-2 sm:px-4"
-          >
-            <app-icon name="layers" className="w-3.5 h-3.5"></app-icon>
-            <span class="nav-label hidden sm:inline">Applications</span>
-            <span
-              class="hidden sm:inline px-1.5 py-0.2 rounded-full text-[10px] bg-slate-900 border border-slate-700 text-slate-300 font-mono font-bold"
-              [title]="
-                'Total applications: ' +
-                (appFilterCounts().all || stats()?.tracker?.total_records || 0)
-              "
-            >
-              {{ appFilterCounts().all || stats()?.tracker?.total_records || 0 }}
-            </span>
-            <span
-              *ngIf="(appFilterCounts().queued || 0) > 0"
-              class="hidden md:inline px-1 py-0.2 rounded-full text-[9px] bg-emerald-950/60 border border-emerald-800 text-emerald-400 font-mono"
-              [title]="'Queued: ' + (appFilterCounts().queued || 0)"
-            >
-              {{ appFilterCounts().queued }}
-            </span>
-          </button>
-
-          <!-- Metrics Tab -->
-          <button
-            type="button"
-            title="Automation and pipeline metrics"
-            aria-label="Automation metrics"
-            (click)="selectTab('metrics')"
-            [class]="
-              activeTab() === 'metrics'
-                ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
-                : 'text-slate-400 hover:text-slate-200'
-            "
-            class="min-w-0 flex-1 justify-center px-1 py-1.5 text-xs rounded-lg transition-all flex items-center gap-1 select-none sm:flex-none sm:justify-start sm:gap-2 sm:px-4"
-          >
-            <app-icon name="activity" className="w-3.5 h-3.5"></app-icon>
-            <span class="nav-label hidden sm:inline">Metrics</span>
-          </button>
-
-          <!-- Scraper Tab -->
-          <button
-            type="button"
-            title="Scraper configuration"
-            aria-label="Scraper configuration"
-            (click)="selectTab('scraper')"
-            [class]="
-              activeTab() === 'scraper'
-                ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
-                : 'text-slate-400 hover:text-slate-200'
-            "
-            class="min-w-0 flex-1 justify-center px-1 py-1.5 text-xs rounded-lg transition-all flex items-center gap-1 select-none sm:flex-none sm:justify-start sm:gap-2 sm:px-4"
-          >
-            <app-icon name="play-circle" className="w-3.5 h-3.5"></app-icon>
-            <span class="nav-label hidden sm:inline">Scraper</span>
-          </button>
-
-          <!-- Console Tab -->
-          <button
-            type="button"
-            title="Execution console"
-            aria-label="Execution console"
-            (click)="selectTab('console')"
-            [class]="
-              activeTab() === 'console'
-                ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
-                : 'text-slate-400 hover:text-slate-200'
-            "
-            class="min-w-0 flex-1 justify-center px-1 py-1.5 text-xs rounded-lg transition-all flex items-center gap-1 relative select-none sm:flex-none sm:justify-start sm:gap-2 sm:px-4"
-          >
-            <app-icon name="terminal" className="w-3.5 h-3.5"></app-icon>
-            <span class="nav-label hidden sm:inline">Console</span>
-            <span
-              *ngIf="pipelineStatus()?.is_running || automationStatus()?.is_active"
-              class="w-2 h-2 rounded-full bg-emerald-400 animate-ping absolute top-2 right-1.5"
-            ></span>
-          </button>
-
-          <!-- Profile Tab -->
-          <button
-            type="button"
-            title="Candidate profile"
-            aria-label="Candidate profile"
-            (click)="selectTab('profile')"
-            [class]="
-              activeTab() === 'profile'
-                ? 'bg-slate-800 text-emerald-400 shadow-sm font-semibold'
-                : 'text-slate-400 hover:text-slate-200'
-            "
-            class="min-w-0 flex-1 justify-center px-1 py-1.5 text-xs rounded-lg transition-all flex items-center gap-1 select-none sm:flex-none sm:justify-start sm:gap-2 sm:px-4"
-          >
-            <app-icon name="user" className="w-3.5 h-3.5"></app-icon>
-            <span class="nav-label hidden sm:inline">Profile</span>
-          </button>
-        </nav>
-
-        <!-- Right: Action Controls -->
-        <div class="header-actions flex min-w-0 shrink-0 items-center gap-1.5 sm:gap-2">
-          <button
-            type="button"
-            aria-label="Manage platform logins and session cookies"
-            (click)="openAuthModal()"
-            class="px-3.5 py-1.5 bg-slate-950/70 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-xl text-xs font-medium flex items-center gap-2 transition shadow-sm"
-            title="Manage platform logins and session cookies"
-          >
-            <app-icon name="key" className="w-3.5 h-3.5 text-amber-400"></app-icon>
-            <span class="action-label">Logins & Auth</span>
-            <span
-              class="w-1.5 h-1.5 rounded-full"
-              [class]="
-                authStatus()?.platforms?.['linkedin']?.status === 'logged_in'
-                  ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
-                  : 'bg-amber-500'
-              "
-            ></span>
-          </button>
-
-          <!-- Live Browser View (noVNC) -->
-          <button
-            type="button"
-            aria-label="Open live browser view and operator takeover controls"
-            (click)="openTakeoverModal()"
-            class="px-3 py-1.5 bg-slate-950/70 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-xl text-xs font-medium flex items-center gap-1.5 transition shadow-sm"
-            title="Open live browser view and operator takeover controls"
-          >
-            <app-icon name="monitor" className="w-3.5 h-3.5 text-teal-400"></app-icon>
-            <span class="action-label">Live View</span>
-          </button>
-
-          <!-- Notifications Bell -->
-          <button
-            type="button"
-            aria-label="Open alerts and notification history"
-            (click)="openNotificationsDrawer()"
-            class="relative px-3 py-1.5 bg-slate-950/70 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-xl text-xs font-medium flex items-center gap-1.5 transition shadow-sm"
-            title="Open alerts and notification history"
-          >
-            <app-icon name="bell" className="w-3.5 h-3.5 text-amber-400"></app-icon>
-            <span class="action-label">Alerts</span>
-            <span
-              *ngIf="notifService.unreadCount() > 0"
-              class="px-1.5 py-0.2 rounded-full text-[10px] bg-rose-500 text-white font-mono font-bold animate-pulse"
-            >
-              {{ notifService.unreadCount() }}
-            </span>
-          </button>
-
-          <!-- Lower-priority actions stay reachable in a compact menu. -->
-          <div class="more-actions relative">
-            <button
-              #moreActionsButton
-              type="button"
-              class="more-actions-trigger px-3 py-1.5 bg-slate-950/70 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-xl text-xs font-medium flex items-center gap-1.5 transition shadow-sm"
-              aria-label="More actions"
-              aria-controls="more-actions-menu"
-              [attr.aria-expanded]="moreActionsOpen()"
-              (click)="toggleMoreActions()"
-            >
-              <span aria-hidden="true" class="text-base leading-none">⋯</span>
-              <span class="more-actions-label">More</span>
-            </button>
-
-            <div
-              *ngIf="moreActionsOpen()"
-              id="more-actions-menu"
-              class="more-actions-menu absolute right-0 top-full z-50 mt-2 min-w-52 rounded-xl border border-slate-700 bg-slate-900 p-1.5 shadow-xl shadow-slate-950/60"
-              role="menu"
-              aria-label="More actions"
-            >
-              <a
-                [href]="api.getExportUrl()"
-                download
-                role="menuitem"
-                tabindex="0"
-                class="more-actions-item flex min-h-11 w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-200 hover:bg-slate-800 focus:bg-slate-800 focus:outline-none"
-                title="Export all applications and database mappings as a portable .zip backup"
-                (click)="closeMoreActions(true)"
-              >
-                <app-icon name="download" className="h-3.5 w-3.5 text-emerald-400"></app-icon>
-                Export backup
-              </a>
-
-              <button
-                type="button"
-                role="menuitem"
-                class="more-actions-item flex min-h-11 w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-200 hover:bg-slate-800 focus:bg-slate-800 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-                [disabled]="isImporting()"
-                title="Import and merge a backup .zip bundle from another machine"
-                (click)="importInput.click(); closeMoreActions(true)"
-              >
-                <app-icon
-                  [name]="isImporting() ? 'refresh-cw' : 'upload'"
-                  className="h-3.5 w-3.5 text-teal-400"
-                  [class.animate-spin]="isImporting()"
-                ></app-icon>
-                {{ isImporting() ? 'Importing...' : 'Import backup' }}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="more-actions-item flex min-h-11 w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-200 hover:bg-slate-800 focus:bg-slate-800 focus:outline-none"
-                title="View the canonical main resume"
-                aria-label="View main resume"
-                (click)="openResumeViewer()"
-              >
-                <app-icon name="file-text" className="h-3.5 w-3.5 text-emerald-400"></app-icon>
-                View main resume
-              </button>
-              <input
-                #importInput
-                type="file"
-                accept=".zip"
-                class="hidden"
-                [disabled]="isImporting()"
-                (change)="uploadBackup($event)"
-              />
-            </div>
-          </div>
-        </div>
+          <app-icon name="download" className="w-3 h-3"></app-icon>
+          <span>Backup</span>
+        </a>
+        <label
+          class="text-slate-400 hover:text-slate-100 inline-flex items-center gap-1 cursor-pointer transition"
+        >
+          <app-icon name="upload" className="w-3 h-3"></app-icon>
+          <span>{{ state.isImporting() ? 'Importing...' : 'Import' }}</span>
+          <input type="file" accept=".zip" (change)="onImportSelected($event)" class="sr-only" />
+        </label>
       </div>
     </div>
-  </header>
+  </aside>
 
-  <!-- Main resume viewer -->
-  <div
-    *ngIf="resumeModalOpen()"
-    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-sm sm:p-6"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="resume-viewer-title"
-  >
-    <section
-      class="resume-viewer max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-4 shadow-2xl sm:p-7"
+  <!-- Main Workspace Column -->
+  <div class="flex-1 min-w-0 flex flex-col">
+    <!-- Compact Topbar -->
+    <header
+      class="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-slate-950/90 backdrop-blur-md border-b border-slate-800/90 flex items-center justify-between gap-3 shrink-0"
     >
-      <div class="mb-5 flex items-start justify-between gap-4 border-b border-slate-800 pb-4">
-        <div>
-          <p class="text-[10px] font-semibold uppercase tracking-[0.2em] text-emerald-400">
-            Main resume
-          </p>
-          <h2 id="resume-viewer-title" class="mt-1 text-xl font-bold text-white">
-            Canonical resume
-          </h2>
-        </div>
-        <div class="flex items-center gap-2">
-          <div
-            *ngIf="resumeArtifactUrl()"
-            class="flex items-center rounded-xl bg-slate-950 p-1 border border-slate-800 text-xs font-medium"
-            role="tablist"
-            aria-label="Resume view modes"
-          >
-            <button
-              type="button"
-              role="tab"
-              [attr.aria-selected]="resumeViewerMode() === 'structured'"
-              (click)="setResumeViewerMode('structured')"
-              [class]="
-                resumeViewerMode() === 'structured'
-                  ? 'bg-slate-800 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              "
-              class="rounded-lg px-3 py-1 transition"
-            >
-              Structured
-            </button>
-            <button
-              type="button"
-              role="tab"
-              [attr.aria-selected]="resumeViewerMode() === 'preview'"
-              (click)="setResumeViewerMode('preview')"
-              [class]="
-                resumeViewerMode() === 'preview'
-                  ? 'bg-slate-800 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              "
-              class="rounded-lg px-3 py-1 transition flex items-center gap-1"
-            >
-              <app-icon name="file-text" className="h-3 w-3"></app-icon>
-              <span>PDF Preview</span>
-            </button>
-          </div>
-
-          <a
-            *ngIf="resumeArtifactDownloadUrl()"
-            [href]="resumeArtifactDownloadUrl()"
-            download="main-resume.pdf"
-            class="flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-200 transition"
-            title="Download main resume PDF"
-            aria-label="Download main resume PDF"
-          >
-            <app-icon name="download" className="h-3.5 w-3.5"></app-icon>
-            <span>Download PDF</span>
-          </a>
-
-          <button
-            type="button"
-            class="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-emerald-400"
-            aria-label="Close main resume viewer"
-            (click)="closeResumeViewer()"
-          >
-            <app-icon name="x" className="h-5 w-5"></app-icon>
-          </button>
-        </div>
-      </div>
-
-      <div
-        *ngIf="resumeViewStatus() === 'loading'"
-        class="py-12 text-center text-sm text-slate-400"
-        role="status"
-      >
-        Loading main resume...
-      </div>
-      <div
-        *ngIf="resumeViewStatus() === 'generating' || resumeViewStatus() === 'stale'"
-        class="mb-5 rounded-xl border border-amber-500/30 bg-amber-950/30 p-4 text-sm text-amber-100"
-        role="status"
-      >
-        <span *ngIf="resumeViewStatus() === 'stale'; else generatingResume"
-          >The PDF is out of date and is being refreshed safely.</span
-        >
-        <ng-template #generatingResume
-          >Resume PDF is being generated safely. The content below is ready now; the download will
-          become available shortly.</ng-template
-        >
-      </div>
-      <div
-        *ngIf="resumeViewStatus() === 'error'"
-        class="mb-5 rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-100"
-        role="alert"
-      >
-        <p>{{ resumeViewError() || 'Unable to load the main resume.' }}</p>
+      <div class="flex items-center gap-2.5 min-w-0">
         <button
           type="button"
-          class="mt-3 rounded-lg bg-rose-700 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-600"
-          (click)="retryMainResume()"
+          (click)="mobileNavOpen.set(true)"
+          aria-label="Open navigation menu"
+          class="lg:hidden p-2 -ml-1.5 rounded-xl text-slate-300 hover:text-white hover:bg-slate-900 transition"
         >
-          Retry
+          <app-icon name="menu" className="w-5 h-5"></app-icon>
         </button>
-      </div>
 
-      <!-- Inline PDF Preview -->
-      <div
-        *ngIf="resumeViewerMode() === 'preview' && resumeArtifactUrl()"
-        class="resume-pdf-preview flex flex-col min-h-[60vh] h-[72vh]"
-      >
-        <div class="mb-3 flex items-center justify-end gap-2 border-b border-slate-800/80 pb-3">
-          <a
-            *ngIf="resumeArtifactUrl()"
-            [href]="resumeArtifactUrl()"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="flex items-center gap-1 font-mono text-[11px] text-emerald-400 hover:underline"
-            title="Open PDF preview in a new browser tab"
-            aria-label="Open PDF preview in new tab"
-          >
-            <span>Open in new tab</span>
-            <app-icon name="external-link" className="h-3 w-3"></app-icon>
-          </a>
-        </div>
-
-        <iframe
-          [src]="resolveSafeFileUrl(resumeArtifactUrl())"
-          title="Main resume PDF inline preview"
-          class="w-full flex-1 rounded-xl border border-slate-800 bg-slate-950"
-        >
-          <p class="p-4 text-xs text-slate-400">
-            Your browser does not support embedded PDF previews.
-            <a
-              [href]="resumeArtifactUrl()"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="text-emerald-400 underline"
-              >Open in new tab</a
-            >
-            or
-            <a
-              [href]="resumeArtifactDownloadUrl()"
-              download="main-resume.pdf"
-              class="text-emerald-400 underline"
-              >Download PDF</a
-            >.
-          </p>
-        </iframe>
-      </div>
-
-      <ng-container *ngIf="resumeViewerMode() !== 'preview' && mainResume() as resume">
-        <div class="space-y-6 text-sm text-slate-300">
-          <div class="text-center">
-            <h3 class="text-2xl font-bold text-white">{{ resume.contact['name'] }}</h3>
-            <p class="mt-2 text-xs text-slate-400">
-              <span *ngIf="resume.contact['email']">{{ resume.contact['email'] }}</span>
-              <span *ngIf="resume.contact['location']"> · {{ resume.contact['location'] }}</span>
-            </p>
-          </div>
-          <section *ngIf="resume.summary">
-            <h3
-              class="border-b border-slate-700 pb-2 text-xs font-bold uppercase tracking-wider text-emerald-400"
-            >
-              Professional Summary
-            </h3>
-            <p class="whitespace-pre-line leading-6">{{ resume.summary }}</p>
-          </section>
-          <section *ngIf="resume.experience.length">
-            <h3
-              class="border-b border-slate-700 pb-2 text-xs font-bold uppercase tracking-wider text-emerald-400"
-            >
-              Work Experience
-            </h3>
-            <article *ngFor="let job of resume.experience" class="mb-4">
-              <div class="flex flex-wrap justify-between gap-2 font-semibold text-white">
-                <span
-                  >{{ job.role }}<span *ngIf="job.company"> · {{ job.company }}</span></span
-                ><span class="text-xs font-normal text-slate-400">{{ job.dates }}</span>
-              </div>
-              <ul class="mt-2 list-disc space-y-1 pl-5">
-                <li *ngFor="let detail of job.details">{{ detail }}</li>
-              </ul>
-            </article>
-          </section>
-          <section *ngIf="resume.skills.length">
-            <h3
-              class="border-b border-slate-700 pb-2 text-xs font-bold uppercase tracking-wider text-emerald-400"
-            >
-              Technical Skills
-            </h3>
-            <p>{{ resume.skills.join(' · ') }}</p>
-          </section>
-          <section *ngIf="resume.education.institution || resume.education.degree">
-            <h3
-              class="border-b border-slate-700 pb-2 text-xs font-bold uppercase tracking-wider text-emerald-400"
-            >
-              Education
-            </h3>
-            <p class="font-semibold text-white">{{ resume.education.institution }}</p>
-            <p>{{ resume.education.degree }}</p>
-            <p *ngIf="resume.education.details" class="mt-1">{{ resume.education.details }}</p>
-          </section>
-          <section *ngIf="resume.projects.length">
-            <h3
-              class="border-b border-slate-700 pb-2 text-xs font-bold uppercase tracking-wider text-emerald-400"
-            >
-              Open Source &amp; Personal Projects
-            </h3>
-            <article *ngFor="let project of resume.projects" class="mb-3">
-              <a
-                *ngIf="project.url; else plainProject"
-                [href]="project.url"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="font-semibold text-emerald-400 hover:underline"
-                >{{ project.name }}</a
-              >
-              <ng-template #plainProject
-                ><span class="font-semibold text-white">{{ project.name }}</span></ng-template
-              >
-              <span *ngIf="project.description">: {{ project.description }}</span>
-            </article>
-          </section>
-        </div>
-      </ng-container>
-    </section>
-  </div>
-
-  <!-- Content Area -->
-  <main
-    class="dashboard-main flex-1 w-full min-w-0 mx-auto p-3 sm:p-6 lg:p-8"
-    [ngClass]="activeTab() === 'tracker' ? 'max-w-none' : 'max-w-7xl'"
-  >
-    <!-- Toast Notification -->
-    <div
-      *ngIf="toast().visible"
-      class="toast fixed bottom-4 left-3 right-3 sm:bottom-6 sm:left-auto sm:right-6 sm:max-w-md z-50 transition transform duration-300 p-4 rounded-2xl border shadow-2xl flex items-center gap-3 text-xs font-semibold backdrop-blur-xl"
-      [ngClass]="{
-        'bg-emerald-950/90 border-emerald-700/80 text-emerald-200 shadow-emerald-950/50':
-          toast().type === 'success',
-        'bg-rose-950/90 border-rose-700/80 text-rose-200 shadow-rose-950/50':
-          toast().type === 'error',
-        'bg-amber-950/90 border-amber-700/80 text-amber-200 shadow-amber-950/50':
-          toast().type === 'warning',
-        'bg-slate-900/95 border-slate-700/80 text-slate-200': toast().type === 'info',
-      }"
-    >
-      <app-icon
-        [name]="
-          toast().type === 'error'
-            ? 'alert-circle'
-            : toast().type === 'warning'
-              ? 'alert-triangle'
-              : 'check'
-        "
-        className="w-4 h-4 shrink-0"
-      ></app-icon>
-      <span>{{ toast().message }}</span>
-    </div>
-
-    <!-- Persistent Automation Paused / Exception Banner -->
-    <div
-      *ngIf="
-        notifService.isPaused() ||
-        notifService.isStopped() ||
-        automationStatus()?.is_waiting_for_code
-      "
-      role="alert"
-      class="paused-banner mb-6 p-4 rounded-2xl border backdrop-blur-md shadow-xl transition-all duration-300 ring-1"
-      [ngClass]="{
-        'bg-rose-950/60 border-rose-500/80 text-rose-100 ring-rose-500/40 shadow-rose-950/50':
-          notifService.isStopped(),
-        'bg-amber-950/50 border-amber-500/80 text-amber-100 ring-amber-500/40 shadow-amber-950/50':
-          !notifService.isStopped(),
-      }"
-    >
-      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div class="flex items-start gap-3.5 min-w-0">
-          <div
-            class="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border"
+        <div class="flex items-center gap-2 text-xs min-w-0">
+          <span
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium"
             [ngClass]="{
-              'bg-rose-500/20 border-rose-500/40 text-rose-400': notifService.isStopped(),
-              'bg-amber-500/20 border-amber-500/40 text-amber-400': !notifService.isStopped(),
+              'bg-emerald-950/40 border-emerald-800/60 text-emerald-300':
+                state.systemHealthStatus() === 'healthy',
+              'bg-sky-950/40 border-sky-800/60 text-sky-300':
+                state.systemHealthStatus() === 'running',
+              'bg-amber-950/40 border-amber-700/60 text-amber-300':
+                state.systemHealthStatus() === 'paused' ||
+                state.systemHealthStatus() === 'degraded',
+              'bg-rose-950/40 border-rose-800/60 text-rose-300':
+                state.systemHealthStatus() === 'stopped' ||
+                state.systemHealthStatus() === 'auth_blocked',
             }"
           >
-            <app-icon
-              [name]="notifService.isStopped() ? 'square' : 'pause'"
-              className="w-5 h-5"
-            ></app-icon>
-          </div>
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 flex-wrap min-w-0">
-              <span
-                class="text-xs font-bold uppercase tracking-wider px-2 py-0.5 rounded-md border"
-                [ngClass]="{
-                  'bg-rose-500/20 border-rose-500/40 text-rose-300': notifService.isStopped(),
-                  'bg-amber-500/20 border-amber-500/40 text-amber-300': !notifService.isStopped(),
-                }"
-              >
-                {{ automationBannerTitle() }}
-              </span>
-              <span
-                *ngIf="automationStatus()?.step"
-                class="text-xs font-mono font-bold text-slate-300"
-              >
-                • Step: {{ automationStatus()?.step }}
-              </span>
-              <span
-                *ngIf="automationStatus()?.company"
-                class="text-xs font-semibold text-white min-w-0 max-w-full [overflow-wrap:anywhere]"
-              >
-                • {{ automationStatus()?.company }} ({{ automationStatus()?.title }})
-              </span>
-            </div>
-            <p class="text-xs mt-1.5 leading-relaxed text-slate-200 [overflow-wrap:anywhere]">
-              {{ automationStatus()?.message || automationBannerMessage() }}
-            </p>
-          </div>
-        </div>
-
-        <!-- Banner Action Controls -->
-        <div class="flex items-center gap-2 flex-wrap shrink-0">
-          <!-- Resume Button (Disabled if stopped) -->
-          <button
-            *ngIf="notifService.isPaused() && !notifService.isStopped()"
-            (click)="resumeAutomation()"
-            [disabled]="isResumingAutomation() || !runtimeActionEnabled()"
-            class="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs rounded-xl transition shadow flex items-center gap-1.5 disabled:opacity-50"
-            title="Perform safe revalidation and resume automation"
-          >
-            <app-icon name="play" className="w-3.5 h-3.5 fill-current"></app-icon>
-            <span>{{ isResumingAutomation() ? 'Revalidating...' : 'Resume' }}</span>
-          </button>
-
-          <!-- Live Browser View / Takeover -->
-          <button
-            (click)="openTakeoverModal()"
-            class="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-medium flex items-center gap-1.5 transition shadow"
-            title="Open browser viewer to inspect page or take manual control"
-          >
-            <app-icon name="monitor" className="w-3.5 h-3.5 text-teal-400"></app-icon>
-            <span>Browser View</span>
-          </button>
-
-          <!-- Resolve Question / MFA Code -->
-          <button
-            *ngIf="
-              automationStatus()?.app_id &&
-              (automationStatus()?.step?.includes('question') ||
-                automationStatus()?.is_waiting_for_code)
-            "
-            (click)="
-              openResolveModal(automationStatus()?.job_id || automationStatus()?.app_id || '')
-            "
-            class="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-xl transition shadow flex items-center gap-1.5"
-            title="Provide approved answer or submit code"
-          >
-            <app-icon name="key" className="w-3.5 h-3.5"></app-icon>
-            <span>Resolve</span>
-          </button>
-
-          <!-- Skip Job -->
-          <button
-            *ngIf="automationStatus()?.app_id || automationStatus()?.job_id"
-            (click)="skipActiveJob(automationStatus()?.job_id || automationStatus()?.app_id || '')"
-            class="px-3 py-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded-xl text-xs font-medium flex items-center gap-1.5 transition shadow"
-            title="Skip this job and move to next in queue"
-          >
-            <app-icon name="skip-forward" className="w-3.5 h-3.5"></app-icon>
-            <span>Skip</span>
-          </button>
-
-          <!-- Emergency Stop -->
-          <button
-            *ngIf="!notifService.isStopped()"
-            (click)="stopAutomation()"
-            [disabled]="isStoppingAutomation() || !runtimeActionEnabled()"
-            class="px-3 py-1.5 bg-rose-950/80 hover:bg-rose-900 text-rose-300 border border-rose-800 rounded-xl text-xs font-medium flex items-center gap-1.5 transition shadow"
-            title="Emergency halt all automation"
-          >
-            <app-icon name="square" className="w-3.5 h-3.5 fill-current text-rose-400"></app-icon>
-            <span>Stop</span>
-          </button>
+            <span>{{ state.systemHealthLabel() }}</span>
+          </span>
+          <span class="hidden md:inline text-slate-400 text-[11px] truncate">
+            {{ authSession.identityLabel() }}
+          </span>
         </div>
       </div>
-    </div>
 
-    <!-- Persistent Degraded Mode Alert Banner -->
-    <div
-      *ngIf="hasDegradedResources()"
-      role="alert"
-      class="degraded-banner mb-6 p-4 rounded-2xl bg-amber-950/40 border border-amber-500/60 shadow-lg text-amber-200 backdrop-blur-md transition-all duration-300 ring-1 ring-amber-500/30"
-    >
-      <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div class="flex items-start gap-3 min-w-0">
-          <div
-            class="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0 mt-0.5"
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          (click)="state.notificationsDrawerOpen.set(true)"
+          aria-label="Open alerts and notifications"
+          class="relative p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition"
+        >
+          <app-icon name="bell" className="w-4 h-4"></app-icon>
+          <span
+            *ngIf="state.notifService.unreadCount() > 0"
+            class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold flex items-center justify-center tabular-nums"
           >
-            <app-icon name="alert-triangle" className="w-5 h-5"></app-icon>
-          </div>
-          <div class="min-w-0">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="text-xs font-bold uppercase tracking-wider text-amber-300">
-                Service Degraded
-              </span>
-              <span class="text-amber-500">•</span>
-              <span class="text-xs font-medium text-amber-200">
-                Unavailable:
-                <span class="font-bold text-white">{{ degradedResourceNames().join(', ') }}</span>
-              </span>
-            </div>
-            <p class="text-xs text-amber-200/90 mt-1 leading-relaxed">
-              {{ primaryDegradedMessage() }}
-            </p>
-            <div class="flex items-center gap-3 mt-1.5 text-[11px] text-amber-400 font-mono">
-              <span *ngIf="lastAnySuccess()">Last update: {{ lastAnySuccess() }}</span>
-              <span *ngIf="lastAnySuccess()">•</span>
-              <span>Auto-retrying in {{ retryCountdown() }}s (attempt {{ retryAttempt() }})</span>
-            </div>
-          </div>
-        </div>
-        <div class="flex items-center gap-2 shrink-0 self-end md:self-center">
-          <button
-            (click)="retryFailedResources()"
-            [disabled]="isRetrying()"
-            class="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-xl transition shadow flex items-center gap-1.5 disabled:opacity-50 select-none"
-          >
-            <app-icon
-              name="refresh-cw"
-              className="w-3.5 h-3.5"
-              [class.animate-spin]="isRetrying()"
-            ></app-icon>
-            <span>Retry now</span>
-          </button>
-        </div>
+            {{ state.notifService.unreadCount() }}
+          </span>
+        </button>
+
+        <button
+          *ngIf="!authSession.isSessionBlocked()"
+          type="button"
+          (click)="signOut()"
+          [disabled]="authSession.isSigningOut()"
+          class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium inline-flex items-center gap-1.5 transition"
+          title="Sign out of dashboard session"
+        >
+          <app-icon name="log-out" className="w-3.5 h-3.5"></app-icon>
+          <span class="hidden sm:inline">{{
+            authSession.isSigningOut() ? 'Signing out...' : 'Sign out'
+          }}</span>
+        </button>
       </div>
-    </div>
+    </header>
 
-    <!-- Live Browser Automation HUD Monitor -->
-    <div
-      class="mb-6 p-4 rounded-2xl border transition-all duration-300 shadow-lg"
-      [class]="
-        automationStatus()?.is_active
-          ? 'bg-slate-900/90 border-emerald-500/50 shadow-emerald-950/40 ring-1 ring-emerald-500/20'
-          : 'bg-slate-900/60 border-slate-800/80 text-slate-400'
-      "
-    >
-      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-2.5">
-        <div class="hud-summary flex min-w-0 items-center space-x-3">
+    <!-- Global Banners + Routed View -->
+    <main id="main-content" class="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto space-y-5">
+      <!-- Expired / Signed-Out Recovery Gate (Eliminates Silent 401 Loops) -->
+      <div
+        *ngIf="authSession.isSessionBlocked()"
+        role="alert"
+        class="rounded-2xl bg-slate-900 border border-amber-500/60 p-6 max-w-xl mx-auto my-8 space-y-4 shadow-2xl"
+      >
+        <div class="flex items-start gap-3">
           <div
-            class="w-9 h-9 rounded-xl flex items-center justify-center border transition-colors"
-            [class]="
-              automationStatus()?.is_active
-                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400 shadow-sm'
-                : 'bg-slate-800/60 border-slate-700/60 text-slate-400'
-            "
+            class="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0"
           >
-            <app-icon
-              name="activity"
-              className="w-4 h-4"
-              [class.animate-pulse]="automationStatus()?.is_active"
-            ></app-icon>
+            <app-icon name="shield" className="w-5 h-5"></app-icon>
           </div>
-          <div class="min-w-0">
-            <div class="hud-title flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-              <span
-                class="text-xs font-bold uppercase tracking-wider"
-                [class]="automationStatus()?.is_active ? 'text-emerald-400' : 'text-slate-300'"
-              >
-                Live Browser Automator HUD
-              </span>
-              <span class="text-slate-600">•</span>
-              <span
-                class="text-xs font-semibold"
-                [class]="automationStatus()?.is_active ? 'text-slate-100' : 'text-slate-400'"
-              >
-                {{
-                  automationStatus()?.is_active
-                    ? automationStatus()?.company + ' — ' + automationStatus()?.title
-                    : 'Status: Idle / Ready'
-                }}
-              </span>
-            </div>
-            <p
-              class="text-xs mt-0.5"
-              [class]="automationStatus()?.is_active ? 'text-slate-300' : 'text-slate-500'"
-            >
+          <div>
+            <h2 class="text-base font-semibold text-slate-50">
               {{
-                automationStatus()?.is_active
-                  ? automationStatus()?.message
-                  : 'Ready for job applications. Click Auto-Apply on any card below or Auto-Apply Next 5 to run.'
+                authSession.sessionState() === 'signed_out'
+                  ? 'Signed Out'
+                  : authSession.sessionState() === 'forbidden'
+                    ? 'Access Denied'
+                    : 'Session Expired'
+              }}
+            </h2>
+            <p class="text-xs text-slate-300 mt-1 leading-relaxed">
+              {{
+                authSession.authErrorMessage() ||
+                  'Background updates are paused until you re-authenticate.'
               }}
             </p>
           </div>
         </div>
-        <div class="flex items-center space-x-3 text-xs">
-          <span
-            class="px-2.5 py-1 rounded-md border font-mono font-semibold"
-            [class]="
-              automationStatus()?.is_active
-                ? 'bg-slate-800 text-emerald-300 border-emerald-500/30 shadow-sm'
-                : 'bg-slate-950 text-slate-500 border-slate-800'
-            "
-          >
-            {{ automationStatus()?.is_active ? 'Step: ' + automationStatus()?.step : 'Standby' }}
-          </span>
-          <span
-            class="font-mono font-bold text-sm"
-            [class]="automationStatus()?.is_active ? 'text-emerald-400' : 'text-slate-600'"
-          >
-            {{ automationStatus()?.progress_pct || 0 }}%
-          </span>
-        </div>
-      </div>
-      <div
-        class="w-full h-1.5 bg-slate-950 rounded-full overflow-hidden border border-slate-800/40"
-      >
-        <div
-          class="h-full transition-all duration-500 ease-out"
-          [class]="
-            automationStatus()?.is_active
-              ? 'bg-gradient-to-r from-emerald-500 via-teal-400 to-cyan-400'
-              : 'bg-slate-800'
-          "
-          [style.width.%]="automationStatus()?.is_active ? automationStatus()?.progress_pct : 0"
-        ></div>
-      </div>
-
-      <!-- HUD Quick Runtime Controls -->
-      <div
-        class="mt-3 pt-3 border-t border-slate-800/60 flex items-center justify-between flex-wrap gap-2 text-xs"
-      >
-        <div class="flex items-center gap-2">
-          <span class="text-[11px] text-slate-400">Controls:</span>
+        <div class="flex flex-wrap items-center gap-2 pt-1">
           <button
-            *ngIf="!notifService.isPaused()"
-            (click)="pauseAutomation()"
-            [disabled]="isPausingAutomation() || !runtimeActionEnabled()"
-            class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-amber-400 rounded-lg font-medium transition flex items-center gap-1.5"
-            title="Pause automation workers"
+            type="button"
+            (click)="reauthenticate()"
+            [disabled]="authSession.isReauthenticating()"
+            class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
           >
-            <app-icon name="pause" className="w-3 h-3"></app-icon>
-            <span>Pause</span>
-          </button>
-          <button
-            *ngIf="notifService.isPaused() && !notifService.isStopped()"
-            (click)="resumeAutomation()"
-            [disabled]="isResumingAutomation() || !runtimeActionEnabled()"
-            class="px-2.5 py-1 bg-emerald-950 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 rounded-lg font-medium transition flex items-center gap-1.5"
-            title="Resume automation after safe revalidation"
-          >
-            <app-icon name="play" className="w-3 h-3 fill-current"></app-icon>
-            <span>Resume</span>
-          </button>
-          <button
-            *ngIf="!notifService.isStopped()"
-            (click)="stopAutomation()"
-            [disabled]="isStoppingAutomation() || !runtimeActionEnabled()"
-            class="px-2.5 py-1 bg-rose-950/60 hover:bg-rose-900 border border-rose-800 text-rose-300 rounded-lg font-medium transition flex items-center gap-1.5"
-            title="Emergency halt all worker processes"
-          >
-            <app-icon name="square" className="w-3 h-3 fill-current text-rose-400"></app-icon>
-            <span>Emergency Stop</span>
-          </button>
-          <button
-            (click)="clearAutomationState()"
-            [disabled]="isClearingAutomationState() || !runtimeActionEnabled()"
-            class="px-2.5 py-1 bg-amber-950/50 hover:bg-amber-900/60 border border-amber-800 text-amber-300 rounded-lg font-medium transition flex items-center gap-1.5"
-            title="Recover pre-submit jobs; ambiguous submissions remain blocked for explicit resolution"
-          >
-            <app-icon
-              name="rotate-ccw"
-              className="w-3 h-3"
-              [class.animate-spin]="isClearingAutomationState()"
-            ></app-icon>
-            <span>Clear State</span>
+            <app-icon name="log-in" className="w-3.5 h-3.5"></app-icon>
+            <span>{{
+              authSession.isReauthenticating()
+                ? 'Re-authenticating...'
+                : 'Sign In / Re-authenticate'
+            }}</span>
           </button>
         </div>
-
-        <button
-          (click)="openTakeoverModal()"
-          class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg font-medium transition flex items-center gap-1.5"
-          title="Open live browser view"
-        >
-          <app-icon name="monitor" className="w-3 h-3 text-teal-400"></app-icon>
-          <span>Live View & Takeover</span>
-        </button>
       </div>
-    </div>
 
-    <!-- Live Verification Code / 2FA Challenge Banner -->
-    <div
-      *ngIf="automationStatus()?.is_waiting_for_code"
-      class="mb-6 p-4 rounded-2xl bg-amber-950/40 border border-amber-500/60 shadow-lg shadow-amber-950/40 text-amber-200 ring-1 ring-amber-500/30 animate-pulse"
-    >
-      <div class="flex flex-col md:flex-row items-center justify-between gap-4">
-        <div class="flex items-center space-x-3">
-          <div
-            class="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 flex-shrink-0"
-          >
-            <app-icon name="key" className="w-5 h-5"></app-icon>
-          </div>
-          <div>
-            <h4 class="text-sm font-bold text-amber-300">Email / SMS Verification Code Required</h4>
-            <p class="text-xs text-amber-200/80">
-              A security verification code was sent to your email or phone to confirm the
-              application submission.
+      <!-- Degraded Mode Alert Banner -->
+      <div
+        *ngIf="state.hasDegradedResources()"
+        role="alert"
+        class="rounded-2xl bg-amber-950/35 border border-amber-600/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+      >
+        <div class="flex items-start gap-3 min-w-0">
+          <app-icon
+            name="alert-triangle"
+            className="w-4 h-4 text-amber-400 mt-0.5 shrink-0"
+          ></app-icon>
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-amber-200">
+              Service Degraded - {{ state.degradedResourceNames().join(', ') }}
+            </div>
+            <p class="text-xs text-amber-200/80 mt-0.5">{{ state.primaryDegradedMessage() }}</p>
+            <p class="text-[11px] font-mono text-amber-400/90 mt-1">
+              Retrying in {{ state.retryCountdown() }}s (attempt {{ state.retryAttempt() }})
             </p>
           </div>
         </div>
-        <form
-          (ngSubmit)="submitCode()"
-          class="verification-form flex items-center gap-2 w-full md:w-auto"
+        <button
+          type="button"
+          (click)="state.retryFailedResources()"
+          [disabled]="state.isRetrying()"
+          class="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition shrink-0"
         >
+          {{ state.isRetrying() ? 'Retrying...' : 'Retry Now' }}
+        </button>
+      </div>
+
+      <!-- Global Paused / Emergency Stop / Action Required Banner -->
+      <div
+        *ngIf="
+          !authSession.isSessionBlocked() &&
+          (state.notifService.isPaused() ||
+            state.notifService.isStopped() ||
+            state.automationStatus()?.is_waiting_for_code)
+        "
+        role="alert"
+        class="rounded-2xl border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+        [ngClass]="
+          state.notifService.isStopped()
+            ? 'bg-rose-950/45 border-rose-600/60 text-rose-100'
+            : 'bg-amber-950/40 border-amber-600/60 text-amber-100'
+        "
+      >
+        <div class="min-w-0 space-y-1">
+          <div class="text-xs font-semibold uppercase tracking-wider">
+            {{
+              state.notifService.isStopped()
+                ? 'Emergency Stop Active'
+                : state.automationStatus()?.is_waiting_for_code
+                  ? 'Verification Code Required'
+                  : 'Automation Paused'
+            }}
+            <span
+              *ngIf="state.automationStatus()?.company"
+              class="font-normal normal-case text-slate-200"
+            >
+              - {{ state.automationStatus()?.company }}
+            </span>
+          </div>
+          <p class="text-xs text-slate-200 break-words">
+            {{
+              state.automationStatus()?.message ||
+                'Worker automation is paused until you inspect and resume safely.'
+            }}
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
           <input
+            *ngIf="state.automationStatus()?.is_waiting_for_code"
             type="text"
-            [(ngModel)]="verificationCode"
-            name="vCode"
-            placeholder="Enter code"
-            class="min-w-0 flex-1 md:flex-none bg-slate-950 border border-amber-500/40 rounded-xl px-3 py-2 text-sm text-white font-mono placeholder:text-slate-600 focus:outline-none focus:border-amber-400 md:w-40 text-center tracking-widest font-bold"
-            autofocus
-            required
+            [value]="state.verificationCodeInput()"
+            (input)="state.verificationCodeInput.set($any($event.target).value)"
+            placeholder="OTP code"
+            aria-label="Verification code"
+            class="w-28 rounded-lg bg-slate-950 border border-amber-600/60 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none"
           />
           <button
-            type="submit"
-            [disabled]="!runtimeActionEnabled()"
-            class="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold transition shadow whitespace-nowrap disabled:opacity-50"
+            *ngIf="state.automationStatus()?.is_waiting_for_code"
+            type="button"
+            (click)="state.submitVerificationCode()"
+            [disabled]="!state.verificationCodeInput().trim()"
+            class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold disabled:opacity-50 transition"
           >
             Submit Code
           </button>
-        </form>
-      </div>
-    </div>
-
-    <!-- TAB 1: UNIFIED APPLICATIONS DASHBOARD -->
-    <section *ngIf="activeTab() === 'applications' || activeTab() === 'queue'">
-      <!-- Search & Primary Actions Toolbar -->
-      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
-        <div class="relative flex-1 max-w-md">
-          <app-icon
-            name="search"
-            className="w-4 h-4 text-slate-500 absolute left-3.5 top-3"
-          ></app-icon>
-          <input
-            type="text"
-            [ngModel]="searchQuery()"
-            (ngModelChange)="searchQuery.set($event); loadApplications()"
-            placeholder="Search applications by role, company, or URL..."
-            class="w-full bg-slate-900 border border-slate-800 rounded-xl pl-10 pr-4 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 transition shadow-sm"
-          />
-        </div>
-
-        <div class="queue-actions flex items-center flex-wrap gap-2">
-          <!-- Export CSV -->
           <button
+            *ngIf="state.notifService.isPaused() && !state.notifService.isStopped()"
             type="button"
-            (click)="exportCsv()"
-            class="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700/80 rounded-xl text-xs font-semibold transition flex items-center gap-1.5 shadow-sm"
-            title="Export applications dynamically from SQLite as CSV"
+            (click)="state.resumeAutomation()"
+            [disabled]="state.isResumingAutomation()"
+            class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 transition"
           >
-            <app-icon name="download" className="w-3.5 h-3.5 text-emerald-400"></app-icon>
-            <span>Export CSV</span>
+            Resume
           </button>
-
-          <!-- Stale indicator if applications in error but cached items exist -->
-          <span
-            *ngIf="resourceStates().applications.error && applications().length > 0"
-            class="px-2.5 py-1 bg-amber-950/60 border border-amber-800 text-amber-300 text-xs rounded-xl flex items-center gap-1.5 font-medium"
-            title="Displaying cached applications while connection recovers"
-          >
-            <app-icon name="alert-triangle" className="w-3 h-3"></app-icon>
-            <span>Cached Data</span>
-          </span>
-
-          <!-- Refresh -->
           <button
-            (click)="loadInitialData()"
-            class="p-2 bg-slate-900 border border-slate-800 hover:border-slate-700 rounded-xl text-slate-400 hover:text-slate-200 transition"
-            title="Refresh dashboard"
-          >
-            <app-icon
-              name="refresh-cw"
-              className="w-4 h-4"
-              [class.animate-spin]="isLoading()"
-            ></app-icon>
-          </button>
-        </div>
-      </div>
-
-      <!-- Status Filter Pills -->
-      <div class="flex items-center gap-2 overflow-x-auto pb-2 mb-4 scrollbar-thin">
-        <button
-          type="button"
-          (click)="setAppFilter('all')"
-          [class]="
-            appFilter() === 'all'
-              ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50 font-bold'
-              : 'bg-slate-900/80 text-slate-400 hover:text-slate-200 border-slate-800'
-          "
-          class="px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 transition whitespace-nowrap"
-        >
-          <span>All</span>
-          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-950 font-mono">
-            {{ appFilterCounts().all || 0 }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          (click)="setAppFilter('queued')"
-          [class]="
-            appFilter() === 'queued'
-              ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50 font-bold'
-              : 'bg-slate-900/80 text-slate-400 hover:text-slate-200 border-slate-800'
-          "
-          class="px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 transition whitespace-nowrap"
-        >
-          <span class="w-2 h-2 rounded-full bg-teal-400"></span>
-          <span>Queued</span>
-          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-950 font-mono">
-            {{ appFilterCounts().queued || 0 }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          *ngIf="(appFilterCounts().action_required || 0) > 0 || appFilter() === 'action_required'"
-          (click)="setAppFilter('action_required')"
-          [class]="
-            appFilter() === 'action_required'
-              ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 font-bold'
-              : 'bg-amber-950/30 text-amber-400 hover:text-amber-200 border-amber-800/60'
-          "
-          class="px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 transition whitespace-nowrap"
-        >
-          <app-icon name="alert-triangle" className="w-3 h-3 text-amber-400"></app-icon>
-          <span>Action Required</span>
-          <span
-            class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-950 font-mono font-bold text-amber-300"
-          >
-            {{ appFilterCounts().action_required || 0 }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          (click)="setAppFilter('pending')"
-          [class]="
-            appFilter() === 'pending'
-              ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50 font-bold'
-              : 'bg-slate-900/80 text-slate-400 hover:text-slate-200 border-slate-800'
-          "
-          class="px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 transition whitespace-nowrap"
-        >
-          <span>Pending Review</span>
-          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-950 font-mono">
-            {{ appFilterCounts().pending || 0 }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          (click)="setAppFilter('applied')"
-          [class]="
-            appFilter() === 'applied'
-              ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50 font-bold'
-              : 'bg-slate-900/80 text-slate-400 hover:text-slate-200 border-slate-800'
-          "
-          class="px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 transition whitespace-nowrap"
-        >
-          <span>Applied</span>
-          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-950 font-mono">
-            {{ appFilterCounts().applied || 0 }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          (click)="setAppFilter('skipped')"
-          [class]="
-            appFilter() === 'skipped'
-              ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50 font-bold'
-              : 'bg-slate-900/80 text-slate-400 hover:text-slate-200 border-slate-800'
-          "
-          class="px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 transition whitespace-nowrap"
-        >
-          <span>Skipped</span>
-          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-950 font-mono">
-            {{ appFilterCounts().skipped || 0 }}
-          </span>
-        </button>
-      </div>
-
-      <!-- Bulk Actions Bar -->
-      <div
-        class="flex items-center justify-between flex-wrap gap-3 bg-slate-900/70 border border-slate-800 rounded-2xl p-3 mb-6"
-      >
-        <div class="flex items-center gap-3 flex-wrap">
-          <label class="flex items-center gap-2 text-xs text-slate-300 select-none cursor-pointer">
-            <input
-              type="checkbox"
-              [checked]="isAllAppsSelected()"
-              (change)="toggleSelectAllApps()"
-              aria-label="Select all applications"
-              class="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-emerald-500/20 cursor-pointer"
-            />
-            <span>Select All ({{ applications().length }})</span>
-          </label>
-
-          <button
-            *ngIf="selectedAppCount() > 0"
-            (click)="queueSelectedApps()"
-            class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition shadow-sm"
-          >
-            <app-icon name="layers" className="w-3.5 h-3.5"></app-icon>
-            <span>Queue Selected ({{ selectedAppCount() }})</span>
-          </button>
-
-          <button
-            (click)="queueAllPending()"
-            class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-medium flex items-center gap-1.5 transition border border-slate-700/60"
-            title="Enqueue all pending applications into the automation queue"
-          >
-            <app-icon name="play" className="w-3.5 h-3.5 text-emerald-400"></app-icon>
-            <span>Queue All Pending</span>
-          </button>
-
-          <!-- Auto-Apply Next 5 -->
-          <button
-            (click)="triggerBatchApply()"
-            [disabled]="isBatchRunning() || applications().length === 0"
-            class="px-3 py-1.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-md shadow-emerald-950/40"
-          >
-            <app-icon name="zap" className="w-3.5 h-3.5 fill-white"></app-icon>
-            <span>Auto-Apply Next 5</span>
-          </button>
-        </div>
-
-        <div class="flex items-center gap-2 flex-wrap">
-          <!-- Prune Duplicates -->
-          <button
-            (click)="pruneDuplicates()"
-            [disabled]="isPruningDupes() || applications().length === 0"
-            class="px-2.5 py-1.5 bg-purple-950/40 border border-purple-800/80 hover:bg-purple-900/60 text-purple-300 rounded-xl text-xs font-medium transition flex items-center gap-1"
-            title="Purge duplicate application packages with matching roles or URLs"
-          >
-            <app-icon
-              name="copy-check"
-              className="w-3 h-3"
-              [class.animate-spin]="isPruningDupes()"
-            ></app-icon>
-            <span>Prune Duplicates</span>
-          </button>
-
-          <!-- Prune Expired -->
-          <button
-            (click)="pruneInactive()"
-            [disabled]="isPruning() || applications().length === 0"
-            class="px-2.5 py-1.5 bg-amber-950/40 border border-amber-800/80 hover:bg-amber-900/60 text-amber-300 rounded-xl text-xs font-medium transition flex items-center gap-1"
-            title="Purge closed/expired job postings"
-          >
-            <app-icon
-              name="filter-x"
-              className="w-3 h-3"
-              [class.animate-spin]="isPruning()"
-            ></app-icon>
-            <span>Prune Expired</span>
-          </button>
-
-          <!-- EMEA Only Filter -->
-          <button
-            (click)="pruneNonEmea()"
-            [disabled]="isPruningEmea() || applications().length === 0"
-            class="px-2.5 py-1.5 bg-blue-950/40 border border-blue-800/80 hover:bg-blue-900/60 text-blue-300 rounded-xl text-xs font-medium transition flex items-center gap-1"
-            title="Prune applications with US/non-EMEA residency restrictions"
-          >
-            <app-icon
-              name="globe"
-              className="w-3 h-3"
-              [class.animate-spin]="isPruningEmea()"
-            ></app-icon>
-            <span>EMEA Filter</span>
-          </button>
-
-          <!-- Clear Failed -->
-          <button
-            (click)="clearFailed()"
-            class="px-2.5 py-1.5 bg-rose-950/40 border border-rose-800/80 hover:bg-rose-900/60 text-rose-300 rounded-xl text-xs font-medium transition flex items-center gap-1"
-            title="Purge failed application records"
-          >
-            <app-icon name="alert-triangle" className="w-3 h-3"></app-icon>
-            <span>Clear Failed</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Durable automation funnel: intentionally separate from artifact/manual counts. -->
-      <section
-        aria-labelledby="automation-funnel-heading"
-        class="mb-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 shadow-sm"
-      >
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 id="automation-funnel-heading" class="text-sm font-bold text-white">
-              Automation outcomes
-            </h2>
-            <p class="text-[11px] text-slate-500">
-              Verified jobs and attempts are separate from generated artifacts and manual
-              submissions.
-            </p>
-          </div>
-          <span *ngIf="isFunnelLoading()" class="text-[11px] text-slate-500"
-            >Loading metrics...</span
-          >
-          <span *ngIf="funnelError()" class="text-[11px] text-amber-300">{{ funnelError() }}</span>
-        </div>
-        <p *ngIf="automationFunnel()?.runnable_jobs === 0" class="mb-3 text-[11px] text-slate-500">
-          No jobs are runnable right now; an idle Browser View is expected until a job becomes
-          claimable.
-        </p>
-        <div
-          *ngIf="automationFunnel() as funnel"
-          class="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8"
-        >
-          <div
-            title="Distinct application attempts with confirmation evidence"
-            class="rounded-xl border border-emerald-900/60 bg-emerald-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-emerald-300">
-              {{ funnel.verified_autonomous_submissions }}
-            </div>
-            <div class="text-[10px] text-slate-400">Verified autonomous submissions</div>
-          </div>
-          <div
-            title="All automation jobs currently tracked, including terminal jobs"
-            class="rounded-xl border border-slate-800 bg-slate-950/50 p-2"
-          >
-            <div class="text-lg font-bold text-slate-200">{{ funnel.jobs_tracked }}</div>
-            <div class="text-[10px] text-slate-400">Jobs tracked</div>
-          </div>
-          <div
-            title="Jobs eligible for a claim now; zero means the live browser may be idle"
-            class="rounded-xl border border-emerald-900/60 bg-emerald-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-emerald-300">{{ funnel.runnable_jobs }}</div>
-            <div class="text-[10px] text-slate-400">Runnable jobs</div>
-          </div>
-          <div
-            title="Distinct tracked jobs with an attempt or durable event"
-            class="rounded-xl border border-slate-800 bg-slate-950/50 p-2"
-          >
-            <div class="text-lg font-bold text-slate-200">{{ funnel.jobs_with_attempt }}</div>
-            <div class="text-[10px] text-slate-400">Jobs with attempt</div>
-          </div>
-          <div
-            title="All application_attempts rows, including retries"
-            class="rounded-xl border border-blue-900/60 bg-blue-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-blue-300">{{ funnel.total_attempts }}</div>
-            <div class="text-[10px] text-slate-400">Attempt rows (all)</div>
-          </div>
-          <div
-            title="Distinct current jobs blocked on authentication, MFA, or CAPTCHA"
-            class="rounded-xl border border-amber-900/60 bg-amber-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-amber-300">
-              {{ funnel.current_auth_blocked_jobs }}
-            </div>
-            <div class="text-[10px] text-slate-400">Auth-blocked jobs (current)</div>
-          </div>
-          <div
-            title="Distinct current jobs marked site changed or inactive"
-            class="rounded-xl border border-orange-900/60 bg-orange-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-orange-300">
-              {{ funnel.current_site_changed_jobs }}
-            </div>
-            <div class="text-[10px] text-slate-400">Site-changed jobs (current)</div>
-          </div>
-          <div
-            title="Historical attempt rows requiring auth, MFA, or CAPTCHA"
-            class="rounded-xl border border-amber-900/60 bg-amber-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-amber-300">
-              {{ funnel.historical_auth_blocked_attempts }}
-            </div>
-            <div class="text-[10px] text-slate-400">Auth-block attempts (historical)</div>
-          </div>
-          <div
-            title="Historical attempt rows classified as site changed or inactive"
-            class="rounded-xl border border-orange-900/60 bg-orange-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-orange-300">
-              {{ funnel.historical_site_changed_attempts }}
-            </div>
-            <div class="text-[10px] text-slate-400">Site-change attempts (historical)</div>
-          </div>
-          <div
-            title="Distinct current jobs permanently failed"
-            class="rounded-xl border border-rose-900/60 bg-rose-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-rose-300">
-              {{ funnel.current_permanent_failures }}
-            </div>
-            <div class="text-[10px] text-slate-400">Permanent failures (current)</div>
-          </div>
-          <div
-            title="Distinct current jobs waiting for retry"
-            class="rounded-xl border border-blue-900/60 bg-blue-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-blue-300">{{ funnel.current_retry_wait_jobs }}</div>
-            <div class="text-[10px] text-slate-400">Retry-wait jobs (current)</div>
-          </div>
-          <div
-            title="Generated CV/cover-letter artifact folders, including applied folders"
-            class="rounded-xl border border-slate-800 bg-slate-950/50 p-2"
-          >
-            <div class="text-lg font-bold text-slate-200">{{ funnel.generated_artifacts }}</div>
-            <div class="text-[10px] text-slate-400">Generated artifacts</div>
-          </div>
-          <div
-            title="Application rows marked applied manually rather than verified by autonomous browser submission"
-            class="rounded-xl border border-purple-900/60 bg-purple-950/20 p-2"
-          >
-            <div class="text-lg font-bold text-purple-300">{{ funnel.manual_applied }}</div>
-            <div class="text-[10px] text-slate-400">Manual applied rows</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Queue Error State (When fetch failed and no cached applications) -->
-      <div
-        *ngIf="!isLoading() && resourceStates().applications.error && applications().length === 0"
-        class="text-center py-16 bg-rose-950/20 rounded-2xl border border-rose-800/50 p-6 mb-6"
-      >
-        <app-icon name="alert-circle" className="w-12 h-12 text-rose-400 mx-auto mb-3"></app-icon>
-        <h3 class="text-base font-semibold text-rose-200">Unable to load application queue</h3>
-        <p class="text-xs text-rose-300/80 max-w-md mx-auto mt-1 leading-relaxed">
-          {{ resourceStates().applications.error?.message || 'The server could not be reached.' }}
-        </p>
-        <button
-          (click)="retryFailedResources()"
-          class="mt-4 px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold rounded-xl transition inline-flex items-center gap-1.5 shadow"
-        >
-          <app-icon name="refresh-cw" className="w-3.5 h-3.5"></app-icon>
-          <span>Retry loading queue</span>
-        </button>
-      </div>
-
-      <!-- Empty State (Only when resource is ready and applications array is legitimately 0) -->
-      <div
-        *ngIf="
-          !isLoading() &&
-          resourceStates().applications.status === 'ready' &&
-          applications().length === 0
-        "
-        class="text-center py-20 bg-slate-900/40 rounded-2xl border border-dashed border-slate-800"
-      >
-        <app-icon name="inbox" className="w-12 h-12 text-slate-600 mx-auto mb-3"></app-icon>
-        <h3 class="text-base font-semibold text-slate-300">No applications in queue</h3>
-        <p class="text-sm text-slate-500 max-w-sm mx-auto mt-1">
-          Switch to the Scraper tab to search for open roles and automatically tailor resumes.
-        </p>
-      </div>
-
-      <!-- Applications Grid -->
-      <div class="applications-grid grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 lg:gap-5">
-        <div
-          *ngFor="let app of applications(); trackBy: trackByAppId"
-          class="application-card bg-slate-900/90 border border-slate-800 hover:border-emerald-500/40 rounded-2xl p-4 sm:p-5 transition-all duration-300 flex flex-col justify-between shadow-sm hover:shadow-lg hover:shadow-emerald-950/20 group"
-        >
-          <div>
-            <div class="flex items-start justify-between gap-3 mb-2">
-              <div class="flex items-start gap-2.5 min-w-0">
-                <input
-                  type="checkbox"
-                  [checked]="isAppSelected(app.id)"
-                  (click)="$event.stopPropagation()"
-                  (change)="toggleAppSelection(app.id, $event)"
-                  [aria-label]="'Select ' + (app.company || 'application')"
-                  class="mt-1 rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-emerald-500/20 cursor-pointer shrink-0"
-                />
-                <div class="min-w-0">
-                  <h3
-                    class="font-bold text-white text-base leading-snug line-clamp-1 group-hover:text-emerald-300 transition-colors"
-                  >
-                    {{ app.company }}
-                  </h3>
-                  <h4 class="text-xs font-medium text-slate-300 mt-0.5 line-clamp-1">
-                    {{ app.title }}
-                  </h4>
-                </div>
-              </div>
-              <span
-                class="text-[10px] font-mono px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-400 shrink-0"
-              >
-                {{ app.created_at }}
-              </span>
-            </div>
-
-            <!-- Dual Status Badges & Platform -->
-            <div class="flex items-center gap-1.5 flex-wrap my-2">
-              <!-- Application Status -->
-              <span
-                class="px-2 py-0.5 rounded-md border text-[10px] font-semibold uppercase tracking-wider"
-                [ngClass]="appStatusClass(app.status)"
-              >
-                {{ app.status || 'pending' }}
-              </span>
-
-              <!-- Queue Status -->
-              <span
-                class="px-2 py-0.5 rounded-md border text-[10px] font-medium flex items-center gap-1"
-                [ngClass]="appQueueStatusClass(app)"
-              >
-                <span class="w-1.5 h-1.5 rounded-full bg-current"></span>
-                <span>{{ appQueueStatusLabel(app) }}</span>
-              </span>
-
-              <!-- Platform Badge -->
-              <span
-                *ngIf="app.platform"
-                class="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-400 text-[10px]"
-              >
-                {{ app.platform }}
-              </span>
-            </div>
-
-            <!-- Job URL -->
-            <a
-              [href]="app.job_url"
-              target="_blank"
-              class="text-xs text-emerald-400 hover:text-emerald-300 truncate flex items-center gap-1 mb-3 hover:underline"
-            >
-              <span class="truncate">{{ app.job_url }}</span>
-              <app-icon name="external-link" className="w-3 h-3 shrink-0"></app-icon>
-            </a>
-
-            <!-- Cover Letter Snippet -->
-            <div
-              *ngIf="app.cover_letter_preview"
-              class="p-3 bg-slate-950/60 rounded-xl border border-slate-800/80 text-[11px] text-slate-400 leading-relaxed line-clamp-3 mb-4"
-            >
-              "{{ app.cover_letter_preview }}"
-            </div>
-
-            <div
-              class="mb-4 rounded-xl border border-slate-800/80 bg-slate-950/50 p-3"
-              aria-label="Automation status"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <span class="font-semibold text-slate-300"
-                  >Automation: {{ automationStateLabel(app) }}</span
-                >
-                <span class="text-slate-500">Step: {{ automationStepLabel(app) }}</span>
-              </div>
-              <button
-                type="button"
-                class="mt-2 text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 focus:outline-none focus:ring-2 focus:ring-emerald-500/60 rounded"
-                [attr.aria-expanded]="isAutomationHistoryOpen(app.id)"
-                (click)="toggleAutomationHistory(app)"
-              >
-                {{
-                  isAutomationHistoryOpen(app.id)
-                    ? 'Hide execution history'
-                    : 'View execution history'
-                }}
-              </button>
-              <div
-                *ngIf="isAutomationHistoryOpen(app.id)"
-                class="mt-3 border-t border-slate-800 pt-3"
-              >
-                <div
-                  *ngIf="automationHistory()[app.id]?.loading"
-                  class="text-[11px] text-slate-500"
-                >
-                  Loading sanitized history...
-                </div>
-                <div *ngIf="automationHistory()[app.id]?.error" class="text-[11px] text-amber-300">
-                  {{ automationHistory()[app.id]?.error }}
-                </div>
-                <div
-                  *ngIf="
-                    !automationHistory()[app.id]?.loading &&
-                    !automationHistory()[app.id]?.error &&
-                    (automationHistory()[app.id]?.events?.length || 0) === 0
-                  "
-                  class="text-[11px] text-slate-500"
-                >
-                  No automation events recorded for this application.
-                </div>
-                <ol
-                  *ngIf="(automationHistory()[app.id]?.events?.length || 0) > 0"
-                  class="max-h-48 space-y-2 overflow-y-auto pr-1"
-                >
-                  <li
-                    *ngFor="let event of automationHistory()[app.id]?.events"
-                    class="text-[11px] text-slate-400"
-                  >
-                    <div class="flex items-start justify-between gap-2">
-                      <span class="font-semibold text-slate-300">{{
-                        event.event_type || 'event'
-                      }}</span>
-                      <time class="shrink-0 text-[10px] text-slate-600">{{
-                        event.created_at
-                      }}</time>
-                    </div>
-                    <p class="mt-0.5 break-words">
-                      {{ event.message || 'No additional details.' }}
-                    </p>
-                  </li>
-                </ol>
-                <button
-                  *ngIf="automationHistory()[app.id]?.hasMore"
-                  type="button"
-                  class="mt-2 text-[11px] font-semibold text-slate-300 hover:text-white"
-                  (click)="loadMoreAutomationEvents(app)"
-                >
-                  Load older events
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div
-            class="card-actions pt-4 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2"
-          >
-            <div class="flex items-center gap-1.5 flex-wrap">
-              <button
-                (click)="openReviewModal(app.id)"
-                class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold transition flex items-center gap-1"
-                title="Review tailored CV"
-                aria-label="Review tailored CV"
-              >
-                <app-icon name="file-text" className="w-3 h-3"></app-icon>
-                <span>Review CV</span>
-              </button>
-
-              <!-- Queue / Cancel Queue Toggle -->
-              <button
-                type="button"
-                (click)="toggleQueueApp(app, $event)"
-                [class]="
-                  isAppCancellable(app)
-                    ? 'px-3 py-1.5 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 border border-rose-800/60 rounded-xl text-xs font-semibold transition flex items-center gap-1'
-                    : 'px-3 py-1.5 bg-teal-950/40 hover:bg-teal-900/60 text-teal-300 border border-teal-800/60 rounded-xl text-xs font-semibold transition flex items-center gap-1'
-                "
-                [title]="isAppCancellable(app) ? 'Cancel queue job' : 'Add to automation queue'"
-              >
-                <app-icon
-                  [name]="isAppCancellable(app) ? 'x' : 'play'"
-                  className="w-3 h-3"
-                ></app-icon>
-                <span>{{ isAppCancellable(app) ? 'Cancel Queue' : 'Queue' }}</span>
-              </button>
-
-              <!-- Takeover (when action required) -->
-              <button
-                *ngIf="
-                  app.job_state === 'auth_required' ||
-                  app.job_state === 'mfa_required' ||
-                  app.job_state === 'captcha_required' ||
-                  app.automation_state === 'auth_required'
-                "
-                type="button"
-                (click)="openTakeoverForJob(app.job_id, $event)"
-                class="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs transition flex items-center gap-1 shadow-md shadow-amber-950/50 animate-pulse"
-                title="Takeover browser to solve authentication"
-              >
-                <app-icon name="key" className="w-3 h-3"></app-icon>
-                <span>Takeover</span>
-              </button>
-
-              <button
-                *ngIf="!app.pdf_url || app.cv_filename === 'None'"
-                (click)="retriggerCvGeneration(app.id)"
-                [disabled]="isRegeneratingCv()[app.id]"
-                class="px-2.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-semibold transition flex items-center gap-1"
-                title="Generate tailored CV PDF with Gemini"
-              >
-                <app-icon
-                  name="refresh-cw"
-                  className="w-3 h-3"
-                  [class.animate-spin]="isRegeneratingCv()[app.id]"
-                ></app-icon>
-                <span>{{ isRegeneratingCv()[app.id] ? 'Generating...' : 'Generate CV' }}</span>
-              </button>
-            </div>
-
-            <div class="flex items-center gap-1.5">
-              <button
-                (click)="applyForJob(app.id, 'assisted')"
-                [disabled]="isApplying()[app.id]"
-                class="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition flex items-center gap-1 shadow"
-              >
-                <app-icon name="zap" className="w-3 h-3 fill-white"></app-icon>
-                <span>Auto-Apply</span>
-              </button>
-
-              <button
-                (click)="markDone(app.id)"
-                class="p-2 bg-slate-950 hover:bg-slate-800 text-slate-400 hover:text-emerald-400 rounded-xl border border-slate-800 transition"
-                title="Mark as Done and move to applied"
-              >
-                <app-icon name="check" className="w-3.5 h-3.5"></app-icon>
-              </button>
-
-              <button
-                (click)="deleteApp(app.id)"
-                class="p-2 bg-slate-950 hover:bg-rose-950/50 text-slate-400 hover:text-rose-400 rounded-xl border border-slate-800 transition"
-                title="Dismiss application"
-              >
-                <app-icon name="trash-2" className="w-3.5 h-3.5"></app-icon>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div
-        *ngIf="applicationsTotal() > applications().length"
-        class="mt-6 flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 bg-slate-900/70 border border-slate-800 rounded-2xl text-xs text-slate-400"
-      >
-        <span>
-          Showing {{ applications().length | number }} of {{ applicationsTotal() | number }}
-          applications
-        </span>
-        <button
-          type="button"
-          (click)="loadMoreApplications()"
-          [disabled]="!canLoadMoreApplications()"
-          class="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 rounded-xl text-xs font-semibold border border-slate-700 transition"
-        >
-          {{ isLoadingMoreApps() ? 'Loading...' : 'Load More' }}
-        </button>
-      </div>
-    </section>
-
-    <!-- TAB 2: AUTOMATION & PIPELINE METRICS -->
-    <section *ngIf="activeTab() === 'metrics'">
-      <div
-        class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shadow-sm mb-6"
-      >
-        <div
-          class="p-4 border-b border-slate-800 flex items-center justify-between flex-wrap gap-4"
-        >
-          <div>
-            <h3 class="text-base font-bold text-white flex items-center gap-2">
-              <app-icon name="activity" className="w-4 h-4 text-emerald-400"></app-icon>
-              <span>Application Pipeline & Automation Metrics</span>
-            </h3>
-            <p class="text-xs text-slate-400">
-              Track statuses, dates, platforms, and submission proofs.
-            </p>
-          </div>
-          <div class="flex items-center flex-wrap gap-2 sm:gap-3">
-            <button
-              *ngIf="selectedTrackerCount() > 0"
-              (click)="sendSelectedToQueue()"
-              class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition shadow-sm"
-              title="Enqueue selected applications into the automation queue"
-            >
-              <app-icon name="layers" className="w-3.5 h-3.5"></app-icon>
-              <span>Send Selected to Queue ({{ selectedTrackerCount() }})</span>
-            </button>
-            <button
-              *ngIf="filteredTrackerRecords().length > 0"
-              (click)="sendAllToQueue()"
-              class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl text-xs font-medium flex items-center gap-1.5 transition border border-slate-700/60"
-              title="Enqueue all currently displayed applications into the automation queue"
-            >
-              <app-icon name="layers" className="w-3.5 h-3.5"></app-icon>
-              <span>Send All ({{ hasMoreTracker() ? trackerTotal() : filteredTrackerRecords().length }}) to Queue</span>
-            </button>
-            <select
-              [ngModel]="trackerFilter()"
-              (ngModelChange)="trackerFilter.set($event); loadTracker()"
-              class="bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-300 focus:outline-none"
-            >
-              <option value="">All Statuses</option>
-              <option value="applied">Applied</option>
-              <option value="auto_filled">Auto-filled</option>
-              <option value="interviewing">Interviewing</option>
-              <option value="skipped">Skipped</option>
-              <option value="failed">Failed</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="tracker-table-wrap overflow-x-auto">
-          <table class="tracker-table w-full text-left border-collapse text-xs">
-            <thead>
-              <tr
-                class="border-b border-slate-800 bg-slate-950/60 text-slate-400 uppercase tracking-wider text-[10px]"
-              >
-                <th class="py-3.5 px-4 w-10 text-center select-none">
-                  <input
-                    type="checkbox"
-                    [checked]="isAllTrackerSelected()"
-                    (change)="toggleSelectAllTracker()"
-                    aria-label="Select all applications in tracker"
-                    class="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-emerald-500/20 cursor-pointer"
-                  />
-                </th>
-                <th
-                  (click)="toggleSort('timestamp')"
-                  class="py-3.5 px-4 cursor-pointer hover:text-white select-none"
-                >
-                  Date & Time ⇅
-                </th>
-                <th
-                  (click)="toggleSort('company')"
-                  class="py-3.5 px-4 cursor-pointer hover:text-white select-none"
-                >
-                  Company ⇅
-                </th>
-                <th
-                  (click)="toggleSort('title')"
-                  class="py-3.5 px-4 cursor-pointer hover:text-white select-none"
-                >
-                  Role ⇅
-                </th>
-                <th
-                  (click)="toggleSort('platform')"
-                  class="py-3.5 px-4 cursor-pointer hover:text-white select-none"
-                >
-                  Platform ⇅
-                </th>
-                <th
-                  (click)="toggleSort('status')"
-                  class="py-3.5 px-4 cursor-pointer hover:text-white select-none"
-                >
-                  Status ⇅
-                </th>
-                <th
-                  (click)="toggleSort('submission_type')"
-                  class="py-3.5 px-4 cursor-pointer hover:text-white select-none"
-                >
-                  Submission ⇅
-                </th>
-                <th class="py-3.5 px-4 text-right select-none">Actions</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-800/60">
-              <tr
-                *ngFor="let rec of filteredTrackerRecords(); trackBy: trackByTrackerRecord"
-                class="hover:bg-slate-800/40 transition"
-              >
-                <td data-label="Select" class="py-3 px-4 text-center">
-                  <input
-                    type="checkbox"
-                    [checked]="isTrackerSelected(rec.job_url)"
-                    (change)="toggleTrackerSelection(rec.job_url, $event)"
-                    [aria-label]="'Select ' + (rec.company || 'application')"
-                    class="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-emerald-500/20 cursor-pointer"
-                  />
-                </td>
-                <td data-label="Date" class="py-3 px-4 font-mono text-slate-400 text-[11px]">
-                  {{ rec.timestamp }}
-                </td>
-                <td data-label="Company" class="py-3 px-4 font-bold text-white">
-                  {{ rec.company || '—' }}
-                </td>
-                <td data-label="Role" class="py-3 px-4 text-slate-300 max-w-xs truncate">
-                  {{ rec.title || '—' }}
-                </td>
-                <td data-label="Platform" class="py-3 px-4">
-                  <span
-                    class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
-                    [class]="getPlatformBadgeClass(rec.platform)"
-                  >
-                    {{ rec.platform || 'Generic' }}
-                  </span>
-                </td>
-                <td data-label="Status" class="py-3 px-4">
-                  <select
-                    [ngModel]="rec.status"
-                    (ngModelChange)="updateTrackerStatus(rec.job_url, $event)"
-                    class="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-slate-300 focus:outline-none"
-                  >
-                    <option value="pending">Pending</option>
-                    <option value="applied">Applied</option>
-                    <option value="auto_filled">Auto-filled</option>
-                    <option value="filled_only">Filled Only</option>
-                    <option value="interviewing">Interviewing</option>
-                    <option value="offered">Offered</option>
-                    <option value="rejected">Rejected</option>
-                    <option value="skipped">Skipped</option>
-                  </select>
-                </td>
-                <td data-label="Submission" class="py-3 px-4 text-slate-400 text-[11px]">
-                  {{ rec.submission_type || 'manual' }}
-                </td>
-                <td data-label="Actions" class="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                  <button
-                    *ngIf="rec.folder_name"
-                    (click)="openDiagnostics(rec.folder_name)"
-                    class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] transition"
-                  >
-                    Diagnostics
-                  </button>
-                  <button
-                    (click)="requeueApp(rec)"
-                    class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] transition"
-                  >
-                    Send to Queue
-                  </button>
-                </td>
-              </tr>
-              <tr *ngIf="resourceStates().tracker.error && trackerRecords().length === 0">
-                <td colspan="8" class="py-10 text-center text-rose-400">
-                  <div class="flex flex-col items-center gap-2">
-                    <span class="font-semibold text-rose-200"
-                      >Unable to load application tracker</span
-                    >
-                    <span class="text-xs text-rose-300/80 max-w-md">
-                      {{ resourceStates().tracker.error?.message || 'Server connection failed.' }}
-                    </span>
-                    <button
-                      (click)="retryFailedResources()"
-                      class="mt-2 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition"
-                    >
-                      <app-icon name="refresh-cw" className="w-3 h-3"></app-icon>
-                      <span>Retry tracker</span>
-                    </button>
-                  </div>
-                </td>
-              </tr>
-              <tr
-                *ngIf="
-                  resourceStates().tracker.status === 'ready' &&
-                  filteredTrackerRecords().length === 0
-                "
-              >
-                <td colspan="8" class="py-8 text-center text-slate-500">
-                  No applications recorded in tracker.
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div
-          *ngIf="hasMoreTracker()"
-          class="p-4 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400"
-        >
-          <span>
-            Showing {{ trackerRecords().length | number }} of {{ trackerTotal() | number }}
-            records
-          </span>
-          <button
+            *ngIf="state.automationStatus()?.job_id || state.automationStatus()?.app_id"
             type="button"
-            (click)="loadMoreTracker()"
-            [disabled]="!canLoadMoreTracker()"
-            class="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 rounded-xl text-xs font-semibold border border-slate-700 transition"
+            (click)="
+              state.openResolveModal(
+                state.automationStatus()?.job_id || state.automationStatus()?.app_id || ''
+              )
+            "
+            class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
           >
-            {{ isLoadingMoreTracker() ? 'Loading...' : 'Load More' }}
+            Resolve
           </button>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 3: SCRAPER CONFIGURATION -->
-    <section *ngIf="activeTab() === 'scraper'" class="max-w-4xl mx-auto">
-      <div
-        class="responsive-panel bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 shadow-sm mb-6"
-      >
-        <h3 class="text-base font-bold text-white mb-1 flex items-center gap-2">
-          <app-icon name="play-circle" className="w-4 h-4 text-emerald-400"></app-icon>
-          <span>Scraper & Application Pipeline</span>
-        </h3>
-        <p class="text-xs text-slate-400 mb-5">
-          Search jobs across multiple platforms, tailor resumes with Gemini 3.8-Flash, and queue
-          packages.
-        </p>
-
-        <div class="space-y-4">
-          <!-- Roles -->
-          <div>
-            <label class="block text-xs font-semibold text-slate-300 mb-1.5"
-              >Target Job Roles (Comma-Separated)</label
-            >
-            <input
-              type="text"
-              [(ngModel)]="scraperTerms"
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 transition"
-            />
-          </div>
-
-          <!-- Locations & Limit -->
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div class="sm:col-span-2">
-              <label class="block text-xs font-semibold text-slate-300 mb-1.5"
-                >Locations (Comma-Separated)</label
-              >
-              <input
-                type="text"
-                [(ngModel)]="scraperLocations"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 transition"
-              />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1.5"
-                >Results Per Term</label
-              >
-              <input
-                type="number"
-                [(ngModel)]="scraperLimit"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 transition"
-              />
-            </div>
-          </div>
-
-          <!-- Region & Country Scope -->
-          <div class="pt-3 border-t border-slate-800 space-y-3">
-            <div class="flex items-center justify-between">
-              <label class="block text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-                <app-icon name="map-pin" className="w-3.5 h-3.5 text-emerald-400"></app-icon>
-                <span>Geographic Scope & Regional Filter</span>
-              </label>
-              <span class="text-[10px] text-slate-500 font-mono"
-                >Filters out non-matching regions & residency restrictions</span
-              >
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <select
-                [(ngModel)]="scraperRegion"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-              >
-                <option value="EMEA">🌍 EMEA & Global Remote (Default)</option>
-                <option value="EUROPE">🇪🇺 Europe & UK Only</option>
-                <option value="ROMANIA">🇷🇴 Romania Only</option>
-                <option value="USA">🇺🇸 United States & Canada</option>
-                <option value="GLOBAL">🌐 Worldwide / Any Region</option>
-                <option value="CUSTOM">⚙️ Custom Country Selection</option>
-              </select>
-
-              <input
-                type="text"
-                [(ngModel)]="scraperCountries"
-                placeholder="Optional countries: Romania, Germany, UK, Switzerland..."
-                class="sm:col-span-2 w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500 placeholder:text-slate-600"
-              />
-            </div>
-          </div>
-
-          <!-- Platforms -->
-          <div class="pt-3 border-t border-slate-800">
-            <label class="block text-xs font-semibold text-slate-300 mb-2"
-              >Job Boards & ATS Sources</label
-            >
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-              <label
-                *ngFor="
-                  let s of [
-                    'linkedin',
-                    'indeed',
-                    'glassdoor',
-                    'ejobs',
-                    'bestjobs',
-                    'hipo',
-                    'undelucram',
-                    'jooble',
-                    'google',
-                    'greenhouse',
-                    'lever',
-                    'remote',
-                  ]
-                "
-                class="flex items-center space-x-2 bg-slate-950 p-2 rounded-lg border border-slate-800 cursor-pointer hover:border-slate-700 transition"
-              >
-                <input
-                  type="checkbox"
-                  [checked]="scraperSites().includes(s)"
-                  (change)="toggleSite(s)"
-                  class="rounded text-emerald-500 bg-slate-900 border-slate-700 focus:ring-0"
-                />
-                <span class="capitalize font-medium text-slate-300">{{ s }}</span>
-              </label>
-            </div>
-          </div>
-
-          <!-- Options -->
-          <div
-            class="pt-3 border-t border-slate-800 flex flex-wrap items-center gap-6 text-xs text-slate-300"
-          >
-            <label class="flex items-center space-x-2 cursor-pointer">
-              <input
-                type="checkbox"
-                [(ngModel)]="scraperRemote"
-                class="rounded border-slate-800 bg-slate-950 text-teal-400 focus:ring-teal-500"
-              />
-              <span class="text-teal-300 font-medium flex items-center gap-1.5">
-                <app-icon name="globe" className="w-3.5 h-3.5"></app-icon>
-                <span>Remote positions only</span>
-              </span>
-            </label>
-            <label class="flex items-center space-x-2 cursor-pointer">
-              <input
-                type="checkbox"
-                [(ngModel)]="scraperAutoApply"
-                class="rounded border-slate-800 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
-              />
-              <span>⚡ Auto-Apply browser immediately as packages are generated</span>
-            </label>
-          </div>
-
           <button
-            (click)="startPipeline()"
-            [disabled]="pipelineStatus()?.is_running"
-            class="w-full py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white rounded-xl text-sm font-semibold transition shadow-lg shadow-emerald-950/40 flex items-center justify-center gap-2 disabled:opacity-50 mt-4"
+            *ngIf="state.automationStatus()?.job_id || state.automationStatus()?.app_id"
+            type="button"
+            (click)="
+              state.skipJob(
+                state.automationStatus()?.job_id || state.automationStatus()?.app_id || ''
+              )
+            "
+            class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition"
           >
-            <span>{{
-              pipelineStatus()?.is_running
-                ? 'Pipeline Running in Background...'
-                : 'Start Scraping & Application Pipeline'
-            }}</span>
+            Skip
           </button>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 4: CONSOLE -->
-    <section *ngIf="activeTab() === 'console'" class="max-w-6xl mx-auto">
-      <div
-        class="console-panel bg-slate-900 border border-slate-800 rounded-2xl p-3 sm:p-5 shadow-lg flex flex-col h-[75dvh]"
-      >
-        <!-- Console Header & Filters -->
-        <div
-          class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-800"
-        >
-          <div class="flex items-center space-x-3">
-            <div class="flex items-center space-x-1.5 px-1 py-1">
-              <span class="w-3 h-3 rounded-full bg-rose-500/80"></span>
-              <span class="w-3 h-3 rounded-full bg-amber-500/80"></span>
-              <span class="w-3 h-3 rounded-full bg-emerald-500/80"></span>
-            </div>
-            <div>
-              <div class="flex items-center space-x-2">
-                <h3 class="text-sm font-bold text-white tracking-wide">Live Execution Console</h3>
-                <span
-                  class="px-2 py-0.5 rounded text-[10px] font-semibold border font-mono"
-                  [class]="
-                    pipelineStatus()?.is_running || automationStatus()?.is_active
-                      ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
-                      : 'bg-slate-950 text-slate-500 border-slate-800'
-                  "
-                >
-                  {{
-                    pipelineStatus()?.is_running
-                      ? 'Pipeline: Running'
-                      : automationStatus()?.is_active
-                        ? 'Automator: Active'
-                        : 'System: Idle'
-                  }}
-                </span>
-              </div>
-              <p class="text-xs text-slate-500">
-                Real-time events, AI tailoring status, browser actions, and diagnostic traces
-              </p>
-            </div>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-2 text-xs">
-            <select
-              [(ngModel)]="consoleCategory"
-              class="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-slate-300 focus:outline-none"
-            >
-              <option value="">All Categories</option>
-              <option value="Pipeline">Pipeline</option>
-              <option value="Auto-Apply">Auto-Apply</option>
-              <option value="Auth">Auth & Sessions</option>
-              <option value="Scraper">Scrapers</option>
-              <option value="System">System</option>
-            </select>
-
-            <select
-              [(ngModel)]="consoleLevel"
-              class="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-slate-300 focus:outline-none"
-            >
-              <option value="">All Levels</option>
-              <option value="INFO">Info</option>
-              <option value="SUCCESS">Success</option>
-              <option value="WARN">Warnings</option>
-              <option value="ERROR">Errors</option>
-            </select>
-
-            <label
-              class="flex items-center space-x-1.5 px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-400 cursor-pointer"
-            >
-              <input
-                type="checkbox"
-                [(ngModel)]="consoleAutoScroll"
-                class="rounded text-emerald-500 bg-slate-900 border-slate-700 w-3.5 h-3.5"
-              />
-              <span class="text-[11px]">Auto-scroll</span>
-            </label>
-
-            <button
-              (click)="clearConsoleLogs()"
-              class="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white rounded-xl text-xs font-medium transition flex items-center gap-1.5"
-            >
-              <app-icon name="trash-2" className="w-3.5 h-3.5"></app-icon>
-              <span>Clear</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- Terminal Body -->
-        <div
-          #consoleContainer
-          class="flex-1 bg-slate-950 font-mono text-xs text-slate-300 p-4 rounded-xl border border-slate-800/80 overflow-y-auto space-y-1.5 mt-4"
-        >
-          <div
-            *ngFor="let log of filteredLogs()"
-            class="console-log flex flex-wrap sm:flex-nowrap items-start gap-x-2.5 gap-y-1 leading-relaxed text-[11px] hover:bg-slate-900/60 p-0.5 rounded transition-colors"
-          >
-            <span class="text-slate-600 text-[10px] shrink-0 pt-0.5 select-none">{{
-              log.time
-            }}</span>
-            <span
-              class="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider shrink-0 select-none"
-              [class]="
-                log.level === 'SUCCESS'
-                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
-                  : log.level === 'ERROR'
-                    ? 'bg-rose-950 text-rose-300 border border-rose-800'
-                    : log.level === 'WARN'
-                      ? 'bg-amber-950 text-amber-300 border border-amber-800'
-                      : 'bg-slate-800 text-sky-300 border border-slate-700'
-              "
-            >
-              {{ log.level }}
-            </span>
-            <span class="text-slate-400 font-semibold shrink-0"
-              >[{{ log.category || 'System' }}]</span
-            >
-            <span class="text-slate-200 flex-1 break-words select-text">{{ log.message }}</span>
-          </div>
-
-          <div
-            *ngIf="filteredLogs().length === 0"
-            class="text-slate-600 italic text-[11px] p-6 text-center"
-          >
-            No recent activity matching filter.
-          </div>
-        </div>
-
-        <!-- Footer -->
-        <div class="pt-3 flex items-center justify-between text-[11px] text-slate-500 font-mono">
-          <span>Showing {{ filteredLogs().length }} log events</span>
-          <span
-            >Live Stream:
-            {{
-              pipelineStatus()?.is_running || automationStatus()?.is_active ? 'Active' : 'Polling'
-            }}</span
-          >
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 5: PROFILE -->
-    <section *ngIf="activeTab() === 'profile'" class="max-w-3xl mx-auto">
-      <!-- Profile Error State -->
-      <div
-        *ngIf="!isLoading() && resourceStates().profile.error && !profile()"
-        class="text-center py-16 bg-rose-950/20 rounded-2xl border border-rose-800/50 p-6 mb-6"
-      >
-        <app-icon name="alert-circle" className="w-12 h-12 text-rose-400 mx-auto mb-3"></app-icon>
-        <h3 class="text-base font-semibold text-rose-200">Unable to load candidate profile</h3>
-        <p class="text-xs text-rose-300/80 max-w-md mx-auto mt-1 leading-relaxed">
-          {{ resourceStates().profile.error?.message || 'The server could not be reached.' }}
-        </p>
-        <button
-          (click)="retryFailedResources()"
-          class="mt-4 px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold rounded-xl transition inline-flex items-center gap-1.5 shadow"
-        >
-          <app-icon name="refresh-cw" className="w-3.5 h-3.5"></app-icon>
-          <span>Retry loading profile</span>
-        </button>
-      </div>
-
-      <div
-        *ngIf="profile()"
-        class="responsive-panel bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 shadow-sm"
-      >
-        <div
-          class="profile-heading flex flex-wrap items-start justify-between gap-3 mb-5 pb-4 border-b border-slate-800"
-        >
-          <div>
-            <h3 class="text-base font-bold text-white flex items-center gap-2">
-              <app-icon name="user" className="w-4 h-4 text-emerald-400"></app-icon>
-              <span>Candidate Autofill Profile</span>
-            </h3>
-            <p class="text-xs text-slate-400 mt-0.5">
-              Customize your contact details, URLs, and automated screening answers.
-            </p>
-          </div>
-          <button
-            (click)="saveProfile()"
-            class="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold transition shadow"
-          >
-            Save Profile
-          </button>
-        </div>
-
-        <div class="space-y-4 text-xs">
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-slate-400 mb-1">Full Name</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.full_name"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-            <div>
-              <label class="block text-slate-400 mb-1">Email</label>
-              <input
-                type="email"
-                [(ngModel)]="profile()!.email"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-slate-400 mb-1">Phone</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.phone"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-            <div>
-              <label class="block text-slate-400 mb-1">City</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.city"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-slate-400 mb-1">LinkedIn URL</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.linkedin_url"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-            <div>
-              <label class="block text-slate-400 mb-1">GitHub URL</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.github_url"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-slate-400 mb-1">Current Company</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.current_company"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-            <div>
-              <label class="block text-slate-400 mb-1">Current Title</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.current_title"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-slate-400 mb-1">Notice Period</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.notice_period"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-            <div>
-              <label class="block text-slate-400 mb-1">Salary Expectation</label>
-              <input
-                type="text"
-                [(ngModel)]="profile()!.salary_expectation"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none"
-              />
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <!-- SIDE-BY-SIDE REVIEW MODAL -->
-  <div
-    *ngIf="selectedApp()"
-    class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-950/80 backdrop-blur-md"
-  >
-    <div
-      class="review-dialog bg-slate-900 border border-slate-800 w-full max-w-6xl h-[100dvh] sm:h-auto sm:max-h-[92dvh] rounded-none sm:rounded-3xl overflow-hidden shadow-2xl flex flex-col"
-    >
-      <!-- Modal Header -->
-      <div
-        class="modal-header p-3 sm:p-5 border-b border-slate-800 flex items-start sm:items-center justify-between gap-3"
-      >
-        <div>
-          <h3 class="text-base font-bold text-white flex items-center gap-2">
-            <span>{{ selectedApp()?.company }}</span> —
-            <span class="text-slate-400">{{ selectedApp()?.title }}</span>
-          </h3>
           <a
-            [href]="selectedApp()?.job_url"
-            target="_blank"
-            class="text-xs text-emerald-400 hover:underline flex items-center gap-1 truncate block max-w-xl mt-0.5"
+            routerLink="/live-view"
+            class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition"
           >
-            <span class="truncate">{{ selectedApp()?.job_url }}</span>
-            <app-icon name="external-link" className="w-3 h-3 shrink-0"></app-icon>
+            Live View
           </a>
         </div>
-        <div class="flex items-center gap-2">
-          <button
-            (click)="applyForJob(selectedApp()!.id, 'assisted')"
-            class="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow flex items-center gap-1.5"
-          >
-            <app-icon name="zap" className="w-3.5 h-3.5 fill-white"></app-icon>
-            <span class="modal-action-label">Auto-Apply Now</span>
-          </button>
-          <button
-            (click)="closeReviewModal()"
-            class="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition"
-          >
-            <app-icon name="x" className="w-5 h-5"></app-icon>
-          </button>
-        </div>
       </div>
 
-      <!-- Modal Body -->
-      <div
-        class="review-body flex-1 grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-6 p-3 sm:p-6 overflow-y-auto"
-      >
-        <!-- Left: PDF Preview -->
-        <div
-          class="pdf-panel flex flex-col h-[60dvh] sm:h-[600px] border border-slate-800 rounded-2xl overflow-hidden bg-slate-950"
-        >
-          <div
-            class="p-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between text-xs"
-          >
-            <span class="font-semibold text-slate-300">📄 Tailored Resume PDF Preview</span>
-            <div class="flex items-center gap-2">
-              <button
-                (click)="retriggerCvGeneration(selectedApp()!.id)"
-                [disabled]="isRegeneratingCv()[selectedApp()!.id]"
-                class="px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 rounded-lg text-xs font-semibold transition flex items-center gap-1.5"
-                title="Re-tailor resume and generate a fresh PDF using Gemini 3.8-Flash"
-              >
-                <app-icon
-                  name="refresh-cw"
-                  className="w-3 h-3"
-                  [class.animate-spin]="isRegeneratingCv()[selectedApp()!.id]"
-                ></app-icon>
-                <span>{{
-                  isRegeneratingCv()[selectedApp()!.id]
-                    ? 'Generating...'
-                    : selectedApp()?.cv_pdf_url
-                      ? 'Regenerate CV'
-                      : 'Generate CV Now'
-                }}</span>
-              </button>
-              <a
-                *ngIf="selectedApp()?.cv_pdf_url"
-                [href]="resolveFileUrl(selectedApp()?.cv_pdf_url)"
-                target="_blank"
-                class="text-emerald-400 hover:underline font-mono flex items-center gap-1 text-[11px]"
-              >
-                <span>Open in new tab</span>
-                <app-icon name="external-link" className="w-3 h-3"></app-icon>
-              </a>
-            </div>
-          </div>
-          <iframe
-            *ngIf="selectedApp()?.cv_pdf_url"
-            [src]="resolveSafeFileUrl(selectedApp()?.cv_pdf_url)"
-            class="w-full h-full border-none"
-          ></iframe>
-          <div
-            *ngIf="!selectedApp()?.cv_pdf_url"
-            class="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3"
-          >
-            <span class="text-4xl">📄</span>
-            <p class="text-sm font-semibold text-slate-300">No CV PDF generated yet</p>
-            <p class="text-xs text-slate-500 max-w-sm">
-              The application package does not have a compiled PDF resume. Click below to analyze
-              the job description and generate a tailored resume with Gemini 3.8-Flash.
-            </p>
-            <button
-              (click)="retriggerCvGeneration(selectedApp()!.id)"
-              [disabled]="isRegeneratingCv()[selectedApp()!.id]"
-              class="px-4 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white rounded-xl text-xs font-bold transition shadow flex items-center gap-2"
-            >
-              <app-icon name="zap" className="w-3.5 h-3.5 fill-white"></app-icon>
-              <span>{{
-                isRegeneratingCv()[selectedApp()!.id]
-                  ? 'Generating CV...'
-                  : '⚡ Generate Tailored CV'
-              }}</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- Right: Cover Letter & Bookmarklet -->
-        <div class="letter-panel flex flex-col h-[70dvh] sm:h-[600px] space-y-4">
-          <!-- Cover Letter -->
-          <div
-            class="flex-1 flex flex-col border border-slate-800 rounded-2xl overflow-hidden bg-slate-950"
-          >
-            <div
-              class="p-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between text-xs"
-            >
-              <span class="font-semibold text-slate-300 flex items-center gap-1.5">
-                <app-icon name="mail" className="w-3.5 h-3.5 text-cyan-400"></app-icon>
-                <span>Tailored Cover Letter</span>
-              </span>
-              <div class="space-x-2">
-                <button
-                  (click)="copyText(selectedApp()?.cover_letter, 'Cover letter copied!')"
-                  class="text-slate-300 hover:text-white transition"
-                >
-                  Copy
-                </button>
-                <button
-                  (click)="saveCoverLetter()"
-                  class="text-emerald-400 hover:text-emerald-300 font-semibold transition"
-                >
-                  Save
-                </button>
-              </div>
-            </div>
-            <textarea
-              [(ngModel)]="selectedApp()!.cover_letter"
-              class="flex-1 p-4 bg-slate-950 text-slate-300 font-mono text-xs leading-relaxed focus:outline-none resize-none"
-            ></textarea>
-          </div>
-
-          <!-- Bookmarklet Box -->
-          <div class="p-4 bg-slate-950 border border-slate-800 rounded-2xl">
-            <div
-              class="bookmark-heading flex flex-wrap items-center justify-between gap-2 mb-2 text-xs"
-            >
-              <span class="font-bold text-slate-200 flex items-center gap-1.5">
-                <app-icon name="bookmark" className="w-3.5 h-3.5 text-amber-400"></app-icon>
-                <span>1-Click In-Browser Bookmarklet</span>
-              </span>
-              <div class="flex items-center gap-2">
-                <a
-                  [href]="selectedApp()?.bookmarklet"
-                  (click)="
-                    $event.preventDefault();
-                    copyText(
-                      selectedApp()?.bookmarklet,
-                      'Bookmarklet copied! Or drag to bookmarks bar.'
-                    )
-                  "
-                  class="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 rounded-lg border border-amber-500/30 text-xs font-semibold cursor-grab"
-                >
-                  ⚡ Drag to Bookmarks
-                </a>
-                <button
-                  (click)="copyText(selectedApp()?.bookmarklet, 'Bookmarklet copied!')"
-                  class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs transition"
-                >
-                  Copy Code
-                </button>
-              </div>
-            </div>
-            <input
-              type="text"
-              readonly
-              [value]="selectedApp()?.bookmarklet"
-              (click)="copyText(selectedApp()?.bookmarklet, 'Bookmarklet copied!')"
-              class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-[10px] font-mono text-slate-400 select-all"
-            />
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- AUTHENTICATION & SESSIONS MODAL -->
-  <div
-    *ngIf="authModalOpen()"
-    class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-950/80 backdrop-blur-md"
-  >
-    <div
-      class="auth-dialog bg-slate-900 border border-slate-800 w-full max-w-xl max-h-[100dvh] sm:max-h-[92dvh] rounded-none sm:rounded-3xl overflow-hidden shadow-2xl flex flex-col"
-    >
-      <div
-        class="auth-header p-4 sm:p-6 border-b border-slate-800 flex items-start justify-between gap-3"
-      >
-        <div class="flex items-center space-x-3">
-          <div
-            class="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400"
-          >
-            <app-icon name="shield-check" className="w-5 h-5"></app-icon>
-          </div>
-          <div>
-            <h3 class="text-base font-bold text-white">Platform Authentication & Sessions</h3>
-            <p class="text-xs text-slate-400">
-              Log in once to store session tokens in .browser_profile/
-            </p>
-          </div>
-        </div>
-        <button
-          (click)="authModalOpen.set(false)"
-          class="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition"
-        >
-          <app-icon name="x" className="w-5 h-5"></app-icon>
-        </button>
-      </div>
-
-      <div class="auth-body p-4 sm:p-6 space-y-4 overflow-y-auto">
-        <button
-          (click)="syncDesktopChrome()"
-          [disabled]="isSyncingAuth()"
-          class="w-full py-2.5 bg-gradient-to-r from-teal-700 to-emerald-700 hover:from-teal-600 hover:to-emerald-600 text-white rounded-2xl text-xs font-bold transition shadow flex items-center justify-center gap-2"
-        >
-          <app-icon
-            name="refresh-cw"
-            className="w-3.5 h-3.5"
-            [class.animate-spin]="isSyncingAuth()"
-          ></app-icon>
-          <span>{{
-            isSyncingAuth()
-              ? 'Importing Desktop Sessions...'
-              : '1-Click Sync Sessions from Desktop Chrome'
-          }}</span>
-        </button>
-
-        <div class="space-y-3">
-          <!-- LinkedIn -->
-          <div
-            class="auth-provider p-4 rounded-2xl bg-slate-950/60 border border-slate-800 flex flex-wrap items-center justify-between gap-3"
-          >
-            <div class="flex items-center space-x-3">
-              <div
-                class="w-9 h-9 rounded-xl bg-blue-500/20 border border-blue-500/30 flex items-center justify-center text-blue-400 font-bold text-xs"
-              >
-                LI
-              </div>
-              <div>
-                <div class="flex items-center space-x-2">
-                  <h4 class="text-sm font-semibold text-white">LinkedIn</h4>
-                  <span
-                    class="px-1.5 py-0.2 rounded text-[10px] font-bold"
-                    [class]="
-                      authStatus()?.platforms?.['linkedin']?.status === 'logged_in'
-                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
-                        : 'bg-slate-800 text-slate-400 border border-slate-700'
-                    "
-                  >
-                    {{
-                      authStatus()?.platforms?.['linkedin']?.status === 'logged_in'
-                        ? 'Connected'
-                        : 'Not Connected'
-                    }}
-                  </span>
-                </div>
-                <p class="text-xs text-slate-400">Required for LinkedIn Easy Apply</p>
-              </div>
-            </div>
-            <button
-              (click)="launchPlatformLogin('linkedin')"
-              [disabled]="launchingPlatform() === 'linkedin'"
-              class="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold transition"
-            >
-              {{ launchingPlatform() === 'linkedin' ? 'Opening...' : 'Connect / Log In' }}
-            </button>
-          </div>
-
-          <!-- BestJobs -->
-          <div
-            class="auth-provider p-4 rounded-2xl bg-slate-950/60 border border-slate-800 flex flex-wrap items-center justify-between gap-3"
-          >
-            <div class="flex items-center space-x-3">
-              <div
-                class="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 font-bold text-xs"
-              >
-                BJ
-              </div>
-              <div>
-                <div class="flex items-center space-x-2">
-                  <h4 class="text-sm font-semibold text-white">BestJobs</h4>
-                  <span
-                    class="px-1.5 py-0.2 rounded text-[10px] font-bold"
-                    [class]="
-                      authStatus()?.platforms?.['bestjobs']?.status === 'logged_in'
-                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
-                        : 'bg-slate-800 text-slate-400 border border-slate-700'
-                    "
-                  >
-                    {{
-                      authStatus()?.platforms?.['bestjobs']?.status === 'logged_in'
-                        ? 'Connected'
-                        : 'Not Connected'
-                    }}
-                  </span>
-                </div>
-                <p class="text-xs text-slate-400">Required for direct BestJobs applications</p>
-              </div>
-            </div>
-            <button
-              (click)="launchPlatformLogin('bestjobs')"
-              [disabled]="launchingPlatform() === 'bestjobs'"
-              class="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold transition"
-            >
-              {{ launchingPlatform() === 'bestjobs' ? 'Opening...' : 'Connect / Log In' }}
-            </button>
-          </div>
-
-          <!-- Google -->
-          <div
-            class="auth-provider p-4 rounded-2xl bg-slate-950/60 border border-slate-800 flex flex-wrap items-center justify-between gap-3"
-          >
-            <div class="flex items-center space-x-3">
-              <div
-                class="w-9 h-9 rounded-xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center text-rose-400 font-bold text-xs"
-              >
-                G
-              </div>
-              <div>
-                <div class="flex items-center space-x-2">
-                  <h4 class="text-sm font-semibold text-white">Google Account</h4>
-                  <span
-                    class="px-1.5 py-0.2 rounded text-[10px] font-bold"
-                    [class]="
-                      authStatus()?.platforms?.['google']?.status === 'logged_in'
-                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
-                        : 'bg-slate-800 text-slate-400 border border-slate-700'
-                    "
-                  >
-                    {{
-                      authStatus()?.platforms?.['google']?.status === 'logged_in'
-                        ? 'Connected'
-                        : 'Not Connected'
-                    }}
-                  </span>
-                </div>
-                <p class="text-xs text-slate-400">For 1-Click Sign in with Google on ATSs</p>
-              </div>
-            </div>
-            <button
-              (click)="launchPlatformLogin('google')"
-              [disabled]="launchingPlatform() === 'google'"
-              class="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold transition"
-            >
-              {{ launchingPlatform() === 'google' ? 'Opening...' : 'Connect / Log In' }}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- DIAGNOSTICS MODAL -->
-  <div
-    *ngIf="diagModalOpen()"
-    class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-950/80 backdrop-blur-md"
-  >
-    <div
-      class="diagnostics-dialog bg-slate-900 border border-slate-800 w-full max-w-4xl h-[100dvh] sm:h-auto sm:max-h-[90dvh] rounded-none sm:rounded-3xl overflow-hidden shadow-2xl flex flex-col"
-    >
-      <div class="p-4 sm:px-6 border-b border-slate-800 flex items-center justify-between gap-3">
-        <h3 class="text-base font-bold text-white flex items-center gap-2">
-          <app-icon name="alert-triangle" className="w-4 h-4 text-rose-400"></app-icon>
-          <span>Application Diagnostics</span>
-        </h3>
-        <button
-          (click)="diagModalOpen.set(false)"
-          class="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition"
-        >
-          <app-icon name="x" className="w-5 h-5"></app-icon>
-        </button>
-      </div>
-      <div class="p-3 sm:p-6 overflow-y-auto space-y-4 text-xs">
-        <pre
-          class="bg-slate-950 p-4 rounded-xl font-mono text-slate-300 overflow-x-auto border border-slate-800"
-          >{{ diagData() | json }}</pre>
-      </div>
-    </div>
-  </div>
-
-  <!-- NOTIFICATIONS DRAWER / FLYOUT -->
-  <div
-    *ngIf="notificationsDrawerOpen()"
-    class="modal-backdrop fixed inset-0 z-50 flex items-center justify-end bg-slate-950/70 backdrop-blur-sm"
-  >
-    <div
-      class="notifications-drawer bg-slate-900 border-l border-slate-800 w-full max-w-md h-full shadow-2xl flex flex-col transition-all duration-300"
-    >
-      <!-- Drawer Header -->
-      <div
-        class="p-4 sm:px-6 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60"
-      >
-        <div class="flex items-center space-x-2.5">
-          <div
-            class="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400"
-          >
-            <app-icon name="bell" className="w-4 h-4"></app-icon>
-          </div>
-          <div>
-            <div class="flex items-center gap-2">
-              <h3 class="text-sm font-bold text-white">Alerts & Notifications</h3>
-              <span
-                *ngIf="notifService.unreadCount() > 0"
-                class="px-2 py-0.5 rounded-full text-[10px] bg-rose-500 text-white font-mono font-bold"
-              >
-                {{ notifService.unreadCount() }} unread
-              </span>
-            </div>
-            <p class="text-[11px] text-slate-400">Durable system & exception history</p>
-          </div>
-        </div>
-
-        <div class="flex items-center gap-1.5">
-          <button
-            (click)="openNotifSettingsModal()"
-            class="p-1.5 text-slate-400 hover:text-slate-200 rounded-lg hover:bg-slate-800 transition"
-            title="Notification Preferences & Browser Opt-In"
-          >
-            <app-icon name="zap" className="w-4 h-4"></app-icon>
-          </button>
-          <button
-            (click)="closeNotificationsDrawer()"
-            class="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
-          >
-            <app-icon name="x" className="w-5 h-5"></app-icon>
-          </button>
-        </div>
-      </div>
-
-      <!-- Action Sub-header -->
-      <div
-        class="px-4 py-2 bg-slate-950/40 border-b border-slate-800/80 flex items-center justify-between text-xs"
-      >
-        <span class="text-slate-400 font-mono text-[11px]"
-          >{{ notifService.notifications().length }} notifications</span
-        >
-        <div class="flex items-center gap-3">
-          <button
-            *ngIf="notifService.unreadCount() > 0"
-            (click)="ackAllNotifications()"
-            class="text-emerald-400 hover:text-emerald-300 text-xs font-semibold flex items-center gap-1 transition"
-          >
-            <app-icon name="check-circle" className="w-3.5 h-3.5"></app-icon>
-            <span>Acknowledge All</span>
-          </button>
-          <button
-            *ngIf="notifService.notifications().length > 0"
-            (click)="clearAllNotifications()"
-            class="text-rose-400 hover:text-rose-300 text-xs font-semibold flex items-center gap-1 transition hover:underline"
-            title="Clear all notifications"
-          >
-            <app-icon name="trash-2" className="w-3.5 h-3.5"></app-icon>
-            <span>Clear All</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Notifications List -->
-      <div class="flex-1 overflow-y-auto p-4 space-y-3">
-        <div
-          *ngIf="notifService.notifications().length === 0"
-          class="py-12 text-center text-slate-500 text-xs"
-        >
-          <app-icon name="inbox" className="w-8 h-8 mx-auto mb-2 text-slate-600"></app-icon>
-          <p>No notifications recorded yet.</p>
-          <p class="text-[11px] text-slate-600 mt-1">
-            Actionable exceptions and pipeline alerts will appear here.
-          </p>
-        </div>
-
-        <div
-          *ngFor="let n of notifService.notifications()"
-          class="p-3.5 rounded-2xl border transition-all text-xs"
-          [ngClass]="{
-            'bg-slate-950/80 border-slate-800 text-slate-300': n.acknowledged,
-            'bg-slate-900 border-amber-500/50 shadow-md ring-1 ring-amber-500/20 text-slate-100':
-              !n.acknowledged && (n.severity === 'warning' || n.severity === 'info'),
-            'bg-rose-950/30 border-rose-500/60 shadow-md ring-1 ring-rose-500/20 text-rose-100':
-              !n.acknowledged && (n.severity === 'critical' || n.severity === 'error'),
-          }"
-        >
-          <div class="flex items-center justify-between gap-2 mb-1.5">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span
-                class="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider border"
-                [ngClass]="{
-                  'bg-rose-950 text-rose-300 border-rose-800':
-                    n.severity === 'critical' || n.severity === 'error',
-                  'bg-amber-950 text-amber-300 border-amber-800': n.severity === 'warning',
-                  'bg-slate-800 text-slate-300 border-slate-700': n.severity === 'info',
-                }"
-              >
-                {{ n.category.replace('_', ' ') }}
-              </span>
-              <span *ngIf="n.job_id" class="text-[10px] font-mono text-slate-400">
-                #{{ n.job_id }}
-              </span>
-            </div>
-            <div class="flex items-center gap-2">
-              <span class="text-[10px] text-slate-400 font-mono">{{ n.created_at }}</span>
-              <button
-                type="button"
-                (click)="dismissNotification(n.id); $event.stopPropagation()"
-                class="text-slate-500 hover:text-rose-400 p-0.5 rounded transition"
-                title="Dismiss notification"
-              >
-                <app-icon name="x" className="w-3.5 h-3.5"></app-icon>
-              </button>
-            </div>
-          </div>
-
-          <h4 class="font-bold text-sm mb-1" [class.text-white]="!n.acknowledged">
-            {{ n.title }}
-          </h4>
-          <p
-            class="text-xs leading-relaxed"
-            [class.text-slate-400]="n.acknowledged"
-            [class.text-slate-200]="!n.acknowledged"
-          >
-            {{ n.message }}
-          </p>
-
-          <div
-            class="mt-3 pt-2.5 border-t border-slate-800/60 flex items-center justify-between gap-2"
-          >
-            <span
-              *ngIf="n.acknowledged"
-              class="text-[10px] text-emerald-400 flex items-center gap-1 font-mono"
-            >
-              <app-icon name="check" className="w-3 h-3"></app-icon>
-              <span>Acknowledged</span>
-            </span>
-
-            <button
-              *ngIf="!n.acknowledged"
-              (click)="ackNotification(n.id)"
-              class="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white rounded-lg text-xs font-semibold transition flex items-center gap-1 border border-slate-700"
-            >
-              <app-icon name="check" className="w-3 h-3 text-emerald-400"></app-icon>
-              <span>Acknowledge</span>
-            </button>
-
-            <!-- Action helper if tied to a job -->
-            <button
-              *ngIf="
-                n.job_id &&
-                (n.category === 'unknown_question' ||
-                  n.category === 'captcha_required' ||
-                  n.category === 'mfa_required')
-              "
-              (click)="openTakeoverModal(); closeNotificationsDrawer()"
-              class="text-xs text-teal-400 hover:text-teal-300 flex items-center gap-1 font-semibold"
-            >
-              <span>Inspect in Viewer</span>
-              <app-icon name="external-link" className="w-3 h-3"></app-icon>
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- NOTIFICATION PREFERENCES & OPT-IN MODAL -->
-  <div
-    *ngIf="notifSettingsModalOpen()"
-    class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-md"
-  >
-    <div
-      class="settings-dialog bg-slate-900 border border-slate-800 w-full max-w-lg rounded-3xl overflow-hidden shadow-2xl flex flex-col"
-    >
-      <div
-        class="p-4 sm:px-6 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60"
-      >
-        <div class="flex items-center space-x-3">
-          <div
-            class="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400"
-          >
-            <app-icon name="bell" className="w-5 h-5"></app-icon>
-          </div>
-          <div>
-            <h3 class="text-base font-bold text-white">Notification Preferences</h3>
-            <p class="text-xs text-slate-400">Configure native browser alerts and sound</p>
-          </div>
-        </div>
-        <button
-          (click)="closeNotifSettingsModal()"
-          class="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition"
-        >
-          <app-icon name="x" className="w-5 h-5"></app-icon>
-        </button>
-      </div>
-
-      <div class="p-4 sm:p-6 space-y-5 overflow-y-auto text-xs">
-        <!-- Browser Native Notifications -->
-        <div class="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-3">
-          <div class="flex items-center justify-between gap-2">
-            <div>
-              <h4 class="text-sm font-semibold text-white flex items-center gap-1.5">
-                <app-icon name="bell" className="w-4 h-4 text-emerald-400"></app-icon>
-                <span>Browser Native Notifications</span>
-              </h4>
-              <p class="text-xs text-slate-400 mt-0.5">
-                Emits OS alerts for actionable exceptions when dashboard is backgrounded
-              </p>
-            </div>
-            <span
-              class="px-2 py-0.5 rounded text-[10px] font-bold uppercase"
-              [ngClass]="{
-                'bg-emerald-950 text-emerald-300 border border-emerald-800':
-                  notifService.permissionState() === 'granted',
-                'bg-rose-950 text-rose-300 border border-rose-800':
-                  notifService.permissionState() === 'denied',
-                'bg-amber-950 text-amber-300 border border-amber-800':
-                  notifService.permissionState() === 'default',
-                'bg-slate-800 text-slate-400 border border-slate-700':
-                  notifService.permissionState() === 'unsupported',
-              }"
-            >
-              {{ notifService.permissionState() }}
-            </span>
-          </div>
-
-          <!-- Explicit opt-in click button -->
-          <div *ngIf="notifService.permissionState() === 'default'">
-            <button
-              (click)="notifService.requestNotificationPermission()"
-              class="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl transition flex items-center justify-center gap-2"
-            >
-              <app-icon name="bell" className="w-3.5 h-3.5"></app-icon>
-              <span>Enable Browser Notifications</span>
-            </button>
-            <p class="text-[11px] text-slate-500 mt-1">
-              Requires HTTPS context and explicit click confirmation.
-            </p>
-          </div>
-
-          <!-- Granted state toggle -->
-          <div
-            *ngIf="notifService.permissionState() === 'granted'"
-            class="flex items-center justify-between pt-2 border-t border-slate-800"
-          >
-            <span class="text-slate-300">Deliver OS alerts:</span>
-            <button
-              (click)="notifService.setNativeNotificationsEnabled(!notifService.nativeEnabled())"
-              class="px-3 py-1 rounded-lg text-xs font-semibold transition"
-              [ngClass]="
-                notifService.nativeEnabled()
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-slate-800 text-slate-400'
-              "
-            >
-              {{ notifService.nativeEnabled() ? 'Enabled' : 'Disabled' }}
-            </button>
-          </div>
-
-          <!-- Denied or Unsupported Fallback -->
-          <div
-            *ngIf="notifService.permissionState() === 'denied'"
-            class="p-3 rounded-xl bg-rose-950/30 border border-rose-800/60 text-rose-200 text-[11px] leading-relaxed"
-          >
-            <p class="font-bold mb-0.5">Permission Denied in Browser</p>
-            <p>
-              To enable, click the lock icon in your browser address bar and set Notifications to
-              "Allow". Alternatively, use mobile push notifications via ntfy.
-            </p>
-          </div>
-
-          <div
-            *ngIf="notifService.permissionState() === 'unsupported'"
-            class="p-3 rounded-xl bg-amber-950/30 border border-amber-800/60 text-amber-200 text-[11px] leading-relaxed"
-          >
-            <p class="font-bold mb-0.5">Notifications API Not Supported</p>
-            <p>
-              Your current browser does not support the Notifications API. In-app alerts and mobile
-              push notifications via ntfy remain active.
-            </p>
-          </div>
-        </div>
-
-        <!-- Sound Alerts (Web Audio API) -->
-        <div class="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-3">
-          <div class="flex items-center justify-between gap-2">
-            <div>
-              <h4 class="text-sm font-semibold text-white flex items-center gap-1.5">
-                <app-icon
-                  [name]="notifService.soundEnabled() ? 'volume-2' : 'volume-x'"
-                  className="w-4 h-4 text-teal-400"
-                ></app-icon>
-                <span>Audible Chime Alert</span>
-              </h4>
-              <p class="text-xs text-slate-400 mt-0.5">
-                Synthesizes a gentle dual-tone chime on new actionable alerts (OFF by default)
-              </p>
-            </div>
-            <button
-              (click)="notifService.setSoundEnabled(!notifService.soundEnabled())"
-              class="px-3 py-1 rounded-lg text-xs font-semibold transition"
-              [ngClass]="
-                notifService.soundEnabled()
-                  ? 'bg-teal-600 text-white'
-                  : 'bg-slate-800 text-slate-400'
-              "
-            >
-              {{ notifService.soundEnabled() ? 'ON' : 'OFF' }}
-            </button>
-          </div>
-
-          <div class="flex items-center justify-between pt-2 border-t border-slate-800">
-            <span class="text-[11px] text-slate-400">Synthesized Web Audio (Zero downloads):</span>
-            <button
-              (click)="notifService.playNotificationSound()"
-              class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs transition"
-            >
-              Test Sound
-            </button>
-          </div>
-        </div>
-
-        <!-- Mobile & Offline Push Channel (ntfy) -->
-        <div class="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2">
-          <h4 class="text-sm font-semibold text-white flex items-center gap-1.5">
-            <app-icon name="activity" className="w-4 h-4 text-indigo-400"></app-icon>
-            <span>Mobile Push Alerts (ntfy)</span>
-          </h4>
-          <p class="text-xs text-slate-400 leading-relaxed">
-            Subscribe your iOS or Android device using the free official ntfy app. Alerts contain
-            generic categories and opaque IDs only—candidate PII is never included in push payloads.
-          </p>
-          <div
-            class="p-2.5 bg-slate-900 rounded-xl font-mono text-[11px] text-slate-300 border border-slate-800"
-          >
-            Host: <span class="text-emerald-400">https://notify.jobs.aslan.net/job-alerts</span>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- AUTHENTICATED noVNC VIEWER & OPERATOR TAKEOVER MODAL -->
-  <div
-    *ngIf="vncModalOpen()"
-    class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-slate-950/90 backdrop-blur-md"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="vnc-viewer-title"
-    aria-describedby="vnc-viewer-description"
-  >
-    <div
-      #vncDialog
-      (keydown)="onVncDialogKeydown($event)"
-      class="vnc-dialog bg-slate-900 border-0 sm:border border-slate-800 w-full max-w-6xl h-[100dvh] max-h-[100dvh] sm:h-[94vh] rounded-none sm:rounded-3xl overflow-hidden shadow-2xl flex flex-col"
-      [class.vnc-keyboard-open]="vncKeyboardOpen()"
-      [style.--vnc-viewport-height.px]="vncViewportHeight()"
-      tabindex="-1"
-    >
-      <header class="vnc-viewer-header shrink-0 safe-area-top">
-        <div class="flex min-w-0 items-center gap-2">
-          <app-icon name="monitor" className="w-5 h-5 text-teal-400 shrink-0"></app-icon>
-          <div class="min-w-0 flex-1">
-            <h3 id="vnc-viewer-title" class="text-xs sm:text-sm font-bold text-white truncate">
-              Browser Automation
-            </h3>
-            <div class="flex flex-wrap items-center gap-x-2 text-[11px]">
-              <span class="font-semibold text-slate-200" role="status" aria-live="polite">
-                {{ vncConnectionLabel() }}
-              </span>
-              <span class="text-slate-400">{{ takeoverLeaseLabel() }}</span>
-            </div>
-          </div>
-          <button
-            (click)="closeTakeoverModal()"
-            class="min-h-11 min-w-11 shrink-0 px-2 text-slate-300 hover:text-white rounded-xl hover:bg-slate-800"
-            title="Close viewer without resuming automation"
-            aria-label="Close viewer"
-          >
-            <app-icon name="x" className="w-5 h-5"></app-icon>
-          </button>
-        </div>
-      </header>
-
-      <div
-        class="vnc-target-shell flex-1 min-h-0 bg-black relative overflow-hidden"
-        style="touch-action: none; overscroll-behavior: contain"
-      >
-        <div
-          #vncTarget
-          class="vnc-target w-full h-full min-h-0"
-          aria-label="Remote browser display"
-          [attr.data-pointer-enabled]="vncInputEnabled()"
-          (pointerdown)="onVncPointerDown($event)"
-        ></div>
-        <div
-          *ngIf="vncConnection() === 'connected' && !vncInputEnabled()"
-          class="vnc-readonly-overlay"
-          role="status"
-          aria-live="polite"
-        >
-          <span>{{ vncTakeoverHint() }}</span>
-          <button
-            *ngIf="takeoverStatusUnknown()"
-            (click)="retryTakeoverStatus()"
-            class="min-h-11 px-4 rounded-xl bg-amber-600 text-white font-semibold"
-          >
-            Reverify lease
-          </button>
-          <button
-            *ngIf="
-              !takeoverStatusUnknown() &&
-              !takeoverStatus()?.is_takeover_active &&
-              !isClaimingTakeover()
-            "
-            (click)="retryTakeoverClaim()"
-            class="min-h-11 px-4 rounded-xl bg-teal-600 text-white font-semibold"
-          >
-            Claim control
-          </button>
-        </div>
-        <div
-          *ngIf="vncConnection() !== 'connected'"
-          class="vnc-target-status"
-          role="status"
-          aria-live="polite"
-        >
-          <span>{{ vncTakeoverHint() }}</span>
-          <button
-            *ngIf="vncConnection() === 'disconnected' || vncConnection() === 'error'"
-            (click)="retryVncConnection()"
-            class="min-h-11 px-4 rounded-xl bg-amber-600 text-white font-semibold"
-          >
-            Retry connection
-          </button>
-          <button
-            *ngIf="takeoverStatusUnknown()"
-            (click)="retryTakeoverStatus()"
-            class="min-h-11 px-4 rounded-xl bg-amber-600 text-white font-semibold"
-          >
-            Reverify lease
-          </button>
-          <button
-            *ngIf="
-              !takeoverStatusUnknown() &&
-              !takeoverStatus()?.is_takeover_active &&
-              !isClaimingTakeover()
-            "
-            (click)="retryTakeoverClaim()"
-            class="min-h-11 px-4 rounded-xl bg-teal-600 text-white font-semibold"
-          >
-            Try again / Claim control
-          </button>
-        </div>
-      </div>
-
-      <section class="vnc-operator-dock safe-area-bottom" aria-label="Mobile remote controls">
-        <p id="vnc-viewer-description" class="vnc-dock-status" role="status" aria-live="polite">
-          {{ vncTakeoverHint() }}
-        </p>
-        <div class="vnc-control-row" aria-label="Remote viewport controls">
-          <button
-            (click)="setVncMode('pan')"
-            [attr.aria-pressed]="vncMode() === 'pan'"
-            class="min-h-11 px-3 rounded-xl border font-semibold"
-            [ngClass]="
-              vncMode() === 'pan'
-                ? 'bg-teal-600 border-teal-400 text-white'
-                : 'bg-slate-900 border-slate-700 text-slate-300'
-            "
-          >
-            Touch Navigate
-          </button>
-          <button
-            (click)="setVncMode('fit')"
-            [attr.aria-pressed]="vncMode() === 'fit'"
-            class="min-h-11 px-3 rounded-xl border font-semibold"
-            [ngClass]="
-              vncMode() === 'fit'
-                ? 'bg-teal-600 border-teal-400 text-white'
-                : 'bg-slate-900 border-slate-700 text-slate-300'
-            "
-          >
-            Fit Overview
-          </button>
-          <button
-            (click)="focusRemote()"
-            [disabled]="!vncInputEnabled()"
-            class="min-h-11 px-3 rounded-xl bg-slate-800 text-white font-semibold disabled:opacity-40"
-          >
-            Focus Remote
-          </button>
-          <button
-            (click)="sendRemotePage('up')"
-            [disabled]="!vncInputEnabled()"
-            class="min-h-11 px-3 rounded-xl bg-slate-800 text-white font-semibold disabled:opacity-40"
-          >
-            Scroll Up
-          </button>
-          <button
-            (click)="sendRemotePage('down')"
-            [disabled]="!vncInputEnabled()"
-            class="min-h-11 px-3 rounded-xl bg-slate-800 text-white font-semibold disabled:opacity-40"
-          >
-            Scroll Down
-          </button>
-          <button
-            *ngIf="vncConnection() === 'disconnected' || vncConnection() === 'error'"
-            (click)="retryVncConnection()"
-            class="min-h-11 px-3 rounded-xl bg-amber-600 text-white font-semibold"
-          >
-            Retry
-          </button>
-        </div>
-
-        <div class="vnc-text-row">
-          <label class="sr-only" for="remote-text-input">Text to send to remote browser</label>
-          <textarea
-            id="remote-text-input"
-            rows="1"
-            [(ngModel)]="vncInputText"
-            [disabled]="!vncInputEnabled()"
-            placeholder="Tap here to type, then send to remote"
-            inputmode="text"
-            enterkeyhint="send"
-            autocomplete="off"
-            autocapitalize="sentences"
-            class="min-h-11 flex-1 min-w-[10rem] bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white disabled:opacity-40"
-          ></textarea>
-          <button
-            (click)="pasteTextToRemote()"
-            [disabled]="!vncInputEnabled() || !vncInputText()"
-            class="min-h-11 px-3 rounded-xl bg-indigo-600 text-white font-semibold disabled:opacity-40"
-          >
-            Send text
-          </button>
-          <button
-            (click)="sendRemoteEnter()"
-            [disabled]="!vncInputEnabled()"
-            class="min-h-11 px-3 rounded-xl bg-slate-800 text-white font-semibold disabled:opacity-40"
-          >
-            Enter
-          </button>
-        </div>
-
-        <div class="vnc-action-row" aria-label="Takeover actions">
-          <button
-            *ngIf="isAuthenticationWaiting()"
-            (click)="reopenAuthSession()"
-            [disabled]="isReopeningAuth() || !takeoverOwnerActionEnabled()"
-            class="min-h-11 flex-1 px-3 bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs rounded-xl disabled:opacity-50"
-          >
-            {{ isReopeningAuth() ? 'Opening...' : 'Reopen Auth' }}
-          </button>
-          <button
-            (click)="releaseTakeover()"
-            [disabled]="isReleasingTakeover() || !takeoverOwnerActionEnabled()"
-            class="min-h-11 flex-1 px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl disabled:opacity-50"
-          >
-            {{ isReleasingTakeover() ? 'Releasing...' : 'Release' }}
-          </button>
-          <button
-            (click)="resumeFromTakeover()"
-            [disabled]="isResumingTakeover() || !takeoverOwnerActionEnabled()"
-            class="min-h-11 flex-1 px-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl disabled:opacity-50"
-          >
-            {{ isResumingTakeover() ? 'Resuming...' : 'Resume' }}
-          </button>
-        </div>
-        <p class="text-[11px] text-slate-400">
-          Fit Overview scales the full desktop to the viewer; Touch Navigate shows 1:1 and lets you
-          drag to pan. Claim control to enable clicks and keyboard input; use Scroll buttons to move
-          the remote page.
-        </p>
-      </section>
-    </div>
-  </div>
-
-  <!-- RESOLVE SCREENING QUESTION MODAL -->
-  <div
-    *ngIf="resolveModalOpen()"
-    class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-md"
-  >
-    <div
-      class="resolve-dialog bg-slate-900 border border-slate-800 w-full max-w-lg rounded-3xl overflow-hidden shadow-2xl flex flex-col"
-    >
-      <div
-        class="p-4 sm:px-6 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60"
-      >
-        <div class="flex items-center space-x-3">
-          <div
-            class="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400"
-          >
-            <app-icon name="key" className="w-5 h-5"></app-icon>
-          </div>
-          <div>
-            <h3 class="text-base font-bold text-white">Resolve Screening Question</h3>
-            <p class="text-xs text-slate-400">Job: {{ resolveJobId() }}</p>
-          </div>
-        </div>
-        <button
-          (click)="closeResolveModal()"
-          class="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition"
-        >
-          <app-icon name="x" className="w-5 h-5"></app-icon>
-        </button>
-      </div>
-
-      <div class="p-4 sm:p-6 space-y-4 text-xs">
-        <div>
-          <label class="block text-slate-300 font-semibold mb-1">Question Key / Prompt</label>
-          <input
-            type="text"
-            [(ngModel)]="resolveQuestionKey"
-            placeholder="e.g. sponsorship_required or legal_work_auth"
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-slate-200 focus:outline-none focus:border-emerald-500 font-mono text-xs"
-          />
-        </div>
-
-        <div>
-          <label class="block text-slate-300 font-semibold mb-1">Approved Answer Value</label>
-          <textarea
-            [(ngModel)]="resolveAnswerValue"
-            rows="3"
-            placeholder="Enter the exact approved answer to submit for this screening question..."
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl p-3.5 text-slate-200 focus:outline-none focus:border-emerald-500 text-xs"
-          ></textarea>
-        </div>
-
-        <div>
-          <label class="block text-slate-300 font-semibold mb-1">Approved Scope</label>
-          <select
-            [(ngModel)]="resolveApprovedScope"
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-slate-200 focus:outline-none focus:border-emerald-500 text-xs"
-          >
-            <option value="global">Global (Remember for all future employer questions)</option>
-            <option value="employer">Employer Only (Reuse only for this company)</option>
-            <option value="job">Single Job (One-time submission for this job attempt)</option>
-          </select>
-        </div>
-
-        <div class="pt-3 border-t border-slate-800 flex items-center justify-end gap-2">
-          <button
-            (click)="closeResolveModal()"
-            class="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-semibold transition"
-          >
-            Cancel
-          </button>
-          <button
-            (click)="submitResolution()"
-            [disabled]="isResolvingJob() || !resolveAnswerValue().trim()"
-            class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded-xl transition flex items-center gap-1.5 shadow"
-          >
-            <app-icon name="check" className="w-4 h-4"></app-icon>
-            <span>{{ isResolvingJob() ? 'Saving & Requeueing...' : 'Approve & Requeue Job' }}</span>
-          </button>
-        </div>
-      </div>
-    </div>
+      <!-- Feature View Outlet -->
+      <router-outlet *ngIf="!authSession.isSessionBlocked()"></router-outlet>
+    </main>
   </div>
 </div>
+
+<app-dashboard-overlays></app-dashboard-overlays>

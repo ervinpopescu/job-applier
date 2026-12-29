@@ -169,12 +169,23 @@ export interface TrackerRecord {
 export interface TrackerStats {
   pending: number;
   applied_folders: number;
+  applied?: number;
   tracker: {
     total_records: number;
     applied: number;
     auto_filled: number;
     skipped: number;
     failed: number;
+    platforms: Record<string, number>;
+  };
+  db?: {
+    total_records: number;
+    applied: number;
+    auto_filled: number;
+    pending: number;
+    failed: number;
+    validation_failed?: number;
+    skipped: number;
     platforms: Record<string, number>;
   };
   pipeline: {
@@ -226,6 +237,14 @@ export interface AutomationStatus {
   queue?: Record<string, unknown>;
 }
 
+export interface SalaryExpectationObject {
+  minimum?: number;
+  desired?: number;
+  currency?: string;
+  period?: string;
+  [key: string]: unknown;
+}
+
 export interface CandidateProfile {
   full_name: string;
   first_name: string;
@@ -256,14 +275,7 @@ export interface CandidateProfile {
       };
   sponsorship_required: string;
   notice_period: string;
-  salary_expectation:
-    | string
-    | {
-        minimum?: number;
-        desired?: number;
-        currency?: string;
-        period?: string;
-      };
+  salary_expectation: string | SalaryExpectationObject;
   willing_to_relocate: string | boolean;
   remote_preference: string;
   gender: string;
@@ -328,9 +340,71 @@ export interface QueueJobActionResponse {
 }
 
 export interface AuthStatusReport {
+  browser?: string;
   profile_dir: string;
   platforms: Record<string, PlatformInfo>;
 }
+
+export interface AuthSessionStatus {
+  authenticated: boolean;
+  mode: 'cloudflare_access' | 'local';
+  identity: string | null;
+  expires_at: number | null;
+  expires_in: number | null;
+  sign_out_url: string | null;
+  reauth_url: string;
+}
+
+export interface SessionLogoutResponse {
+  status: string;
+  mode: 'cloudflare_access' | 'local';
+  redirect_url: string;
+  released_takeover?: boolean;
+  cleared_cookies?: string[];
+}
+
+export interface PlatformLogoutResponse {
+  status: string;
+  platform: string;
+  cleared_cookies: number;
+  message: string;
+  profile_dir: string;
+  platforms: Record<string, PlatformInfo>;
+}
+
+export interface PublicCvLink {
+  label: string;
+  url: string;
+}
+
+export interface PublicCvPreview {
+  name: string;
+  location: string;
+  links: PublicCvLink[];
+  section_titles: string[];
+  section_count: number;
+  html: string;
+  stripped_pii_fields: string[];
+}
+
+export interface PublicCvPreviewResponse {
+  status: 'ready' | 'unavailable';
+  preview: PublicCvPreview | null;
+  error: string | null;
+}
+
+export interface ScrapeRunHistoryItem {
+  startedAt: string;
+  finishedAt?: string;
+  terms: string[];
+  sites: string[];
+  region: string;
+  status: 'running' | 'completed' | 'failed';
+  message: string;
+}
+
+export type NavSection =
+  'overview' | 'scraping' | 'live-view' | 'console' | 'metrics' | 'profile' | 'accounts';
 
 export type ResourceStateStatus = 'idle' | 'loading' | 'ready' | 'error';
 
