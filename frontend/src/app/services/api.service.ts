@@ -9,13 +9,17 @@ import type {
   ApplicationAutomationEventsResponse,
   ApplicationAutomationStatusResponse,
   MainResumeResponse,
+  AuthSessionStatus,
   AuthStatusReport,
   AutomationFunnel,
   AutomationStatus,
   CandidateProfile,
   NotificationListResponse,
   PipelineStatus,
+  PlatformLogoutResponse,
+  PublicCvPreviewResponse,
   QueueJobActionResponse,
+  SessionLogoutResponse,
   TakeoverStatus,
   TrackerRecord,
   TrackerStats,
@@ -331,6 +335,10 @@ export class ApiService {
     return this.http.get<MainResumeResponse>(this.resolveUrl('/api/resume/main'));
   }
 
+  getPublicCvPreview(): Observable<PublicCvPreviewResponse> {
+    return this.http.get<PublicCvPreviewResponse>(this.resolveUrl('/api/resume/public-preview'));
+  }
+
   getProfile(): Observable<CandidateProfile> {
     return this.http.get<CandidateProfile>(this.resolveUrl('/api/profile'));
   }
@@ -398,6 +406,20 @@ export class ApiService {
     return this.http.get<AuthStatusReport>(this.resolveUrl('/api/auth/status'));
   }
 
+  getAuthSession(): Observable<AuthSessionStatus> {
+    return this.http.get<AuthSessionStatus>(this.resolveUrl('/api/auth/session'));
+  }
+
+  logoutDashboardSession(): Observable<SessionLogoutResponse> {
+    return this.http.post<SessionLogoutResponse>(this.resolveUrl('/api/auth/session/logout'), {});
+  }
+
+  logoutPlatform(platform = 'all'): Observable<PlatformLogoutResponse> {
+    return this.http.post<PlatformLogoutResponse>(this.resolveUrl('/api/auth/logout'), {
+      platform,
+    });
+  }
+
   launchAuthLogin(platform: string, timeout = 180): Observable<Record<string, unknown>> {
     return this.http.post<Record<string, unknown>>(this.resolveUrl('/api/auth/login'), {
       platform,
@@ -405,8 +427,8 @@ export class ApiService {
     });
   }
 
-  syncDesktopChrome(): Observable<{ status: string; cookies_merged: number; message: string }> {
-    return this.http.post<{ status: string; cookies_merged: number; message: string }>(
+  syncDesktopChrome(): Observable<{ status: string; cookies_merged?: number; message: string }> {
+    return this.http.post<{ status: string; cookies_merged?: number; message: string }>(
       this.resolveUrl('/api/auth/sync-chrome'),
       {},
     );
