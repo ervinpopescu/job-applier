@@ -13,6 +13,20 @@ This repository is a Rust Cargo workspace with an Angular frontend.
 - `crates/cli`: the `job-applier` command-line binary.
 - `frontend/`: Angular single-page application.
 
+### State and policy ownership
+
+Keep one owner for each policy or state transition:
+
+- **Frontend session and worker state**:
+  - `frontend/src/app/services/auth-session.service.ts` (`AuthSessionService` + `authSessionInterceptor`) owns dashboard edge-session state, multi-tab sign-out/expiry sync, safe relative redirects, and global 401/JWT-403 blocking so background polling halts immediately on expiry.
+  - `frontend/src/app/services/dashboard-state.service.ts` (`DashboardStateService`) owns worker/pipeline/applications/tracker/profile/auth-status signals, polling, and degraded-resource retry backoff.
+  - `frontend/src/app/services/takeover-vnc.service.ts` (`TakeoverVncService`) owns VNC connection lifecycle and manual takeover lease state, countdown, renewal, and generation fencing.
+  - `frontend/src/app/services/notification.service.ts` (`NotificationService`) owns the SSE event stream and durable notifications.
+  - Feature views under `frontend/src/app/features/*` and overlays under `frontend/src/app/components/*` read signals from and dispatch mutations through these owning services only; views do not duplicate session/worker state or run independent poll timers.
+- **Backend HTTP handoff**:
+  - `crates/web/src/edge_auth.rs` owns Cloudflare Access JWT verification, host/origin CSRF enforcement, `SessionIdentity`/`SessionExpiry` extraction, and `CF_Authorization` cookie clearing.
+  - `crates/web/src/routes.rs` parses and validates HTTP requests, then hands off state transitions to the owning crates: `crates/core` (SQLite queue, applications, tracker, takeover runtime control), `crates/automation` (browser cookie status/logout, safe resume, worker automation), `crates/scrapers` (scraping pipeline), `crates/resume` (resume tailoring and zero-PII `PublicCv` projection), and `crates/ops` (emergency stop and backups).
+
 ## Development and verification
 
 Run commands from the repository root:
