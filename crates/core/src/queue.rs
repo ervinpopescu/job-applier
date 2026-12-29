@@ -172,6 +172,16 @@ pub fn get_runtime_control(custom_path: Option<&Path>) -> Result<RuntimeControl,
     get_runtime_control_on_conn(&conn)
 }
 
+/// Reads `runtime_control` from an existing database read-only without creating
+/// or initializing a missing database file.
+pub fn get_existing_runtime_control(custom_path: Option<&Path>) -> Result<RuntimeControl, DbError> {
+    let conn = crate::db::get_existing_readonly_connection(
+        custom_path,
+        std::time::Duration::from_secs(2),
+    )?;
+    get_runtime_control_on_conn(&conn)
+}
+
 pub fn worker_runtime_paused(custom_path: Option<&Path>) -> Result<bool, DbError> {
     init_db(custom_path)?;
     let conn = get_connection(custom_path)?;
@@ -228,6 +238,9 @@ pub fn publish_worker_browser_snapshot(
     quiesced: bool,
     custom_path: Option<&Path>,
 ) -> Result<bool, DbError> {
+    let _guard = queue_lock()
+        .lock()
+        .map_err(|_| DbError::Coordination("queue lock poisoned".into()))?;
     init_db(custom_path)?;
     let mut conn = get_connection(custom_path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2175,5 +2188,27 @@ mod takeover_tests {
             .filter(|output| String::from_utf8_lossy(&output.stdout).contains("CLAIMED=true"))
             .count();
         assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn get_existing_runtime_control_fails_closed_without_creating_missing_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nonexistent_dir/runtime.db");
+        let err =
+            get_existing_runtime_control(Some(&missing)).expect_err("missing DB must fail closed");
+        assert!(
+            matches!(err, DbError::Io(_)),
+            "expected Io error, got {err:?}"
+        );
+        assert!(
+            !missing.exists() && !missing.parent().unwrap().exists(),
+            "read-only check must not create missing DB file or parent directory"
+        );
+
+        let existing = dir.path().join("existing.db");
+        init_db(Some(&existing)).unwrap();
+        let rc = get_existing_runtime_control(Some(&existing)).unwrap();
+        assert!(!rc.browser_active);
+        assert!(rc.browser_is_closed);
     }
 }

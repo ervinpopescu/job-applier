@@ -1,5 +1,6 @@
 use crate::edge_auth::{
-    edge_auth_middleware, extract_cf_jwt, EdgeAuthState, SessionExpiry, MAX_VIEWER_WS_LIFETIME_SECS,
+    clear_access_cookie_header, edge_auth_middleware, extract_cf_jwt, EdgeAuthState, SessionExpiry,
+    SessionIdentity, MAX_VIEWER_WS_LIFETIME_SECS,
 };
 use crate::rfb::RfbClientParser;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -13,7 +14,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{stream, SinkExt, StreamExt};
-use job_applier_automation::auth_manager::{check_auth_status, sync_chrome_cookies};
+use job_applier_automation::auth_manager::{
+    check_auth_status, clear_platform_cookies, sync_chrome_cookies, CookieClearError,
+    PLATFORM_COOKIE_DOMAINS,
+};
+use job_applier_automation::control_socket::{
+    configured_control_socket_path, send_auth_status_request, send_clear_cookies_request,
+    CONTROL_IO_TIMEOUT,
+};
 use job_applier_automation::ntfy::dispatch_outbox;
 use job_applier_automation::safe_resume::{
     resume_automation, resume_takeover, TakeoverResumeOutcome,
@@ -56,6 +64,7 @@ use job_applier_core::utils::{
 };
 use job_applier_ops::emergency_stop::{clear_emergency_stop, emergency_stop};
 use job_applier_resume::pdf::generate_resume_pdf;
+use job_applier_resume::public_cv::preview_public_cv;
 use job_applier_resume::tailor::{load_master_resume, tailor_and_generate};
 use job_applier_scrapers::activity::check_job_active;
 use job_applier_scrapers::pipeline::{run_pipeline, PipelineConfig};
@@ -363,6 +372,7 @@ pub struct AppState {
     pub db_path: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub project_root: PathBuf,
+    pub control_socket: Option<PathBuf>,
     pub auth: EdgeAuthState,
     pub pipeline_status: Arc<RwLock<Value>>,
     pub logs: Arc<Mutex<VecDeque<Value>>>,
@@ -394,6 +404,7 @@ impl AppState {
             db_path,
             output_dir: project_root.join("output"),
             project_root,
+            control_socket: None,
             auth,
             pipeline_status: Arc::new(RwLock::new(json!({"running": false, "last_summary": null}))),
             logs,
@@ -509,6 +520,13 @@ pub fn build_router(state: AppState) -> Router {
     let app = Router::new()
         .route("/", get(api_dashboard))
         .route("/index.html", get(api_dashboard))
+        .route("/overview", get(api_dashboard))
+        .route("/scraping", get(api_dashboard))
+        .route("/live-view", get(api_dashboard))
+        .route("/console", get(api_dashboard))
+        .route("/metrics", get(api_dashboard))
+        .route("/profile", get(api_dashboard))
+        .route("/accounts", get(api_dashboard))
         .route("/favicon.ico", get(api_favicon_ico))
         .route("/favicon.svg", get(api_favicon_svg))
         .route(
@@ -621,6 +639,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/session", get(api_auth_session))
+        .route("/api/auth/session/logout", post(api_auth_session_logout))
         .route("/api/auth/sync-chrome", post(api_sync_chrome))
         .route("/api/tracker", get(api_tracker))
         .route("/api/tracker/export", get(api_tracker_export))
@@ -640,6 +661,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/resume/main", get(api_resume_main))
         .route("/api/resume/main.pdf", get(api_resume_main_pdf))
+        .route("/api/resume/public-preview", get(api_resume_public_preview))
         .route("/api/profile", get(api_get_profile).post(api_save_profile))
         .route("/api/pipeline/run", post(api_pipeline_run))
         .route("/api/pipeline/status", get(api_pipeline_status))
@@ -4040,7 +4062,42 @@ async fn api_dispatch_notifications(State(state): State<AppState>) -> impl IntoR
     Json(json!({"sent": sent}))
 }
 
-async fn api_auth_status() -> impl IntoResponse {
+async fn api_auth_status() -> Response {
+    let runtime_mode = std::env::var("JOB_APPLIER_RUNTIME_MODE").unwrap_or_default();
+    let use_socket = runtime_mode.trim().eq_ignore_ascii_case("service")
+        || std::env::var_os("RUNTIME_CONTROL_SOCKET").is_some();
+    let socket = use_socket.then(configured_control_socket_path);
+    api_auth_status_impl(socket.as_deref()).await
+}
+
+async fn api_auth_status_impl(control_socket: Option<&Path>) -> Response {
+    if let Some(sock) = control_socket {
+        let ctrl = send_auth_status_request(sock, CONTROL_IO_TIMEOUT).await;
+        let mut resp = if ctrl.ok {
+            Json(json!({
+                "browser": "chromium",
+                "profile_dir": ctrl.profile_dir.unwrap_or_default(),
+                "platforms": ctrl.platforms.unwrap_or_default(),
+            }))
+            .into_response()
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "detail": ctrl.error.unwrap_or_else(|| "Runtime auth status is unavailable.".to_string()),
+                    "retryable": ctrl.retryable.unwrap_or(true),
+                    "code": ctrl.code.unwrap_or_else(|| "unavailable".to_string()),
+                })),
+            )
+                .into_response()
+        };
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache"),
+        );
+        return resp;
+    }
+
     let auth = check_auth_status(None);
     let platform = |name: &str, login_url: &str| {
         let configured = auth.platforms.get(name).copied().unwrap_or(false);
@@ -4050,7 +4107,7 @@ async fn api_auth_status() -> impl IntoResponse {
             "status": if configured { "logged_in" } else { "not_logged_in" }
         })
     };
-    Json(json!({
+    let mut resp = Json(json!({
         "browser": "chromium",
         "profile_dir": auth.profile_dir,
         "platforms": {
@@ -4060,15 +4117,266 @@ async fn api_auth_status() -> impl IntoResponse {
             "google": platform("google", "https://accounts.google.com")
         }
     }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
+    resp
 }
 
 async fn api_auth_login() -> Response {
     browser_login_unavailable()
 }
 
+fn parse_logout_platform(body: &Value) -> Result<Option<String>, &'static str> {
+    let Some(obj) = body.as_object() else {
+        return Err("Request body must be a JSON object");
+    };
+    for key in obj.keys() {
+        if key != "platform" {
+            return Err("Unknown field in logout request; only 'platform' is allowed");
+        }
+    }
+    let Some(raw) = obj.get("platform") else {
+        return Err("Request body must include 'platform'");
+    };
+    let Some(text) = raw.as_str() else {
+        return Err("'platform' must be a string");
+    };
+    let normalized = text.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("'platform' must not be empty");
+    }
+    if normalized == "all" {
+        return Ok(None);
+    }
+    if PLATFORM_COOKIE_DOMAINS
+        .iter()
+        .any(|(p, _)| *p == normalized)
+    {
+        return Ok(Some(normalized));
+    }
+    Err("Unsupported logout platform")
+}
+
+async fn api_auth_logout(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let socket = state.control_socket.clone().or_else(|| {
+        let runtime_mode = std::env::var("JOB_APPLIER_RUNTIME_MODE").unwrap_or_default();
+        let use_socket = runtime_mode.trim().eq_ignore_ascii_case("service")
+            || std::env::var_os("RUNTIME_CONTROL_SOCKET").is_some();
+        use_socket.then(configured_control_socket_path)
+    });
+    api_auth_logout_impl(body, socket.as_deref()).await
+}
+
+async fn api_auth_logout_impl(
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    control_socket: Option<&Path>,
+) -> Response {
+    let Json(val) = match body {
+        Ok(json) => json,
+        Err(err) => {
+            return detail_response(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid JSON logout request: {err}"),
+            );
+        }
+    };
+    let platform = match parse_logout_platform(&val) {
+        Ok(p) => p,
+        Err(msg) => return detail_response(StatusCode::BAD_REQUEST, msg),
+    };
+    let target_label = platform.clone().unwrap_or_else(|| "all".to_string());
+
+    // In service mode (or whenever RUNTIME_CONTROL_SOCKET is set), delegate cookie logout
+    // exclusively to the runtime service over the private Unix control socket.
+    if let Some(sock) = control_socket {
+        let ctrl = send_clear_cookies_request(sock, &target_label, CONTROL_IO_TIMEOUT).await;
+        let mut resp = if ctrl.ok {
+            let cleared = ctrl.cleared_cookies.unwrap_or(0);
+            let message = if cleared == 0 {
+                format!("No stored cookies found for {target_label}; session is clear.")
+            } else {
+                format!("Cleared {cleared} stored session cookies for {target_label}.")
+            };
+            Json(json!({
+                "status": "logged_out",
+                "platform": ctrl.platform.unwrap_or(target_label),
+                "cleared_cookies": cleared,
+                "message": message,
+                "profile_dir": ctrl.profile_dir.unwrap_or_default(),
+                "platforms": ctrl.platforms.unwrap_or_default(),
+            }))
+            .into_response()
+        } else {
+            let status = if ctrl.code.as_deref() == Some("bad_request") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (
+                status,
+                Json(json!({
+                    "detail": ctrl.error.unwrap_or_else(|| "Runtime cookie logout failed.".to_string()),
+                    "retryable": ctrl.retryable.unwrap_or(true),
+                    "code": ctrl.code.unwrap_or_else(|| "unavailable".to_string()),
+                })),
+            )
+                .into_response()
+        };
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache"),
+        );
+        return resp;
+    }
+
+    match clear_platform_cookies(platform.as_deref(), None) {
+        Ok(cleared_cookies) => {
+            let auth = check_auth_status(None);
+            let build_platform = |name: &str, login_url: &str| {
+                let configured = auth.platforms.get(name).copied().unwrap_or(false);
+                json!({
+                    "configured": configured,
+                    "login_url": login_url,
+                    "status": if configured { "logged_in" } else { "not_logged_in" }
+                })
+            };
+            let message = if cleared_cookies == 0 {
+                format!("No stored cookies found for {target_label}; session is clear.")
+            } else {
+                format!("Cleared {cleared_cookies} stored session cookies for {target_label}.")
+            };
+            let mut resp = Json(json!({
+                "status": "logged_out",
+                "platform": target_label,
+                "cleared_cookies": cleared_cookies,
+                "message": message,
+                "profile_dir": auth.profile_dir,
+                "platforms": {
+                    "linkedin": build_platform("linkedin", "https://www.linkedin.com/login"),
+                    "bestjobs": build_platform("bestjobs", "https://www.bestjobs.eu/login"),
+                    "ejobs": build_platform("ejobs", "https://www.ejobs.ro/login"),
+                    "google": build_platform("google", "https://accounts.google.com")
+                }
+            }))
+            .into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache"),
+            );
+            resp
+        }
+        Err(CookieClearError::UnsupportedPlatform(name)) => {
+            detail_response(StatusCode::BAD_REQUEST, format!("Unsupported logout platform: {name}"))
+        }
+        Err(CookieClearError::Locked) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "detail": "Browser cookie store is locked by a running browser process; retry after closing it.",
+                "retryable": true
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": error.to_string(), "retryable": true})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_auth_session(
+    State(state): State<AppState>,
+    identity: Option<axum::Extension<SessionIdentity>>,
+) -> Response {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let body = if state.auth.config.cf_access_enabled {
+        let (email, expires_at, expires_in) = match identity {
+            Some(axum::Extension(id)) => (
+                Some(id.email),
+                Some(id.expires_at),
+                Some(id.expires_at.saturating_sub(now)),
+            ),
+            None => (None, None, None),
+        };
+        json!({
+            "authenticated": email.is_some(),
+            "mode": "cloudflare_access",
+            "identity": email,
+            "expires_at": expires_at,
+            "expires_in": expires_in,
+            "sign_out_url": "/cdn-cgi/access/logout",
+            "reauth_url": "/"
+        })
+    } else {
+        json!({
+            "authenticated": true,
+            "mode": "local",
+            "identity": "local-operator",
+            "expires_at": null,
+            "expires_in": null,
+            "sign_out_url": null,
+            "reauth_url": "/"
+        })
+    };
+    let mut response = Json(body).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
+    response
+}
+
+async fn api_auth_session_logout(
+    State(state): State<AppState>,
+    identity: Option<axum::Extension<SessionIdentity>>,
+) -> Response {
+    let owner = if state.auth.config.cf_access_enabled {
+        identity.map(|axum::Extension(id)| id.email)
+    } else {
+        Some("operator".to_string())
+    };
+    let released_takeover = owner
+        .as_deref()
+        .and_then(|o| release_takeover(Some(o), state.db_path.as_deref()).ok())
+        .unwrap_or(false);
+    let cf_enabled = state.auth.config.cf_access_enabled;
+    let redirect_url = if cf_enabled {
+        "/cdn-cgi/access/logout"
+    } else {
+        "/"
+    };
+    let mut response = Json(json!({
+        "status": "signed_out",
+        "mode": if cf_enabled { "cloudflare_access" } else { "local" },
+        "redirect_url": redirect_url,
+        "released_takeover": released_takeover,
+        "cleared_cookies": ["CF_Authorization"]
+    }))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, clear_access_cookie_header(cf_enabled));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
+    response
+}
+
 #[cfg(test)]
 mod browser_login_route_tests {
     use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn diagnostics_rejects_unsafe_application_folder_components() {
@@ -4118,6 +4426,205 @@ mod browser_login_route_tests {
             .await
             .into_response();
         assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn api_auth_logout_rejects_bad_inputs_instead_of_clearing_all() {
+        let cases = [
+            (r#"{"platfrom":"linkedin"}"#, "application/json"),
+            (r#"{"platform":123}"#, "application/json"),
+            (r#"{"platform":""}"#, "application/json"),
+            (r#"{}"#, "application/json"),
+            (
+                r#"{"platform":"linkedin","extra":true}"#,
+                "application/json",
+            ),
+            (r#"{"platform":"linkedin"}"#, "text/plain"),
+        ];
+        for (raw_body, content_type) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("logout_bad.db");
+            init_db(Some(&db)).unwrap();
+            let app = build_router(AppState::new(Some(db)));
+            let resp = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/logout")
+                        .header("host", "localhost:8000")
+                        .header("content-type", content_type)
+                        .body(Body::from(raw_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "case {raw_body} ({content_type}) must return 400"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_auth_session_logout_with_cf_enabled_returns_cf_redirect_and_secure_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cf_sess_logout.db");
+        init_db(Some(&db)).unwrap();
+        let mut state = AppState::new(Some(db));
+        state.auth = EdgeAuthState {
+            config: Arc::new(crate::edge_auth::EdgeAuthConfig {
+                cf_access_enabled: true,
+                cf_access_aud: "aud-test".into(),
+                cf_access_team_domain: "https://team.cloudflareaccess.com".into(),
+                cf_access_allowed_identities: HashSet::from(["op@example.test".into()]),
+                public_origin: "https://jobs.example.test".into(),
+                allowed_origins: HashSet::new(),
+                allowed_hosts: HashSet::from(["jobs.example.test".into()]),
+                trusted_proxies: Vec::new(),
+                local_gateway_viewer_token: String::new(),
+            }),
+            jwks: crate::edge_auth::JwksCache::new(),
+        };
+        let identity = Some(axum::Extension(SessionIdentity {
+            email: "op@example.test".into(),
+            expires_at: 9_999_999_999,
+        }));
+        let resp = api_auth_session_logout(State(state), identity).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let set_cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.contains("CF_Authorization=;"));
+        assert!(set_cookie.contains("Secure"));
+        let body = axum::body::to_bytes(resp.into_body(), 2048).await.unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["mode"], "cloudflare_access");
+        assert_eq!(payload["redirect_url"], "/cdn-cgi/access/logout");
+    }
+
+    #[tokio::test]
+    async fn api_auth_status_delegates_in_service_mode_and_fails_closed_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.sock");
+        let resp = api_auth_status_impl(Some(&missing)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        use job_applier_automation::control_socket::{bind_control_socket, serve_control_socket};
+        let runtime_profile = dir.path().join("runtime_profile");
+        fs::create_dir_all(runtime_profile.join("Default")).unwrap();
+        let conn = rusqlite::Connection::open(runtime_profile.join("Default/Cookies")).unwrap();
+        conn.execute(
+            "CREATE TABLE cookies (host_key TEXT NOT NULL, name TEXT NOT NULL);",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies (host_key, name) VALUES ('.linkedin.com', 'li_at');",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let sock = dir.path().join("viewer/control.sock");
+        let listener = bind_control_socket(&sock).unwrap();
+        let server = tokio::spawn(serve_control_socket(
+            listener,
+            runtime_profile,
+            None,
+            true,
+            CONTROL_IO_TIMEOUT,
+        ));
+        let resp = api_auth_status_impl(Some(&sock)).await;
+        server.abort();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["platforms"]["linkedin"]["status"], "logged_in");
+        assert_eq!(payload["platforms"]["bestjobs"]["status"], "not_logged_in");
+    }
+
+    #[tokio::test]
+    async fn api_auth_logout_fails_closed_in_service_mode_when_runtime_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-control.sock");
+        let resp =
+            api_auth_logout_impl(Ok(Json(json!({"platform": "linkedin"}))), Some(&missing)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), 2048).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("Runtime control socket"), "got {text}");
+    }
+
+    #[tokio::test]
+    async fn api_auth_logout_delegates_through_control_socket_between_separate_profiles() {
+        use job_applier_automation::control_socket::{bind_control_socket, serve_control_socket};
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_profile = dir.path().join("runtime_profile");
+        let runtime_default = runtime_profile.join("Default");
+        fs::create_dir_all(&runtime_default).unwrap();
+        let conn = rusqlite::Connection::open(runtime_default.join("Cookies")).unwrap();
+        conn.execute(
+            "CREATE TABLE cookies (host_key TEXT NOT NULL, name TEXT NOT NULL);",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies (host_key, name) VALUES ('.linkedin.com', 'li_at'), ('.bestjobs.eu', 'bj');",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db_path = dir.path().join("web_ctrl.db");
+        init_db(Some(&db_path)).unwrap();
+        let sock = dir.path().join("viewer/control.sock");
+        let listener = bind_control_socket(&sock).unwrap();
+        let server = tokio::spawn(serve_control_socket(
+            listener,
+            runtime_profile.clone(),
+            Some(db_path.clone()),
+            true,
+            CONTROL_IO_TIMEOUT,
+        ));
+
+        let resp =
+            api_auth_logout_impl(Ok(Json(json!({"platform": "linkedin"}))), Some(&sock)).await;
+        server.abort();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["cleared_cookies"], 1);
+        assert_eq!(payload["platforms"]["linkedin"]["status"], "not_logged_in");
+        assert_eq!(payload["platforms"]["bestjobs"]["status"], "logged_in");
+        assert_eq!(
+            check_auth_status(Some(&runtime_profile))
+                .platforms
+                .get("linkedin"),
+            Some(&false)
+        );
+    }
+
+    #[test]
+    fn only_web_and_runtime_mount_shared_viewer_volume_in_compose() {
+        let compose = include_str!("../../../compose.yaml");
+        let mut current = "";
+        let mut mounts = Vec::new();
+        for line in compose.lines() {
+            if let Some(svc) = line.strip_prefix("  ").and_then(|l| l.strip_suffix(':')) {
+                if !svc.starts_with(' ') && !svc.is_empty() {
+                    current = svc;
+                }
+            }
+            if line.contains("job-applier-viewer:/run/job-applier-viewer") {
+                mounts.push(current.to_string());
+            }
+        }
+        mounts.sort();
+        assert_eq!(mounts, vec!["runtime", "web"]);
     }
 
     #[tokio::test]
@@ -5549,6 +6056,35 @@ async fn api_resume_main_pdf() -> impl IntoResponse {
     }
 }
 
+async fn api_resume_public_preview() -> impl IntoResponse {
+    let body = if !main_resume_available() {
+        json!({
+            "status": "unavailable",
+            "preview": null,
+            "error": "Master resume file is not available in this workspace."
+        })
+    } else {
+        match load_master_resume(None) {
+            Ok(val) => json!({
+                "status": "ready",
+                "preview": preview_public_cv(&val),
+                "error": null
+            }),
+            Err(error) => json!({
+                "status": "unavailable",
+                "preview": null,
+                "error": error.to_string()
+            }),
+        }
+    };
+    let mut response = Json(body).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
+    response
+}
+
 async fn api_get_profile() -> impl IntoResponse {
     let mut profile: Value =
         serde_json::from_str(include_str!("../../../data/candidate_profile.example.json"))
@@ -5946,6 +6482,7 @@ mod region_prune_tests {
             db_path: Some(db.to_path_buf()),
             output_dir: dir.join("output"),
             project_root: dir.to_path_buf(),
+            control_socket: None,
             auth: EdgeAuthState {
                 config: Arc::new(crate::edge_auth::EdgeAuthConfig {
                     cf_access_enabled: false,
