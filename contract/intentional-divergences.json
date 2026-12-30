@@ -111,6 +111,12 @@
       "json_path": "$.records",
       "added_integer_key": "state_revision",
       "reason": "Per-application state_revision lets concurrent Requeue and Mark Done detect stale snapshots even when status and job state are unchanged."
+    },
+    {
+      "fixture": "get_/openapi.json",
+      "json_path": "$",
+      "openapi_overlay": "rust-openapi-extensions.json",
+      "reason": "Served OpenAPI merges Rust-only extensions (StatusUpdateRequest.app_id and 400/404/409 responses, RegenerateCvRequest.expected_cover_letter, publication 409 conflicts, and GET /api/folders/{root}/{folder_name}/diagnostics) without modifying historical Python captures."
     }
   ]
 }

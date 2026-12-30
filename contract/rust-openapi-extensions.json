@@ -1,0 +1,127 @@
+{
+  "paths": {
+    "/api/tracker/update-status": {
+      "post": {
+        "responses": {
+          "400": {
+            "description": "Missing status or identifier, or malformed app_id"
+          },
+          "404": {
+            "description": "No tracked application matches that job"
+          },
+          "409": {
+            "description": "Ambiguous URL-only update matches multiple tracked applications"
+          }
+        }
+      }
+    },
+    "/api/applications/{app_id}/update-cover-letter": {
+      "post": {
+        "responses": {
+          "409": {
+            "description": "Application changed, was dismissed, or does not uniquely own its job URL"
+          }
+        }
+      }
+    },
+    "/api/applications/{app_id}/regenerate-cv": {
+      "post": {
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegenerateCvRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "409": {
+            "description": "Application changed, was dismissed, or does not uniquely own its job URL"
+          }
+        }
+      }
+    },
+    "/api/folders/{root}/{folder_name}/diagnostics": {
+      "get": {
+        "summary": "Get Folder Diagnostics",
+        "description": "Retrieves diagnostic logs, failure screenshots, and DOM inspection for a root-scoped package folder without application-ID fallback.",
+        "operationId": "get_folder_diagnostics_api_folders__root___folder_name__diagnostics_get",
+        "parameters": [
+          {
+            "name": "root",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": ["applications", "applied"],
+              "title": "Root"
+            }
+          },
+          {
+            "name": "folder_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Folder Diagnostics Api Folders Root Folder Name Diagnostics Get"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "StatusUpdateRequest": {
+        "properties": {
+          "app_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "App Id",
+            "description": "Exact opaque application ID (not trimmed). Omit to target a unique normalized job_url match; blank or non-string values return 400."
+          }
+        },
+        "required": ["status"],
+        "anyOf": [
+          {
+            "required": ["app_id"]
+          },
+          {
+            "required": ["job_url"]
+          }
+        ]
+      },
+      "RegenerateCvRequest": {
+        "title": "RegenerateCvRequest",
+        "type": "object",
+        "properties": {
+          "expected_cover_letter": {
+            "type": "string",
+            "title": "Expected Cover Letter",
+            "description": "Optional trimmed cover-letter baseline compared under the publication lock so a concurrent save is not overwritten."
+          }
+        }
+      }
+    }
+  }
+}
