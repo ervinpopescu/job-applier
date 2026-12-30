@@ -205,6 +205,7 @@ async fn application_detail_ignores_saved_legacy_bookmarklet() {
     let output = dir.path().join("output");
     let folder = output.join("applications/legacy-folder");
     std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("APPLY_HERE.txt"), &application.job_url).unwrap();
     std::fs::write(
         folder.join("autofill_bookmarklet.txt"),
         "javascript:LEGACY_UNSAFE_SUBMIT_MARKER",
@@ -419,6 +420,7 @@ async fn files_serve_application_and_applied_roots_safely() {
     let output = dir.path().join("output");
     let app_folder = output.join("applications/stored-folder");
     std::fs::create_dir_all(&app_folder).unwrap();
+    std::fs::write(app_folder.join("APPLY_HERE.txt"), &application.job_url).unwrap();
     std::fs::write(app_folder.join("resume.pdf"), b"resume bytes").unwrap();
     for name in ["active.html", "active.svg", "active.xml", "active.js"] {
         std::fs::write(app_folder.join(name), b"<script>alert(1)</script>").unwrap();
@@ -437,7 +439,8 @@ async fn files_serve_application_and_applied_roots_safely() {
     let app = build_router(state);
     // Authenticated files must never be shared-cacheable, whatever the extension.
     for uri in [
-        "/files/applications/legacy-app/active.js",
+        "/files/by-id/legacy-app/active.js",
+        "/files/applications/stored-folder/active.js",
         "/files/applied/tracker.csv",
     ] {
         let request = Request::builder()
@@ -455,7 +458,12 @@ async fn files_serve_application_and_applied_roots_safely() {
     }
     for (uri, content_type, expected) in [
         (
-            "/files/applications/legacy-app/resume.pdf",
+            "/files/by-id/legacy-app/resume.pdf",
+            "application/pdf",
+            b"resume bytes".as_slice(),
+        ),
+        (
+            "/files/applications/stored-folder/resume.pdf",
             "application/pdf",
             b"resume bytes".as_slice(),
         ),
@@ -487,7 +495,7 @@ async fn files_serve_application_and_applied_roots_safely() {
     for uri in [
         "/files/applications/%2e%2e/secret.txt",
         "/files/applications/%2Ftmp%2Fsecret.txt",
-        "/files/applications/legacy-app/escape/secret.txt",
+        "/files/by-id/legacy-app/escape/secret.txt",
     ] {
         let response = app
             .clone()
@@ -508,7 +516,7 @@ async fn files_serve_application_and_applied_roots_safely() {
         );
     }
 
-    let missing = get_json(&app, "/files/applications/legacy-app/missing.pdf").await;
+    let missing = get_json(&app, "/files/by-id/legacy-app/missing.pdf").await;
     assert_eq!(missing.0, StatusCode::NOT_FOUND);
     assert_eq!(missing.1["detail"], "Not Found");
 
@@ -517,7 +525,7 @@ async fn files_serve_application_and_applied_roots_safely() {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/files/applications/legacy-app/active.{extension}"))
+                    .uri(format!("/files/by-id/legacy-app/active.{extension}"))
                     .header("host", "localhost:8000")
                     .body(Body::empty())
                     .unwrap(),
@@ -532,7 +540,7 @@ async fn files_serve_application_and_applied_roots_safely() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/files/applications/legacy-app/resume.pdf")
+                .uri("/files/by-id/legacy-app/resume.pdf")
                 .header("host", "localhost:8000")
                 .body(Body::empty())
                 .unwrap(),
@@ -986,6 +994,7 @@ async fn python_goldens_match_rust_responses() {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+            let mut expected_override: Option<Value> = None;
             for divergence in divergences["divergences"]
                 .as_array()
                 .unwrap()
@@ -999,6 +1008,43 @@ async fn python_goldens_match_rust_responses() {
                         name.to_owned(),
                         format!("duplicate intentional divergence {key}"),
                     ));
+                    continue;
+                }
+                if let Some(overlay_name) = divergence["openapi_overlay"].as_str() {
+                    if overlay_name != "rust-openapi-extensions.json" {
+                        failures.push((
+                            name.to_owned(),
+                            format!("unsupported openapi_overlay {overlay_name}"),
+                        ));
+                        continue;
+                    }
+                    let overlay: Value = serde_json::from_str(include_str!(
+                        "../../../contract/rust-openapi-extensions.json"
+                    ))
+                    .unwrap();
+                    let source = include_str!("../src/routes.rs");
+                    for route_path in overlay["paths"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, _)| k)
+                    {
+                        if !source.contains(&format!("\"{route_path}\"")) {
+                            failures.push((
+                                name.to_owned(),
+                                format!("openapi overlay route missing in routes.rs: {route_path}"),
+                            ));
+                        }
+                    }
+                    let mut merged = fixture["response"].clone();
+                    merge_json(&mut merged, &overlay);
+                    if merged == fixture["response"] {
+                        failures.push((
+                            name.to_owned(),
+                            "openapi overlay produced no change against Python golden".into(),
+                        ));
+                    }
+                    expected_override = Some(merged);
                     continue;
                 }
                 if let Some(added_key) = divergence["added_integer_key"].as_str() {
@@ -1035,8 +1081,9 @@ async fn python_goldens_match_rust_responses() {
                 }
                 volatile_fields.push(json!(path));
             }
+            let expected_response = expected_override.as_ref().unwrap_or(&fixture["response"]);
             if let Some(diff) = json_diff(
-                &fixture["response"],
+                expected_response,
                 &actual,
                 "$",
                 &Value::Array(volatile_fields),
@@ -1507,6 +1554,21 @@ fn sqlite_summary(bytes: &[u8]) -> Result<Value, String> {
     }))
 }
 
+fn merge_json(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(dst), Value::Object(src)) => {
+            for (key, value) in src {
+                if value.is_null() {
+                    dst.remove(key);
+                } else {
+                    merge_json(dst.entry(key.clone()).or_insert(Value::Null), value);
+                }
+            }
+        }
+        (dst, src) => *dst = src.clone(),
+    }
+}
+
 fn json_diff(expected: &Value, actual: &Value, path: &str, volatile: &Value) -> Option<String> {
     if is_volatile(path, volatile) {
         return None;
@@ -1913,4 +1975,53 @@ async fn application_filters_separate_dismissed_rows() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(dismissed["total"], 1);
     assert_eq!(dismissed["items"][0]["status"], "dismissed");
+}
+
+#[tokio::test]
+async fn served_openapi_publishes_rust_extensions() {
+    let app = build_router(AppState::new(None));
+    let (status, doc) = get_json(&app, "/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let status_req = &doc["components"]["schemas"]["StatusUpdateRequest"];
+    assert_eq!(status_req["properties"]["app_id"]["type"], "string");
+    assert_eq!(status_req["properties"]["app_id"]["minLength"], 1);
+    assert_eq!(status_req["properties"]["app_id"]["pattern"], "\\S");
+    assert_eq!(status_req["required"], json!(["status"]));
+    assert_eq!(
+        status_req["anyOf"],
+        json!([{"required": ["app_id"]}, {"required": ["job_url"]}])
+    );
+    let update_responses = &doc["paths"]["/api/tracker/update-status"]["post"]["responses"];
+    for code in ["400", "404", "409"] {
+        assert!(update_responses.get(code).is_some(), "missing {code}");
+    }
+
+    let regen = &doc["paths"]["/api/applications/{app_id}/regenerate-cv"]["post"];
+    assert_eq!(regen["requestBody"]["required"], false);
+    assert_eq!(
+        regen["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RegenerateCvRequest"
+    );
+    assert_eq!(
+        doc["components"]["schemas"]["RegenerateCvRequest"]["properties"]["expected_cover_letter"]
+            ["type"],
+        "string"
+    );
+    assert!(regen["responses"].get("409").is_some());
+    assert!(
+        doc["paths"]["/api/applications/{app_id}/update-cover-letter"]["post"]["responses"]
+            .get("409")
+            .is_some()
+    );
+
+    let folder_diag = &doc["paths"]["/api/folders/{root}/{folder_name}/diagnostics"]["get"];
+    assert_eq!(folder_diag["parameters"][0]["name"], "root");
+    assert_eq!(
+        folder_diag["parameters"][0]["schema"]["enum"],
+        json!(["applications", "applied"])
+    );
+    assert_eq!(folder_diag["parameters"][1]["name"], "folder_name");
+    assert!(folder_diag["responses"].get("200").is_some());
+    assert!(folder_diag["responses"].get("404").is_some());
 }

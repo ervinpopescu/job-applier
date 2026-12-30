@@ -23,7 +23,7 @@ git worktree remove --force /tmp/ja-python
 cargo test -p job-applier-web --test contract_parity
 ```
 
-The Python capture script was removed after the Rust cutover; do not regenerate fixture artifacts from a Rust response.
+The Python capture script was removed after the Rust cutover; do not regenerate fixture artifacts from a Rust response. `rust-openapi-extensions.json` is a hand-maintained RFC 7396 merge patch applied when serving `GET /openapi.json` so Rust-only extensions stay published without editing historical Python captures.
 
 `cargo test -p job-applier-web --test contract_parity` replays every Python
 response fixture against the Rust router, comparing status, recursive JSON

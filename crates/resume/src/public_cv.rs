@@ -268,6 +268,8 @@ pub struct PublicCvLink {
     pub url: String,
 }
 
+pub const EXCLUDED_CONTACT_FIELDS: [&str; 4] = ["email", "phone", "address", "postal_code"];
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicCvPreview {
     pub name: String,
@@ -277,13 +279,14 @@ pub struct PublicCvPreview {
     pub section_count: usize,
     pub html: String,
     pub stripped_pii_fields: Vec<&'static str>,
+    pub excluded_contact_fields: Vec<&'static str>,
 }
 
-/// Projects master resume JSON through the strict zero-PII public CV allowlist.
+/// Projects master resume JSON through the public CV field allowlist.
 pub fn preview_public_cv(data: &Value) -> PublicCvPreview {
     let cv = PublicCv::project(data);
     let contact = data.get("contact").and_then(Value::as_object);
-    let stripped_pii_fields = ["email", "phone", "address", "postal_code"]
+    let stripped_pii_fields = EXCLUDED_CONTACT_FIELDS
         .into_iter()
         .filter(|field| {
             contact
@@ -314,6 +317,7 @@ pub fn preview_public_cv(data: &Value) -> PublicCvPreview {
         section_count: cv.sections.len(),
         html: cv.html(),
         stripped_pii_fields,
+        excluded_contact_fields: EXCLUDED_CONTACT_FIELDS.to_vec(),
     }
 }
 
@@ -399,5 +403,23 @@ mod preview_tests {
         assert!(!preview.html.contains("+40-700-555-1234"));
         assert!(!preview.html.contains("123 Secret Lane"));
         assert!(!preview.html.contains("010101"));
+        assert_eq!(
+            preview.excluded_contact_fields,
+            vec!["email", "phone", "address", "postal_code"]
+        );
+        assert_eq!(
+            preview.stripped_pii_fields,
+            vec!["email", "phone", "address", "postal_code"]
+        );
+
+        let minimal = preview_public_cv(&json!({
+            "contact": { "name": "Ada Lovelace" },
+            "summary": "Systems engineer."
+        }));
+        assert_eq!(
+            minimal.excluded_contact_fields,
+            vec!["email", "phone", "address", "postal_code"]
+        );
+        assert!(minimal.stripped_pii_fields.is_empty());
     }
 }
