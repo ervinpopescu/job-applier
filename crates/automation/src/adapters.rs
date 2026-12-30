@@ -8,13 +8,35 @@ use serde_json::Value;
 use std::future::Future;
 use std::path::Path;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilledControl {
+    pub key: String,
+    #[serde(default)]
+    pub control_indices: Vec<usize>,
+    pub name: String,
+    pub id: String,
+    pub field_type: String,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterFillReport {
     pub adapter: String,
     pub filled_fields: Vec<String>,
+    #[serde(skip_serializing, default)]
+    pub filled_controls: Vec<FilledControl>,
     pub uploaded_cv: bool,
     pub submitted: bool,
     pub confirmation_text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFilledControl {
+    control_indices: Vec<usize>,
+    name: String,
+    id: String,
+    field_type: String,
+    value: String,
 }
 
 #[async_trait]
@@ -253,23 +275,28 @@ async fn upload_cv(
     cv_path: Option<&Path>,
     safety: &FillSafety<'_>,
     adapter: &str,
-) -> Result<bool> {
+) -> Result<Option<FilledControl>> {
     ensure_destination(page, safety, adapter).await?;
     ensure_mutation_allowed(safety.mutation_guard)?;
     let Some(path) = cv_path.filter(|path| path.is_file()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Ok(input) = page.find_element("input[type='file']").await else {
-        return Ok(false);
+        return Ok(None);
     };
     ensure_destination(page, safety, adapter).await?;
     let current_url = page
         .url()
         .await?
         .context("browser returned no current URL")?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cv.pdf")
+        .to_string();
     let uploaded = run_at_allowed_destination(safety, adapter, &current_url, || async {
         candidate_mutation(safety, CandidateMutationKind::Upload, || async {
-            Ok(page
+            let ok = page
                 .execute(
                     SetFileInputFilesParams::builder()
                         .files([path.to_string_lossy().into_owned()])
@@ -278,7 +305,61 @@ async fn upload_cv(
                         .expect("file upload parameters are complete"),
                 )
                 .await
-                .is_ok())
+                .is_ok();
+            if !ok {
+                return Ok(None);
+            }
+            let Some(execution_context_id) = safety.execution_context_id else {
+                return Ok(Some(FilledControl {
+                    key: "cv".into(),
+                    control_indices: Vec::new(),
+                    name: String::new(),
+                    id: String::new(),
+                    field_type: "file".into(),
+                    value: filename.clone(),
+                }));
+            };
+            let mut params = EvaluateParams::new(
+                r#"(() => {
+                    const allControls = Array.from(document.querySelectorAll('input,textarea,select,[contenteditable="true"]'));
+                    const fileInput = document.querySelector('input[type="file"]');
+                    if (!fileInput) return null;
+                    const idx = allControls.indexOf(fileInput);
+                    return {
+                        control_indices: idx >= 0 ? [idx] : [],
+                        name: fileInput.getAttribute('name') || fileInput.id || '',
+                        id: fileInput.id || '',
+                        field_type: 'file',
+                        value: ''
+                    };
+                })()"#,
+            );
+            params.context_id = Some(execution_context_id);
+            params.return_by_value = Some(true);
+            params.allow_unsafe_eval_blocked_by_csp = Some(true);
+            let result = page.execute(params).await?;
+            let parsed = match result.result.result.value {
+                Some(Value::Null) | None => None,
+                Some(raw) => serde_json::from_value::<RawFilledControl>(raw).ok(),
+            };
+            Ok(Some(match parsed {
+                Some(control) => FilledControl {
+                    key: "cv".into(),
+                    control_indices: control.control_indices,
+                    name: control.name,
+                    id: control.id,
+                    field_type: "file".into(),
+                    value: filename.clone(),
+                },
+                None => FilledControl {
+                    key: "cv".into(),
+                    control_indices: Vec::new(),
+                    name: String::new(),
+                    id: String::new(),
+                    field_type: "file".into(),
+                    value: filename.clone(),
+                },
+            }))
         })
         .await
     })
@@ -289,41 +370,84 @@ async fn upload_cv(
 
 async fn fill_selector(
     page: &Page,
+    field_key: &str,
     selector: &str,
     value: &str,
     safety: &FillSafety<'_>,
     adapter: &str,
-) -> Result<bool> {
+) -> Result<Option<FilledControl>> {
     ensure_destination(page, safety, adapter).await?;
     ensure_mutation_allowed(safety.mutation_guard)?;
     if value.trim().is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let selector = serde_json::to_string(selector).expect("string serialization cannot fail");
     let value = serde_json::to_string(value).expect("string serialization cannot fail");
     let expression = format!(
         "(()=>{{
-            const element = document.querySelector({selector});
-            if (!element) return false;
+            const reserved = (globalThis.__jaReservedControls ||= new WeakSet());
+            const candidates = Array.from(document.querySelectorAll({selector}));
+            const element = candidates.find((el) => !el.disabled && !el.readOnly && !reserved.has(el));
+            if (!element) return null;
             const value = {value};
             const tag = element.tagName.toLowerCase();
-            if (element.disabled || element.readOnly) return false;
+            let selectedText = value;
             if (tag === 'input') {{
-                if (['button', 'submit', 'image', 'reset', 'hidden', 'file', 'checkbox', 'radio'].includes(element.type.toLowerCase())) return false;
+                if (['button', 'submit', 'image', 'reset', 'hidden', 'file', 'checkbox', 'radio'].includes(element.type.toLowerCase())) return null;
+                const beforeVal = element.value;
                 Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value);
+                const actual = (element.value || '').trim();
+                const invalid = (element.validity && element.validity.badInput) || (typeof element.checkValidity === 'function' && !element.checkValidity());
+                if (!actual || invalid) {{
+                    if (element.value !== beforeVal) {{
+                        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, beforeVal);
+                    }}
+                    return null;
+                }}
+                selectedText = actual;
             }} else if (tag === 'textarea') {{
+                const beforeVal = element.value;
                 Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(element, value);
+                const actual = (element.value || '').trim();
+                const invalid = typeof element.checkValidity === 'function' && !element.checkValidity();
+                if (!actual || invalid) {{
+                    if (element.value !== beforeVal) {{
+                        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(element, beforeVal);
+                    }}
+                    return null;
+                }}
+                selectedText = actual;
             }} else if (tag === 'select') {{
-                if (!Array.from(element.options).some(option => option.value === value)) return false;
+                const opt = Array.from(element.options).find(option => option.value === value);
+                if (!opt) return null;
                 Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(element, value);
+                selectedText = (opt.getAttribute('label') || opt.textContent || opt.label || opt.value || '').trim();
             }} else if (element.isContentEditable) {{
                 element.textContent = value;
+                const actual = (element.textContent || '').trim();
+                if (!actual) return null;
+                selectedText = actual;
             }} else {{
-                return false;
+                return null;
             }}
             element.dispatchEvent(new Event('input', {{ bubbles: true }}));
             element.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            return true;
+            const allControls = Array.from(document.querySelectorAll('input,textarea,select,[contenteditable=\"true\"]'));
+            const idx = allControls.indexOf(element);
+            const fieldType = tag === 'input'
+                ? (element.type || 'text').toLowerCase()
+                : tag === 'select'
+                    ? (element.multiple ? 'select-multiple' : 'select-one')
+                    : tag === 'textarea'
+                        ? 'textarea'
+                        : 'contenteditable';
+            return {{
+                control_indices: idx >= 0 ? [idx] : [],
+                name: element.getAttribute('name') || element.id || '',
+                id: element.id || '',
+                field_type: fieldType,
+                value: selectedText
+            }};
         }})()"
     );
     let current_url = page
@@ -344,12 +468,18 @@ async fn fill_selector(
                 result.result.exception_details.is_none(),
                 "trusted offline fill script failed in its isolated world"
             );
-            Ok(result
-                .result
-                .result
-                .value
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false))
+            let parsed = match result.result.result.value {
+                Some(Value::Null) | None => None,
+                Some(raw) => Some(serde_json::from_value::<RawFilledControl>(raw)?),
+            };
+            Ok(parsed.map(|control| FilledControl {
+                key: field_key.to_string(),
+                control_indices: control.control_indices,
+                name: control.name,
+                id: control.id,
+                field_type: control.field_type,
+                value: control.value,
+            }))
         })
         .await
     })
@@ -399,6 +529,765 @@ where
     click().await
 }
 
+pub(crate) fn normalize_exact_text(input: &str) -> String {
+    let nfc = icu_normalizer::ComposingNormalizer::new_nfc().normalize(input);
+    let mut collapsed = String::with_capacity(nfc.len());
+    let mut prev_ws = true;
+    for ch in nfc.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                collapsed.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    let mut text = collapsed.trim().to_string();
+    loop {
+        let before_len = text.len();
+        for suffix in [
+            "(required)",
+            "[required]",
+            "* required",
+            ": required",
+            "? required",
+            "- required",
+        ] {
+            if let Some(stripped) = text.strip_suffix(suffix) {
+                text = stripped.trim().to_string();
+            }
+        }
+        let trimmed_end = text.trim_end_matches(['*', ':', '?']).trim();
+        if trimmed_end.len() != text.len() {
+            text = trimmed_end.to_string();
+        }
+        if text.len() == before_len {
+            break;
+        }
+    }
+    text
+}
+
+pub(crate) fn parse_site_field_id_key(key: &str) -> Option<(String, String)> {
+    let trimmed = key.trim();
+    let rest = trimmed
+        .strip_prefix("field:")
+        .or_else(|| trimmed.strip_prefix("FIELD:"))?;
+    let (site, field_id) = rest.split_once(':')?;
+    let site = site.trim().to_ascii_lowercase();
+    let field_id = field_id.trim().to_string();
+    if site.is_empty() || field_id.is_empty() || site.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((site, field_id))
+}
+
+fn canonical_approval_key(key: &str) -> String {
+    if let Some((site, field_id)) = parse_site_field_id_key(key) {
+        format!("field:{site}:{field_id}")
+    } else {
+        key.trim().to_lowercase()
+    }
+}
+
+pub(crate) fn is_short_approval_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || parse_site_field_id_key(trimmed).is_some() {
+        return false;
+    }
+    !trimmed.chars().any(char::is_whitespace)
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ApprovedAnswerEntry {
+    pub(crate) key: String,
+    pub(crate) value: String,
+    pub(crate) scope_rank: u8,
+}
+
+#[derive(Debug, Serialize)]
+struct PreparedApprovedAnswer {
+    key: String,
+    normalized_question: String,
+    site_field_id: Option<String>,
+    value: String,
+    scope_rank: u8,
+}
+
+pub(crate) fn extract_approved_answers(profile: &Value) -> Vec<ApprovedAnswerEntry> {
+    let mut by_key: std::collections::BTreeMap<String, ApprovedAnswerEntry> =
+        std::collections::BTreeMap::new();
+    if let Some(arr) = profile
+        .get("approved_answer_entries")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let Some(key_raw) = item.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(val_raw) = item.get("value").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = canonical_approval_key(key_raw);
+            let value = val_raw.trim().to_string();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            let scope_rank = item
+                .get("scope_rank")
+                .and_then(Value::as_u64)
+                .map(|r| r.min(u8::MAX as u64) as u8)
+                .unwrap_or(1);
+            match by_key.get(&key) {
+                Some(existing) if existing.scope_rank >= scope_rank => {}
+                _ => {
+                    by_key.insert(
+                        key.clone(),
+                        ApprovedAnswerEntry {
+                            key,
+                            value,
+                            scope_rank,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if let Some(map) = profile.get("approved_answers").and_then(Value::as_object) {
+        for (k, v) in map {
+            let Some(val_raw) = v.as_str() else {
+                continue;
+            };
+            let key = canonical_approval_key(k);
+            let value = val_raw.trim().to_string();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            by_key.entry(key.clone()).or_insert(ApprovedAnswerEntry {
+                key,
+                value,
+                scope_rank: 1,
+            });
+        }
+    }
+    by_key.into_values().collect()
+}
+
+async fn fill_approved_answers(
+    page: &Page,
+    entries: &[ApprovedAnswerEntry],
+    safety: &FillSafety<'_>,
+    adapter: &str,
+) -> Result<Vec<FilledControl>> {
+    ensure_destination(page, safety, adapter).await?;
+    ensure_mutation_allowed(safety.mutation_guard)?;
+    let current_site = url::Url::parse(safety.expected_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+    let prepared: Vec<PreparedApprovedAnswer> = entries
+        .iter()
+        .filter_map(|entry| {
+            let val = entry.value.trim();
+            if val.is_empty() {
+                return None;
+            }
+            if let Some((site, field_id)) = parse_site_field_id_key(&entry.key) {
+                if current_site.as_deref() == Some(site.as_str()) {
+                    return Some(PreparedApprovedAnswer {
+                        key: entry.key.clone(),
+                        normalized_question: String::new(),
+                        site_field_id: Some(field_id),
+                        value: val.to_string(),
+                        scope_rank: entry.scope_rank,
+                    });
+                }
+                return None;
+            }
+            if is_short_approval_key(&entry.key) {
+                return None;
+            }
+            let normalized_question = normalize_exact_text(&entry.key);
+            if normalized_question.is_empty() {
+                return None;
+            }
+            Some(PreparedApprovedAnswer {
+                key: entry.key.clone(),
+                normalized_question,
+                site_field_id: None,
+                value: val.to_string(),
+                scope_rank: entry.scope_rank,
+            })
+        })
+        .collect();
+    let entries_json =
+        serde_json::to_string(&prepared).expect("prepared entries serialization cannot fail");
+    let expression = format!(
+        r#"(()=>{{
+            const entries = {entries_json};
+            const filledSelects = (globalThis.__jaFilledSelects ||= new WeakSet());
+            const reservedControls = (globalThis.__jaReservedControls ||= new WeakSet());
+            const allControls = Array.from(document.querySelectorAll('input,textarea,select,[contenteditable="true"]'));
+
+            const normText = (s) => {{
+                let t = (s || '').normalize('NFC').toLowerCase().replace(/\s+/g, ' ').trim();
+                let prev;
+                do {{
+                    prev = t;
+                    t = t
+                        .replace(/\s*(?:\(\s*required\s*\)|\[\s*required\s*\]|(?:[*?:]|-)\s*required)\s*$/i, '')
+                        .replace(/[*?:]+\s*$/, '')
+                        .trim();
+                }} while (t !== prev);
+                return t;
+            }};
+            const parseClearBool = (s) => {{
+                const t = normText(s);
+                if (t === 'yes' || t === 'true') return true;
+                if (t === 'no' || t === 'false') return false;
+                return null;
+            }};
+            const isVisibleNode = (node) => {{
+                if (!node || node.nodeType !== 1) return false;
+                if (node.closest('[hidden], [aria-hidden="true"]')) return false;
+                const style = window.getComputedStyle(node);
+                if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                const rect = node.getBoundingClientRect();
+                return rect.width > 0 || rect.height > 0;
+            }};
+            const visibleTextOf = (root) => {{
+                if (!root || !isVisibleNode(root)) return '';
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                const parts = [];
+                let n;
+                while ((n = walker.nextNode())) {{
+                    if (n.parentElement && isVisibleNode(n.parentElement)) {{
+                        const t = (n.nodeValue || '').trim();
+                        if (t) parts.push(t);
+                    }}
+                }}
+                return parts.join(' ').trim();
+            }};
+            const resolveAriaLabelledBy = (el) => {{
+                const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+                if (ids.length === 0) return {{ text: '', conflict: false }};
+                const parts = [];
+                for (const id of ids) {{
+                    const nodes = Array.from(document.querySelectorAll('[id="' + CSS.escape(id) + '"]'));
+                    if (nodes.length === 0) continue;
+                    const visibleTexts = [];
+                    let sawHidden = false;
+                    for (const node of nodes) {{
+                        if (!isVisibleNode(node)) {{
+                            sawHidden = true;
+                        }} else {{
+                            const vt = visibleTextOf(node);
+                            if (vt) visibleTexts.push(vt);
+                        }}
+                    }}
+                    if (sawHidden) return {{ text: '', conflict: true }};
+                    const uniq = new Set(visibleTexts.map(normText).filter(Boolean));
+                    if (uniq.size > 1) return {{ text: '', conflict: true }};
+                    if (visibleTexts.length > 0) parts.push(visibleTexts[0]);
+                }}
+                return {{ text: parts.join(' ').trim(), conflict: false }};
+            }};
+            const elementLabel = (el) => {{
+                const candidates = [];
+                if (el.labels && el.labels.length > 0) {{
+                    const visibleParts = [];
+                    for (const lb of el.labels) {{
+                        if (!isVisibleNode(lb)) return '';
+                        const txt = visibleTextOf(lb);
+                        if (txt) visibleParts.push(txt);
+                    }}
+                    if (visibleParts.length > 0) candidates.push(visibleParts.join(' '));
+                }} else {{
+                    const wrap = el.closest('label');
+                    if (wrap) {{
+                        if (!isVisibleNode(wrap)) return '';
+                        const txt = visibleTextOf(wrap);
+                        if (txt) candidates.push(txt);
+                    }}
+                }}
+                const lby = resolveAriaLabelledBy(el);
+                if (lby.conflict) return '';
+                if (lby.text) candidates.push(lby.text);
+                const aria = (el.getAttribute('aria-label') || '').trim();
+                if (aria) candidates.push(aria);
+                const uniq = new Set(candidates.map(normText).filter(Boolean));
+                if (uniq.size !== 1) return '';
+                return candidates[0];
+            }};
+            const groupContext = (el) => {{
+                const candidates = [];
+                const fs = el.closest('fieldset');
+                if (fs) {{
+                    const legend = fs.querySelector('legend');
+                    if (legend) {{
+                        if (!isVisibleNode(legend)) return '';
+                        const txt = visibleTextOf(legend);
+                        if (txt) candidates.push(txt);
+                    }}
+                }}
+                const rg = el.closest('[role="radiogroup"], [role="group"]');
+                if (rg) {{
+                    const lby = resolveAriaLabelledBy(rg);
+                    if (lby.conflict) return '';
+                    if (lby.text) candidates.push(lby.text);
+                    const aria = (rg.getAttribute('aria-label') || '').trim();
+                    if (aria) candidates.push(aria);
+                }}
+                const uniq = new Set(candidates.map(normText).filter(Boolean));
+                if (uniq.size !== 1) return '';
+                return candidates[0];
+            }};
+            const matchesControl = (entry, controlIds, questionText) => {{
+                if (entry.site_field_id) {{
+                    return controlIds.some((id) => id === entry.site_field_id);
+                }}
+                if (!entry.normalized_question) return false;
+                return Boolean(questionText) && normText(questionText) === entry.normalized_question;
+            }};
+            const findMatchingOption = (options, answer) => {{
+                const target = normText(answer);
+                if (!target) return null;
+                const matches = options.filter((entry) =>
+                    entry.labels.some((lbl) => normText(lbl) === target)
+                );
+                return matches.length === 1 ? matches[0].item : null;
+            }};
+            const dispatch = (el) => {{
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }};
+            const isActionControl = (el) => {{
+                if (el.disabled || el.readOnly) return true;
+                if (el.closest('button, a, [role="button"]')) return true;
+                return false;
+            }};
+            const controlTypeOf = (el) => {{
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'input') return (el.type || 'text').toLowerCase();
+                if (tag === 'select') return el.multiple ? 'select-multiple' : 'select-one';
+                if (tag === 'textarea') return 'textarea';
+                return 'contenteditable';
+            }};
+            const recordResult = (key, elements, primaryEl, selectedText) => {{
+                const indices = elements
+                    .map((el) => allControls.indexOf(el))
+                    .filter((idx) => idx >= 0);
+                return {{
+                    key,
+                    control_indices: indices,
+                    name: primaryEl.getAttribute('name') || primaryEl.id || '',
+                    id: primaryEl.id || '',
+                    field_type: controlTypeOf(primaryEl),
+                    value: (selectedText || '').trim()
+                }};
+            }};
+
+            const controls = [];
+            const formKeys = new WeakMap();
+            let formSeq = 0;
+            const formKeyOf = (el) => {{
+                if (!el.form) return 'f0';
+                if (!formKeys.has(el.form)) formKeys.set(el.form, 'f' + (++formSeq));
+                return formKeys.get(el.form);
+            }};
+            const containerKeys = new WeakMap();
+            let containerSeq = 0;
+            const containerKeyOf = (el, sel) => {{
+                const c = el.closest(sel);
+                if (!c) return 'c0';
+                if (!containerKeys.has(c)) containerKeys.set(c, 'c' + (++containerSeq));
+                return containerKeys.get(c);
+            }};
+
+            // 1. Select dropdowns
+            const isPlaceholderOption = (opt) =>
+                !opt || opt.disabled || (opt.value || '').trim() === '' || /^(select|choose|--|please\b)/i.test((opt.textContent || '').trim());
+            const allSelects = [];
+            for (const sel of document.querySelectorAll('select')) {{
+                if (isActionControl(sel)) continue;
+                allSelects.push(sel);
+                const controlIds = sel.id ? [sel.id] : [];
+                const questionText = elementLabel(sel) || groupContext(sel);
+                const cur = sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+                const hasPlaceholder = Array.from(sel.options).some(isPlaceholderOption);
+                const alreadyFilled = Boolean(cur && !isPlaceholderOption(cur) && (hasPlaceholder || cur.defaultSelected || sel.selectedIndex > 0 || filledSelects.has(sel)));
+                controls.push({{
+                    uid: controls.length,
+                    kind: 'select',
+                    elements: [sel],
+                    controlIds,
+                    questionText,
+                    alreadyFilled,
+                    apply: (proposal) => {{
+                        const selectable = Array.from(sel.options).filter((opt) => !isPlaceholderOption(opt));
+                        const match = findMatchingOption(
+                            selectable.map((opt) => ({{
+                                item: opt,
+                                labels: opt.getAttribute('label') ? [opt.label] : [opt.textContent, opt.label]
+                            }})),
+                            proposal.entry.value
+                        );
+                        if (!match) return null;
+                        const matchingValCount = Array.from(sel.options).filter(
+                            (opt) => !opt.disabled && opt.value === match.value
+                        ).length;
+                        if (matchingValCount !== 1) return null;
+                        const prevIdx = sel.selectedIndex;
+                        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, match.value);
+                        const actualOpt = sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+                        if (actualOpt !== match) {{
+                            sel.selectedIndex = prevIdx;
+                            return null;
+                        }}
+                        filledSelects.add(sel);
+                        dispatch(sel);
+                        const selectedText = (actualOpt.getAttribute('label') || actualOpt.textContent || actualOpt.label || actualOpt.value || '').trim();
+                        return recordResult(proposal.entry.key, [sel], sel, selectedText);
+                    }}
+                }});
+            }}
+
+            // 2. Radio button groups (scoped by form + name; reject names split across legends)
+            const radioGroups = new Map();
+            const radioGroupContainers = new Map();
+            let anonRadioIdx = 0;
+            for (const radio of document.querySelectorAll('input[type="radio"]')) {{
+                if (isActionControl(radio)) continue;
+                const fKey = formKeyOf(radio);
+                const cKey = containerKeyOf(radio, 'fieldset, [role="radiogroup"]');
+                const gkey = radio.name
+                    ? (fKey + ':name:' + radio.name)
+                    : (cKey !== 'c0' ? (fKey + ':grp:' + cKey) : ('single:' + (++anonRadioIdx)));
+                if (!radioGroups.has(gkey)) {{
+                    radioGroups.set(gkey, []);
+                    radioGroupContainers.set(gkey, new Set());
+                }}
+                radioGroups.get(gkey).push(radio);
+                radioGroupContainers.get(gkey).add(cKey);
+            }}
+            for (const [gkey, group] of radioGroups.entries()) {{
+                if (radioGroupContainers.get(gkey).size > 1) continue;
+                const controlIds = group.map((r) => r.id).filter(Boolean);
+                const questionText = groupContext(group[0]);
+                const alreadyFilled = group.some((r) => r.checked);
+                controls.push({{
+                    uid: controls.length,
+                    kind: 'radio-group',
+                    elements: group,
+                    controlIds,
+                    questionText,
+                    alreadyFilled,
+                    apply: (proposal) => {{
+                        const target = findMatchingOption(
+                            group.map((r) => ({{
+                                item: r,
+                                labels: [elementLabel(r)]
+                            }})),
+                            proposal.entry.value
+                        );
+                        if (!target) return null;
+                        target.checked = true;
+                        dispatch(target);
+                        if (!target.checked) return null;
+                        const selectedText = (elementLabel(target) || proposal.entry.value).trim();
+                        return recordResult(proposal.entry.key, group, target, selectedText);
+                    }}
+                }});
+            }}
+
+            // 3. Checkboxes (groups scoped by form + fieldset/group + name; boolean only on standalone)
+            const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'))
+                .filter((cb) => !isActionControl(cb));
+            const cbGroups = new Map();
+            let anonCbIdx = 0;
+            for (const cb of checkboxes) {{
+                const fKey = formKeyOf(cb);
+                const cKey = containerKeyOf(cb, 'fieldset, [role="group"]');
+                const gkey = cb.name
+                    ? (fKey + ':' + cKey + ':name:' + cb.name)
+                    : (cKey !== 'c0' ? (fKey + ':cbgrp:' + cKey) : ('cbsingle:' + (++anonCbIdx)));
+                if (!cbGroups.has(gkey)) cbGroups.set(gkey, []);
+                cbGroups.get(gkey).push(cb);
+            }}
+            for (const group of cbGroups.values()) {{
+                if (group.length > 1) {{
+                    const groupCtrl = {{
+                        uid: controls.length,
+                        kind: 'checkbox-group',
+                        elements: group,
+                        controlIds: [],
+                        questionText: groupContext(group[0]),
+                        alreadyFilled: group.some((c) => c.checked),
+                        apply: (proposal, directProposalsByCb) => {{
+                            const target = findMatchingOption(
+                                group.map((c) => ({{
+                                    item: c,
+                                    labels: [elementLabel(c)]
+                                }})),
+                                proposal.entry.value
+                            );
+                            if (!target || target.checked) return null;
+                            const directList = directProposalsByCb.get(target);
+                            if (directList && directList.length > 0) {{
+                                const maxDirectScope = Math.max(...directList.map((p) => p.scopeRank));
+                                if (maxDirectScope >= proposal.scopeRank) {{
+                                    const topDirect = directList.filter((p) => p.scopeRank === maxDirectScope);
+                                    const allowsCheck = topDirect.every((p) => parseClearBool(p.entry.value) === true);
+                                    if (!allowsCheck) return null;
+                                }}
+                            }}
+                            target.checked = true;
+                            dispatch(target);
+                            if (!target.checked) return null;
+                            const selectedText = (elementLabel(target) || proposal.entry.value).trim();
+                            return recordResult(proposal.entry.key, [target], target, selectedText);
+                        }}
+                    }};
+                    controls.push(groupCtrl);
+                    for (const cb of group) {{
+                        controls.push({{
+                            uid: controls.length,
+                            kind: 'checkbox-member',
+                            parentGroupUid: groupCtrl.uid,
+                            elements: [cb],
+                            controlIds: cb.id ? [cb.id] : [],
+                            questionText: elementLabel(cb),
+                            alreadyFilled: Boolean(cb.checked),
+                            apply: (proposal) => {{
+                                const b = parseClearBool(proposal.entry.value);
+                                if (b === true) {{
+                                    cb.checked = true;
+                                    dispatch(cb);
+                                    if (!cb.checked) return null;
+                                    const selectedText = (elementLabel(cb) || proposal.entry.value).trim();
+                                    return recordResult(proposal.entry.key, [cb], cb, selectedText);
+                                }}
+                                if (b === false && !cb.required) {{
+                                    return recordResult(proposal.entry.key, [cb], cb, proposal.entry.value);
+                                }}
+                                return null;
+                            }}
+                        }});
+                    }}
+                }} else {{
+                    const cb = group[0];
+                    controls.push({{
+                        uid: controls.length,
+                        kind: 'checkbox-single',
+                        elements: [cb],
+                        controlIds: cb.id ? [cb.id] : [],
+                        questionText: elementLabel(cb) || groupContext(cb),
+                        alreadyFilled: Boolean(cb.checked),
+                        apply: (proposal) => {{
+                            const b = parseClearBool(proposal.entry.value);
+                            if (b === true) {{
+                                cb.checked = true;
+                                dispatch(cb);
+                                if (!cb.checked) return null;
+                                return recordResult(proposal.entry.key, [cb], cb, proposal.entry.value);
+                            }}
+                            if (b === false && !cb.required) {{
+                                return recordResult(proposal.entry.key, [cb], cb, proposal.entry.value);
+                            }}
+                            return null;
+                        }}
+                    }});
+                }}
+            }}
+
+            // 4. Text, number, date, email, textarea, and contenteditable inputs
+            const forbiddenInputTypes = new Set(['button', 'submit', 'image', 'reset', 'hidden', 'file', 'password', 'checkbox', 'radio']);
+            for (const el of document.querySelectorAll('input, textarea, [contenteditable="true"]')) {{
+                if (isActionControl(el)) continue;
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'input' && forbiddenInputTypes.has((el.type || 'text').toLowerCase())) continue;
+                const existing = (tag === 'input' || tag === 'textarea')
+                    ? (el.value || '').trim()
+                    : (el.textContent || '').trim();
+                controls.push({{
+                    uid: controls.length,
+                    kind: 'text',
+                    elements: [el],
+                    controlIds: el.id ? [el.id] : [],
+                    questionText: elementLabel(el) || groupContext(el),
+                    alreadyFilled: existing.length > 0,
+                    apply: (proposal) => {{
+                        const answer = proposal.entry.value;
+                        let actual = '';
+                        if (tag === 'input') {{
+                            const beforeVal = el.value;
+                            if ((el.type || '').toLowerCase() === 'number' && !Number.isFinite(Number(answer))) return null;
+                            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, answer);
+                            actual = (el.value || '').trim();
+                            const invalid = (el.validity && el.validity.badInput) || (typeof el.checkValidity === 'function' && !el.checkValidity());
+                            if (!actual || actual === beforeVal || invalid) {{
+                                if (el.value !== beforeVal) {{
+                                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, beforeVal);
+                                }}
+                                return null;
+                            }}
+                        }} else if (tag === 'textarea') {{
+                            const beforeVal = el.value;
+                            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, answer);
+                            actual = (el.value || '').trim();
+                            const invalid = typeof el.checkValidity === 'function' && !el.checkValidity();
+                            if (!actual || invalid) {{
+                                if (el.value !== beforeVal) {{
+                                    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, beforeVal);
+                                }}
+                                return null;
+                            }}
+                        }} else if (el.isContentEditable) {{
+                            el.textContent = answer;
+                            actual = (el.textContent || '').trim();
+                            if (!actual) return null;
+                        }} else {{
+                            return null;
+                        }}
+                        dispatch(el);
+                        return recordResult(proposal.entry.key, [el], el, actual);
+                    }}
+                }});
+            }}
+
+            // Exact-match-only resolution at the question-control level first.
+            const proposalsByControl = new Map();
+            const directProposalsByCb = new WeakMap();
+            const pushProposal = (ctrl, proposal) => {{
+                if (!proposalsByControl.has(ctrl.uid)) {{
+                    proposalsByControl.set(ctrl.uid, []);
+                }}
+                proposalsByControl.get(ctrl.uid).push(proposal);
+                if (ctrl.kind === 'checkbox-member') {{
+                    const cb = ctrl.elements[0];
+                    if (!directProposalsByCb.has(cb)) directProposalsByCb.set(cb, []);
+                    directProposalsByCb.get(cb).push(proposal);
+                }}
+            }};
+            for (const entry of entries) {{
+                const matched = [];
+                for (const ctrl of controls) {{
+                    if (matchesControl(entry, ctrl.controlIds, ctrl.questionText)) {{
+                        matched.push(ctrl);
+                    }}
+                }}
+                if (matched.length === 0) continue;
+                if (matched.length > 1) {{
+                    for (const ctrl of matched) {{
+                        for (const el of ctrl.elements || []) reservedControls.add(el);
+                    }}
+                    continue;
+                }}
+                pushProposal(matched[0], {{
+                    entry,
+                    scopeRank: entry.scope_rank || 1
+                }});
+            }}
+
+            const effectiveValueKey = (ctrl, p) => {{
+                if (ctrl.kind === 'checkbox-single' || ctrl.kind === 'checkbox-member') {{
+                    const b = parseClearBool(p.entry.value);
+                    return b === true ? '__check__' : b === false ? '__uncheck__' : '__raw__:' + p.entry.value.trim();
+                }}
+                if (ctrl.kind === 'text') {{
+                    return p.entry.value.trim();
+                }}
+                return normText(p.entry.value);
+            }};
+
+            const results = [];
+            for (const ctrl of controls) {{
+                const proposals = proposalsByControl.get(ctrl.uid);
+                if (!proposals || proposals.length === 0) continue;
+                for (const el of ctrl.elements || []) reservedControls.add(el);
+                const maxScope = Math.max(...proposals.map((p) => p.scopeRank));
+                const topScope = proposals.filter((p) => p.scopeRank === maxScope);
+                const distinctValues = new Set(topScope.map((p) => effectiveValueKey(ctrl, p)));
+                if (distinctValues.size > 1) continue;
+                if (ctrl.alreadyFilled) continue;
+                if (ctrl.kind === 'checkbox-member') {{
+                    const groupProposals = proposalsByControl.get(ctrl.parentGroupUid);
+                    if (groupProposals && groupProposals.length > 0) {{
+                        const maxGroupScope = Math.max(...groupProposals.map((p) => p.scopeRank));
+                        if (maxGroupScope > maxScope) continue;
+                    }}
+                }}
+                const applied = ctrl.apply(topScope[0], directProposalsByCb);
+                if (applied) results.push(applied);
+            }}
+
+            // Clear implicit browser-defaulted first option on unmatched placeholderless selects.
+            for (const sel of allSelects) {{
+                if (filledSelects.has(sel)) continue;
+                const hasPlaceholder = Array.from(sel.options).some(isPlaceholderOption);
+                if (!hasPlaceholder && sel.selectedIndex === 0 && sel.options[0] && !sel.options[0].defaultSelected) {{
+                    sel.selectedIndex = -1;
+                }}
+            }}
+            return results;
+        }})()"#
+    );
+    let current_url = page
+        .url()
+        .await?
+        .context("browser returned no current URL")?;
+    #[derive(Debug, Deserialize)]
+    struct RawKeyedFilledControl {
+        key: String,
+        control_indices: Vec<usize>,
+        name: String,
+        id: String,
+        field_type: String,
+        value: String,
+    }
+    let filled = run_at_allowed_destination(safety, adapter, &current_url, || async {
+        candidate_mutation(safety, CandidateMutationKind::Fill, || async {
+            let execution_context_id = safety
+                .execution_context_id
+                .context("offline fill requires its trusted isolated execution world")?;
+            let mut params = EvaluateParams::new(expression);
+            params.context_id = Some(execution_context_id);
+            params.return_by_value = Some(true);
+            params.allow_unsafe_eval_blocked_by_csp = Some(true);
+            let result = page.execute(params).await?;
+            anyhow::ensure!(
+                result.result.exception_details.is_none(),
+                "trusted offline screening fill script failed in its isolated world"
+            );
+            let parsed: Vec<RawKeyedFilledControl> = match result.result.result.value {
+                Some(Value::Null) | None => Vec::new(),
+                Some(raw) => serde_json::from_value(raw)?,
+            };
+            Ok(parsed
+                .into_iter()
+                .map(|control| FilledControl {
+                    key: control.key,
+                    control_indices: control.control_indices,
+                    name: control.name,
+                    id: control.id,
+                    field_type: control.field_type,
+                    value: control.value,
+                })
+                .collect::<Vec<_>>())
+        })
+        .await
+    })
+    .await??;
+    ensure_destination(page, safety, adapter).await?;
+    Ok(filled)
+}
+
 async fn fill_semantic_fields(
     page: &Page,
     safety: &FillSafety<'_>,
@@ -406,8 +1295,16 @@ async fn fill_semantic_fields(
     profile: &Value,
     cover_letter: &str,
     selectors: &[(&str, &str)],
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<FilledControl>)> {
     let mut filled = Vec::new();
+    let mut controls = Vec::new();
+    let all_approved = extract_approved_answers(profile);
+    for control in fill_approved_answers(page, &all_approved, safety, adapter).await? {
+        if !filled.iter().any(|k| k == &control.key) {
+            filled.push(control.key.clone());
+        }
+        controls.push(control);
+    }
     for &(field_key, sel) in selectors {
         let val = if field_key == "cover_letter" {
             cover_letter
@@ -417,11 +1314,12 @@ async fn fill_semantic_fields(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
         };
-        if fill_selector(page, sel, val, safety, adapter).await? {
+        if let Some(control) = fill_selector(page, field_key, sel, val, safety, adapter).await? {
             filled.push(field_key.to_string());
+            controls.push(control);
         }
     }
-    Ok(filled)
+    Ok((filled, controls))
 }
 
 pub struct GreenhouseAdapter;
@@ -444,7 +1342,7 @@ impl AtsAdapter for GreenhouseAdapter {
         cover_letter: &str,
         _submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        let (filled, mut filled_controls) = fill_semantic_fields(
             page,
             safety,
             self.name(),
@@ -463,10 +1361,15 @@ impl AtsAdapter for GreenhouseAdapter {
             ],
         )
         .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv_control = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv = uploaded_cv_control.is_some();
+        if let Some(control) = uploaded_cv_control {
+            filled_controls.push(control);
+        }
         Ok(AdapterFillReport {
             adapter: self.name().into(),
             filled_fields: filled,
+            filled_controls,
             uploaded_cv,
             submitted: false,
             confirmation_text: None,
@@ -502,7 +1405,7 @@ impl AtsAdapter for LeverAdapter {
                 obj.insert("full_name".into(), Value::String(full));
             }
         }
-        let filled = fill_semantic_fields(
+        let (filled, mut filled_controls) = fill_semantic_fields(
             page,
             safety,
             self.name(),
@@ -518,10 +1421,15 @@ impl AtsAdapter for LeverAdapter {
             ],
         )
         .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv_control = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv = uploaded_cv_control.is_some();
+        if let Some(control) = uploaded_cv_control {
+            filled_controls.push(control);
+        }
         Ok(AdapterFillReport {
             adapter: self.name().into(),
             filled_fields: filled,
+            filled_controls,
             uploaded_cv,
             submitted: false,
             confirmation_text: None,
@@ -544,7 +1452,7 @@ impl AtsAdapter for AshbyAdapter {
         cover_letter: &str,
         submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        let (filled, mut filled_controls) = fill_semantic_fields(
             page,
             safety,
             self.name(),
@@ -558,15 +1466,23 @@ impl AtsAdapter for AshbyAdapter {
                 ("email", "input[type='email']"),
                 ("phone", "input[type='tel']"),
                 ("linkedin", "input[placeholder*='LinkedIn']"),
-                ("cover_letter", "textarea"),
+                (
+                    "cover_letter",
+                    "textarea[name*='cover'], textarea[id*='cover'], textarea[placeholder*='Cover'], textarea[aria-label*='Cover']",
+                ),
             ],
         )
         .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv_control = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv = uploaded_cv_control.is_some();
+        if let Some(control) = uploaded_cv_control {
+            filled_controls.push(control);
+        }
         let _ = submit;
         Ok(AdapterFillReport {
             adapter: self.name().into(),
             filled_fields: filled,
+            filled_controls,
             uploaded_cv,
             submitted: false,
             confirmation_text: None,
@@ -589,7 +1505,7 @@ impl AtsAdapter for GenericAdapter {
         cover_letter: &str,
         _submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        let (filled, mut filled_controls) = fill_semantic_fields(
             page,
             safety,
             self.name(),
@@ -608,10 +1524,15 @@ impl AtsAdapter for GenericAdapter {
             ],
         )
         .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv_control = upload_cv(page, cv_path, safety, self.name()).await?;
+        let uploaded_cv = uploaded_cv_control.is_some();
+        if let Some(control) = uploaded_cv_control {
+            filled_controls.push(control);
+        }
         Ok(AdapterFillReport {
             adapter: self.name().into(),
             filled_fields: filled,
+            filled_controls,
             uploaded_cv,
             submitted: false,
             confirmation_text: None,
@@ -944,6 +1865,62 @@ mod tests {
         assert_eq!(
             select_adapter("https://careers.example.com/123").name(),
             "generic"
+        );
+    }
+
+    #[test]
+    fn exact_question_normalization_and_short_key_detection() {
+        assert_eq!(
+            normalize_exact_text("  Will you require  visa sponsorship? * "),
+            "will you require visa sponsorship"
+        );
+        assert_eq!(
+            normalize_exact_text("Work authorization (required):"),
+            "work authorization"
+        );
+        assert_eq!(
+            normalize_exact_text("Is visa sponsorship required?"),
+            "is visa sponsorship required"
+        );
+        // Unicode NFC: decomposed e + combining acute == composed é
+        assert_eq!(
+            normalize_exact_text("Re\u{0301}sume\u{0301}:"),
+            normalize_exact_text("R\u{00e9}sum\u{00e9}?")
+        );
+        assert!(is_short_approval_key("sponsorship_required"));
+        assert!(is_short_approval_key("work-auth"));
+        assert!(is_short_approval_key("authorized"));
+        assert!(is_short_approval_key("first_name"));
+        assert!(!is_short_approval_key("Will you require visa sponsorship?"));
+        assert!(!is_short_approval_key(
+            "field:boards.greenhouse.io:VisaHolder"
+        ));
+        assert_eq!(
+            parse_site_field_id_key("field:boards.greenhouse.io:VisaHolder"),
+            Some(("boards.greenhouse.io".to_string(), "VisaHolder".to_string()))
+        );
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "sponsorship_required": " No ",
+                "empty_val": "   ",
+                "Work authorization?": "Yes"
+            }
+        });
+        assert_eq!(
+            extract_approved_answers(&profile),
+            vec![
+                ApprovedAnswerEntry {
+                    key: "sponsorship_required".to_string(),
+                    value: "No".to_string(),
+                    scope_rank: 1,
+                },
+                ApprovedAnswerEntry {
+                    key: "work authorization?".to_string(),
+                    value: "Yes".to_string(),
+                    scope_rank: 1,
+                },
+            ]
         );
     }
 }
