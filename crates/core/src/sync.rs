@@ -58,6 +58,13 @@ pub struct SyncManifest {
     pub schema_version: i64,
 }
 
+pub const PENDING_FOLDER_ID_PREFIX: &str = "folder:pending:";
+pub const APPLIED_FOLDER_ID_PREFIX: &str = "folder:applied:";
+
+pub fn is_reserved_folder_record_id(id: &str) -> bool {
+    id.starts_with(PENDING_FOLDER_ID_PREFIX) || id.starts_with(APPLIED_FOLDER_ID_PREFIX)
+}
+
 /// Validates a persisted artifact directory name as one portable path component.
 pub fn validate_folder_name(folder_name: &str) -> Result<()> {
     if folder_name.is_empty()

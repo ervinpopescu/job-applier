@@ -781,34 +781,24 @@ fn enqueue_or_requeue_job_on_tx(
     priority: i64,
     now: &str,
 ) -> Result<String, DbError> {
-    let active_job_id: Option<String> = tx
+    use crate::dashboard_index::{ACTIVE_JOB_SQL, CURRENT_JOB_ORDER_SQL};
+    let current: Option<(String, bool)> = tx
         .query_row(
-            "SELECT id FROM automation_jobs
-             WHERE app_id = ?1
-               AND is_cancelled = 0
-               AND state IN ('ready', 'claimed', 'navigating', 'filling', 'validating', 'submit_intent', 'verifying')
-             ORDER BY updated_at DESC, rowid DESC
-             LIMIT 1;",
+            &format!(
+                "SELECT id, ({ACTIVE_JOB_SQL}) FROM automation_jobs
+                 WHERE app_id = ?1
+                 ORDER BY {CURRENT_JOB_ORDER_SQL}
+                 LIMIT 1;"
+            ),
             params![app_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some(job_id) = active_job_id {
+    if let Some((job_id, true)) = current {
         return Ok(job_id);
     }
 
-    let existing_job_id: Option<String> = tx
-        .query_row(
-            "SELECT id FROM automation_jobs
-             WHERE app_id = ?1
-             ORDER BY updated_at DESC, rowid DESC
-             LIMIT 1;",
-            params![app_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    if let Some(job_id) = existing_job_id {
+    if let Some((job_id, false)) = current {
         tx.execute(
             "UPDATE automation_jobs
              SET adapter = ?1,
@@ -841,6 +831,8 @@ fn enqueue_or_requeue_job_on_tx(
 ///
 /// Active non-cancelled jobs (`ready`, `claimed`, `navigating`, `filling`, `validating`,
 /// `submit_intent`, `verifying`) are reused instead of inserting duplicate queue entries.
+/// Applied applications must go through tracker requeue, which moves the package
+/// and sets the application back to pending.
 pub fn enqueue_or_requeue_job(
     app_id: &str,
     adapter: &str,
@@ -851,8 +843,24 @@ pub fn enqueue_or_requeue_job(
     let _guard = queue_lock().lock().unwrap();
     let mut conn = get_connection(custom_path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM applications WHERE id = ?1 AND LOWER(status) = 'applied')",
+        [app_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(DbError::Coordination(
+            "Applied applications must be requeued from the tracker".into(),
+        ));
+    }
     let now = now_local_str();
     let job_id = enqueue_or_requeue_job_on_tx(&tx, app_id, adapter, priority, &now)?;
+    tx.execute(
+        "UPDATE applications
+         SET status = 'pending', updated_at = ?1
+         WHERE id = ?2
+           AND LOWER(status) IN ('failed', 'validation_failed', 'failed_retryable', 'failed_permanent', 'cancelled', 'skipped');",
+        params![now, app_id],
+    )?;
     tx.commit()?;
     Ok(job_id)
 }
@@ -2070,7 +2078,7 @@ mod takeover_tests {
                 title: "Engineer".into(),
                 job_url: "https://example.test/jobs/requeue".into(),
                 platform: "Greenhouse".into(),
-                status: "applied".into(),
+                status: "pending".into(),
                 submission_type: "manual".into(),
                 folder_name: "requeue-app".into(),
                 cv_filename: String::new(),

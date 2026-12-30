@@ -10,7 +10,7 @@
       "added_table_sql": "create table worker_quiescence_acks ( job_id text not null, generation integer not null, worker_session_id text not null, pause_request_id text not null, acknowledged_at text not null, primary key (job_id, generation, worker_session_id, pause_request_id) )",
       "added_runtime_columns": ["browser_worker_session_id", "pause_request_id"],
       "runtime_sql_suffix": ", browser_worker_session_id text, pause_request_id text)",
-      "latest_migration_version": 10,
+      "latest_migration_version": 11,
       "extra_migrations": [
         {
           "version": 10,
@@ -66,12 +66,14 @@
             "trg_attempts_ai",
             "trg_attempts_au",
             "trg_attempts_ad",
-            "trg_events_ai",
-            "trg_events_ad",
             "trg_notifs_ai",
             "trg_notifs_au",
             "trg_notifs_ad"
           ]
+        },
+        {
+          "version": 11,
+          "name": "fix_dashboard_flags_and_attempts"
         }
       ]
     },
@@ -107,10 +109,53 @@
       }
     },
     {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.company",
+      "reason": "Rust application detail returns the authoritative SQLite company name instead of a folder-name-parsed placeholder.",
+      "expected": {
+        "starts_with": "Company app_one",
+        "does_not_contain": []
+      }
+    },
+    {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.title",
+      "reason": "Rust application detail returns the authoritative SQLite role title instead of a folder-name-parsed placeholder.",
+      "expected": {
+        "starts_with": "Rust Engineer",
+        "does_not_contain": []
+      }
+    },
+    {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.notes",
+      "added_string_value": "",
+      "reason": "Rust application detail exposes persisted SQLite notes for the review modal."
+    },
+    {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.status",
+      "added_string_value": "filled_only",
+      "reason": "Rust application detail exposes persisted SQLite status for the review modal."
+    },
+    {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.platform",
+      "added_string_value": "Generic",
+      "reason": "Rust application detail exposes persisted SQLite platform metadata."
+    },
+    {
+      "fixture": "get_/api/applications/{app_id}",
+      "json_path": "$.submission_type",
+      "added_string_value": "manual",
+      "reason": "Rust application detail exposes persisted SQLite submission_type metadata."
+    },
+    {
       "fixture": "get_/api/tracker",
       "json_path": "$.records",
       "added_integer_key": "state_revision",
-      "reason": "Per-application state_revision lets concurrent Requeue and Mark Done detect stale snapshots even when status and job state are unchanged."
+      "added_boolean_key": "failed",
+      "reason": "Per-application state_revision detects stale snapshots. The failure flag gives time ranges the same application failure rule as all-time counts."
     },
     {
       "fixture": "get_/openapi.json",

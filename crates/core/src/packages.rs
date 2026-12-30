@@ -830,7 +830,10 @@ fn naming_conditions(conn: &Connection, marks: &str) -> Result<Vec<String>, DbEr
 }
 
 /// Returns the folders that any database row names. Reads only indexes.
-fn named_folders_on_conn(conn: &Connection, names: &[String]) -> Result<HashSet<String>, DbError> {
+pub fn named_folders_on_conn(
+    conn: &Connection,
+    names: &[String],
+) -> Result<HashSet<String>, DbError> {
     let mut named = HashSet::new();
     for chunk in names.chunks(500) {
         let marks = vec!["?"; chunk.len()].join(",");
@@ -849,8 +852,12 @@ fn named_folders_on_conn(conn: &Connection, names: &[String]) -> Result<HashSet<
     Ok(named)
 }
 
-#[cfg(test)]
 static STALE_URL_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[doc(hidden)]
+pub fn stale_url_scan_count() -> usize {
+    STALE_URL_SCANS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Returns the rows that have each canonical URL, oldest first. Rows without a
 /// current stored value are compared in Rust, so the answer is exact even
@@ -887,7 +894,6 @@ pub fn claims_by_url_on_conn(
             stale.push(row?);
         }
     }
-    #[cfg(test)]
     if !stale.is_empty() {
         STALE_URL_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
