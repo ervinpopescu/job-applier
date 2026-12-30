@@ -464,18 +464,25 @@ import { IconComponent } from './icon.component';
             </div>
 
             <div>
-              <label for="resolve-scope" class="block text-slate-300 font-medium mb-1">
-                Approved Scope
-              </label>
+              <div class="flex items-center justify-between mb-1">
+                <label for="resolve-scope" class="block text-slate-300 font-medium">
+                  Approved Answer Scope
+                </label>
+                <span
+                  class="px-1.5 py-0.5 rounded-md bg-slate-950 border border-slate-800 font-mono text-[10px] text-slate-300"
+                >
+                  {{ state.resolveScope() }}
+                </span>
+              </div>
               <select
                 id="resolve-scope"
                 [ngModel]="state.resolveScope()"
                 (ngModelChange)="state.resolveScope.set($event)"
                 class="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100 focus:outline-none focus:border-emerald-500"
               >
-                <option value="global">Global (reuse across all applications)</option>
-                <option value="employer">Employer (reuse for this employer)</option>
-                <option value="job">Job only (single application)</option>
+                <option value="global">global - reuse across all applications</option>
+                <option value="employer">employer - reuse for this employer</option>
+                <option value="job">job - single application only</option>
               </select>
             </div>
 

@@ -31,7 +31,7 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
             <button
               *ngFor="let range of timeRanges"
               type="button"
-              (click)="timeRange.set(range.key)"
+              (click)="setTimeRange(range.key)"
               [attr.aria-pressed]="timeRange() === range.key"
               class="px-2.5 py-1 rounded-lg font-medium transition"
               [ngClass]="
@@ -270,24 +270,26 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
 
           <div class="flex flex-wrap items-center gap-2">
             <button
-              *ngIf="state.selectedTrackerCount() > 0"
+              *ngIf="selectedVisibleRecords().length > 0"
               type="button"
-              (click)="state.sendSelectedTrackerToQueue()"
-              class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition"
+              [disabled]="state.isTrackerFilterTransitioning()"
+              (click)="state.sendSelectedTrackerToQueue(selectedVisibleRecords())"
+              class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              Queue Selected ({{ state.selectedTrackerCount() }})
+              Queue Selected ({{ selectedVisibleRecords().length }})
             </button>
             <button
               *ngIf="visibleRecords().length > 0"
               type="button"
+              [disabled]="state.isTrackerFilterTransitioning()"
               (click)="state.sendAllTrackerToQueue(visibleRecords(), rangeLabel())"
-              class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium transition"
+              class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium transition disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Queue All ({{ queueAllCount() }})
             </button>
             <select
               [ngModel]="state.trackerFilter()"
-              (ngModelChange)="state.trackerFilter.set($event); state.loadTracker()"
+              (ngModelChange)="state.setTrackerFilter($event)"
               aria-label="Filter tracker by status"
               class="rounded-xl bg-slate-950 border border-slate-800 px-3 py-1.5 text-xs text-slate-300 focus:outline-none"
             >
@@ -312,9 +314,10 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
                   <input
                     type="checkbox"
                     [checked]="isAllSelected()"
+                    [disabled]="state.isTrackerFilterTransitioning()"
                     (change)="toggleSelectAll()"
                     aria-label="Select all visible tracker rows"
-                    class="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-0"
+                    class="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-0 disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </th>
                 <th [attr.aria-sort]="ariaSort('timestamp')" class="py-3 px-4">
@@ -383,9 +386,10 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
                   <input
                     type="checkbox"
                     [checked]="isSelected(rec.job_url)"
+                    [disabled]="state.isTrackerFilterTransitioning()"
                     (change)="toggleRowSelection(rec.job_url)"
                     [attr.aria-label]="'Select ' + (rec.company || 'record')"
-                    class="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-0"
+                    class="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-0 disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </td>
                 <td class="py-3 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
@@ -407,10 +411,17 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
                 </td>
                 <td class="py-3 px-4">
                   <select
+                    #statusSelect
                     [ngModel]="rec.status"
-                    (ngModelChange)="state.updateTrackerStatus(rec.job_url, $event)"
+                    (ngModelChange)="onStatusChange(rec, $event, statusSelect)"
+                    [disabled]="isFolderOnly(rec)"
+                    [title]="
+                      isFolderOnly(rec)
+                        ? 'Status edits are unavailable for folder-only records'
+                        : 'Update application status'
+                    "
                     aria-label="Update application status"
-                    class="rounded-lg bg-slate-950 border border-slate-800 px-2 py-1 text-[11px] text-slate-200 focus:outline-none"
+                    class="rounded-lg bg-slate-950 border border-slate-800 px-2 py-1 text-[11px] text-slate-200 focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <option value="pending">Pending</option>
                     <option value="applied">Applied</option>
@@ -430,7 +441,7 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
                   <button
                     *ngIf="rec.folder_name"
                     type="button"
-                    (click)="state.openDiagnostics(rec.folder_name)"
+                    (click)="openDiagnostics(rec)"
                     class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition"
                   >
                     Diagnostics
@@ -541,26 +552,61 @@ export class MetricsComponent implements OnInit {
     });
   });
 
+  selectedVisibleRecords = computed(() => {
+    if (this.state.isTrackerFilterTransitioning()) return [];
+    const selected = this.state.selectedTrackerUrls();
+    return this.visibleRecords().filter((r) => selected.has(r.job_url));
+  });
+
+  setTimeRange(range: TimeRangeKey): void {
+    if (this.timeRange() === range) return;
+    this.timeRange.set(range);
+    const visibleUrls = new Set(this.visibleRecords().map((r) => r.job_url));
+    this.state.selectedTrackerUrls.update((prev) => {
+      const next = new Set<string>();
+      for (const url of prev) {
+        if (visibleUrls.has(url)) next.add(url);
+      }
+      return next;
+    });
+  }
+
+  isFolderOnly(rec: TrackerRecord): boolean {
+    return rec.submission_type === 'folder_applied' || (!rec.id && !rec.job_url);
+  }
+
+  onStatusChange(rec: TrackerRecord, nextStatus: string, selectEl?: HTMLSelectElement): void {
+    if (this.isFolderOnly(rec) || nextStatus === rec.status) {
+      if (selectEl) selectEl.value = rec.status;
+      return;
+    }
+    const previousStatus = rec.status;
+    this.state.updateTrackerStatus(rec.job_url, nextStatus, {
+      appId: rec.id,
+      onError: (restoredStatus?: string) => {
+        if (selectEl) selectEl.value = restoredStatus ?? previousStatus;
+      },
+    });
+  }
+
+  openDiagnostics(rec: TrackerRecord): void {
+    if (rec.id && !this.isFolderOnly(rec)) {
+      this.state.openDiagnostics(rec.id);
+    } else if (rec.folder_name) {
+      this.state.openDiagnostics(rec.folder_name, 'applied');
+    }
+  }
+
   queueAllCount = computed(() => {
     const useExact = this.timeRange() !== 'all' || !this.state.hasMoreTracker();
     return useExact ? this.visibleRecords().length : this.state.trackerTotal();
   });
 
   rangeStats = computed(() => {
-    // For "All time", use tracker/non-dismissed totals rather than stats.db (which includes dismissed rows).
-    // Preserve the cached unfiltered tracker total so disk-only applied records stay counted across table filters.
+    // For "All time", derive totals from the deduplicated tracker population (SQLite + folder-only).
     if (this.timeRange() === 'all') {
-      const tr = this.state.stats()?.tracker;
-      const unfilteredTotal = this.state.trackerUnfilteredTotal();
-      const total =
-        unfilteredTotal !== null
-          ? unfilteredTotal
-          : (tr?.total_records ?? (this.state.trackerFilter() ? 0 : this.state.trackerTotal()));
-      const applied = Math.max(
-        tr?.applied ?? 0,
-        this.state.automationFunnel()?.applied_artifacts ?? 0,
-      );
-      const failed = tr?.failed ?? 0;
+      const summary = this.state.trackerSummary();
+      const { total, applied, failed } = summary;
       return {
         total,
         applied,
@@ -633,8 +679,8 @@ export class MetricsComponent implements OnInit {
 
   platformBreakdown = computed(() => {
     if (this.timeRange() === 'all') {
-      const serverPlatforms = this.state.stats()?.tracker?.platforms;
-      if (serverPlatforms && Object.keys(serverPlatforms).length > 0) {
+      const serverPlatforms = this.state.trackerSummary().platforms;
+      if (Object.keys(serverPlatforms).length > 0) {
         const entries = Object.entries(serverPlatforms);
         const total = entries.reduce((sum, [, count]) => sum + count, 0) || 1;
         return entries
@@ -680,6 +726,7 @@ export class MetricsComponent implements OnInit {
   }
 
   toggleRowSelection(url: string): void {
+    if (this.state.isTrackerFilterTransitioning()) return;
     this.state.selectedTrackerUrls.update((prev) => {
       const next = new Set(prev);
       if (next.has(url)) next.delete(url);
@@ -689,11 +736,13 @@ export class MetricsComponent implements OnInit {
   }
 
   isAllSelected(): boolean {
+    if (this.state.isTrackerFilterTransitioning()) return false;
     const rows = this.visibleRecords();
     return rows.length > 0 && rows.every((r) => this.state.selectedTrackerUrls().has(r.job_url));
   }
 
   toggleSelectAll(): void {
+    if (this.state.isTrackerFilterTransitioning()) return;
     const rows = this.visibleRecords();
     if (this.isAllSelected()) {
       this.state.selectedTrackerUrls.set(new Set());
@@ -703,6 +752,6 @@ export class MetricsComponent implements OnInit {
   }
 
   trackByUrl(_index: number, rec: TrackerRecord): string {
-    return rec.job_url || rec.id || String(_index);
+    return rec.id || rec.job_url || String(_index);
   }
 }

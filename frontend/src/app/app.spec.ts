@@ -332,6 +332,19 @@ function makeApiMock() {
     ),
     pruneDuplicates: vi.fn(() => of({ status: 'ok', message: 'Pruned', pruned_count: 0 })),
     pruneInactive: vi.fn(() => of({ status: 'ok', message: 'Pruned', pruned_count: 0 })),
+    pruneNonEmea: vi.fn(() => of({ status: 'ok', message: 'Pruned', pruned_count: 0 })),
+    updateTrackerStatus: vi.fn(() => of({ status: 'success', updated: true, message: 'Updated' })),
+    getDiagnostics: vi.fn(() => of({ diagnostics: {} })),
+    updateCoverLetter: vi.fn(() => of({ status: 'success', message: 'Cover letter updated' })),
+    regenerateCv: vi.fn(() =>
+      of({
+        status: 'regenerated',
+        cv_filename: 'CV_Acme.pdf',
+        cv_pdf_url: '/files/applications/app_1/CV_Acme.pdf',
+        cover_letter: '',
+        message: 'Tailored CV regenerated.',
+      }),
+    ),
     skipJob: vi.fn(() => of({ status: 'ok', message: 'Skipped', skipped: true })),
     cancelJob: vi.fn(() => of({ status: 'ok', message: 'Cancelled', cancelled: true })),
     resolveJob: vi.fn(() => of({ status: 'ok', message: 'Resolved', resolved: true })),
@@ -697,8 +710,9 @@ describe('Modular App Shell & Feature Views', () => {
     state.cancelJob('job_1');
     state.pruneDuplicates();
     state.pruneInactive();
+    state.pruneNonEmea('EMEA');
 
-    expect(confirmSpy).toHaveBeenCalledTimes(8);
+    expect(confirmSpy).toHaveBeenCalledTimes(9);
     expect(api.deleteApplication).not.toHaveBeenCalled();
     expect(api.clearFailed).not.toHaveBeenCalled();
     expect(api.stopAutomation).not.toHaveBeenCalled();
@@ -707,6 +721,7 @@ describe('Modular App Shell & Feature Views', () => {
     expect(api.cancelJob).not.toHaveBeenCalled();
     expect(api.pruneDuplicates).not.toHaveBeenCalled();
     expect(api.pruneInactive).not.toHaveBeenCalled();
+    expect(api.pruneNonEmea).not.toHaveBeenCalled();
   });
 
   it('shows error toast and keeps resolve modal open on HTTP 200 false responses', () => {
@@ -743,18 +758,19 @@ describe('Modular App Shell & Feature Views', () => {
 
   it('uses tracker non-dismissed + disk-only totals for All time and sends exact rows for filtered Queue All', () => {
     const state = TestBed.inject(DashboardStateService);
-    // Simulate db.total_records including 50 dismissed rows (950), tracker having 900 non-dismissed + 2 disk-only (902).
+    // Simulate db.total_records including 50 dismissed rows (950), while /api/stats.tracker
+    // returns the deduplicated union of 900 non-dismissed SQLite rows + 2 disk-only applied rows (902).
     api.getStats.mockReturnValue(
       of({
         pending: 2,
         applied_folders: 302,
         tracker: {
-          total_records: 900,
-          applied: 300,
+          total_records: 902,
+          applied: 302,
           auto_filled: 0,
           skipped: 100,
           failed: 90,
-          platforms: { linkedin: 600, greenhouse: 300 } as Record<string, number>,
+          platforms: { linkedin: 600, greenhouse: 300, Generic: 2 } as Record<string, number>,
         },
         db: {
           total_records: 950,
@@ -792,10 +808,15 @@ describe('Modular App Shell & Feature Views', () => {
     const comp = fixture.componentInstance;
     fixture.detectChanges();
 
-    // All-time total must match trackerTotal (902 = non-dismissed + disk-only), NOT db.total_records (950).
+    // All-time total, applied, and platform breakdown must include the 2 distinct folder-only records (902 / 302).
     expect(comp.rangeStats().total).toBe(902);
-    expect(comp.rangeStats().applied).toBe(300);
+    expect(comp.rangeStats().applied).toBe(302);
     expect(comp.rangeStats().failed).toBe(90);
+    expect(comp.platformBreakdown()).toEqual([
+      expect.objectContaining({ name: 'linkedin', count: 600 }),
+      expect.objectContaining({ name: 'greenhouse', count: 300 }),
+      expect.objectContaining({ name: 'generic', count: 2 }),
+    ]);
 
     // Selecting a table status filter (e.g. Applied) must NOT drop disk-only records (902 -> 900).
     api.getTracker.mockReturnValue(
@@ -864,30 +885,13 @@ describe('Modular App Shell & Feature Views', () => {
 
   it('preserves Total Tracked when status filter changes while initial unfiltered tracker request is pending', () => {
     const state = TestBed.inject(DashboardStateService);
+    // Keep stats pending so the fallback to trackerUnfilteredTotal is exercised directly.
     api.getStats.mockReturnValue(
-      of({
-        pending: 2,
-        applied_folders: 302,
-        tracker: {
-          total_records: 900,
-          applied: 300,
-          auto_filled: 0,
-          skipped: 100,
-          failed: 90,
-          platforms: { linkedin: 600, greenhouse: 300 } as Record<string, number>,
-        },
-        db: {
-          total_records: 950,
-          applied: 300,
-          auto_filled: 0,
-          pending: 410,
-          failed: 90,
-          skipped: 100,
-          platforms: { linkedin: 650, greenhouse: 300 } as Record<string, number>,
-        },
-        pipeline: { is_running: false, status: 'idle' },
-        queue: { active_jobs: 0, ready: 1 },
-      }),
+      new Subject<
+        ReturnType<typeof makeApiMock>['getStats'] extends () => import('rxjs').Observable<infer T>
+          ? T
+          : never
+      >().asObservable(),
     );
 
     type TrackerPage = {
@@ -1301,5 +1305,1073 @@ describe('Modular App Shell & Feature Views', () => {
     comp.submitRun();
     expect(api.runPipeline).toHaveBeenCalledTimes(1);
     expect(navSpy).toHaveBeenCalledWith(['/console']);
+  });
+
+  it('refreshes tracker/stats after status edits, restores selection on error, and disables folder-only edits', async () => {
+    const state = TestBed.inject(DashboardStateService);
+    const now = Date.now();
+    api.getTracker.mockReturnValue(
+      of({
+        records: [
+          {
+            id: 'app_1',
+            timestamp: new Date(now).toISOString(),
+            company: 'Acme',
+            title: 'Rust Engineer',
+            job_url: 'https://boards.greenhouse.io/acme/jobs/1',
+            platform: 'greenhouse',
+            status: 'failed',
+            submission_type: 'manual',
+            folder_name: 'app_1',
+            state_revision: 1,
+          },
+          {
+            timestamp: new Date(now - 1000).toISOString(),
+            company: 'FolderCo',
+            title: 'Platform Engineer',
+            job_url: 'https://example.test/folder-only',
+            platform: 'Generic',
+            status: 'applied',
+            submission_type: 'folder_applied',
+            folder_name: 'FolderCo_Platform_1',
+          },
+        ],
+        total: 2,
+        version: 't1',
+      }),
+    );
+
+    const fixture = TestBed.createComponent(MetricsComponent);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const selects = Array.from(
+      fixture.nativeElement.querySelectorAll('tbody select') as NodeListOf<HTMLSelectElement>,
+    );
+    expect(selects.length).toBe(2);
+    expect(selects[0].disabled).toBe(false);
+    expect(selects[1].disabled).toBe(true);
+
+    // Failed API call must restore the select control back to 'failed'.
+    api.updateTrackerStatus.mockReturnValueOnce(
+      throwError(() => new HttpErrorResponse({ status: 500, error: { detail: 'db locked' } })),
+    );
+    selects[0].value = 'applied';
+    selects[0].dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(selects[0].value).toBe('failed');
+    expect(state.trackerRecords()[0].status).toBe('failed');
+
+    // Successful status update must refresh tracker, stats, and applications.
+    vi.mocked(api.getTracker).mockClear();
+    vi.mocked(api.getStats).mockClear();
+    vi.mocked(api.getApplications).mockClear();
+    selects[0].value = 'applied';
+    selects[0].dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    expect(api.getTracker).toHaveBeenCalledTimes(1);
+    expect(api.getStats).toHaveBeenCalledTimes(1);
+    expect(api.getApplications).toHaveBeenCalledTimes(1);
+  });
+
+  it('derives Overview tracked total from the deduplicated tracker population without double-counting', () => {
+    const state = TestBed.inject(DashboardStateService);
+    api.getStats.mockReturnValue(
+      of({
+        pending: 1,
+        applied_folders: 6,
+        tracker: {
+          total_records: 12,
+          applied: 6,
+          auto_filled: 0,
+          skipped: 1,
+          failed: 1,
+          platforms: { linkedin: 6, greenhouse: 4, Generic: 2 } as Record<string, number>,
+        },
+        db: {
+          total_records: 10,
+          applied: 4,
+          auto_filled: 0,
+          pending: 4,
+          failed: 1,
+          skipped: 1,
+          platforms: { linkedin: 6, greenhouse: 4 } as Record<string, number>,
+        },
+        pipeline: { is_running: false, status: 'idle' },
+        queue: { active_jobs: 0, ready: 1 },
+      }),
+    );
+    api.getTracker.mockReturnValue(of({ records: [], total: 12, version: 't1' }));
+
+    state.init();
+    state.loadTracker();
+    const overviewFixture = TestBed.createComponent(OverviewComponent);
+    overviewFixture.detectChanges();
+    expect(overviewFixture.nativeElement.textContent).toContain('12 tracked total');
+
+    // Never double-count when tracker matches backend deduplicated stats.
+    state.fetchStats().subscribe();
+    const metricsFixture = TestBed.createComponent(MetricsComponent);
+    metricsFixture.detectChanges();
+    expect(metricsFixture.componentInstance.rangeStats().total).toBe(12);
+    expect(metricsFixture.componentInstance.rangeStats().applied).toBe(6);
+    expect(
+      metricsFixture.componentInstance.platformBreakdown().find((p) => p.name === 'generic')?.count,
+    ).toBe(2);
+  });
+
+  it('reconciles Queue Selected across status and time-range filters so count and payload match visible rows', () => {
+    const state = TestBed.inject(DashboardStateService);
+    const nowIso = new Date().toISOString();
+    const oldIso = new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString();
+    api.getTracker.mockReturnValue(
+      of({
+        records: [
+          {
+            id: 'recent_1',
+            timestamp: nowIso,
+            company: 'RecentCo',
+            title: 'Engineer',
+            job_url: 'https://example.test/recent',
+            platform: 'greenhouse',
+            status: 'failed',
+            submission_type: 'manual',
+            folder_name: 'recent_1',
+          },
+          {
+            id: 'old_1',
+            timestamp: oldIso,
+            company: 'OldCo',
+            title: 'Engineer',
+            job_url: 'https://example.test/old',
+            platform: 'greenhouse',
+            status: 'failed',
+            submission_type: 'manual',
+            folder_name: 'old_1',
+          },
+        ],
+        total: 2,
+        version: 't1',
+      }),
+    );
+
+    const fixture = TestBed.createComponent(MetricsComponent);
+    const comp = fixture.componentInstance;
+    fixture.detectChanges();
+
+    comp.toggleSelectAll();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Queue Selected (2)');
+
+    // Switching to 24h leaves only recent_1 visible: button count and payload must match visible rows.
+    const rangeBtn24h = Array.from(
+      fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>,
+    ).find((b) => b.textContent?.trim() === '24h');
+    rangeBtn24h!.click();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Queue Selected (1)');
+
+    const queueSelectedBtn = Array.from(
+      fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>,
+    ).find((b) => b.textContent?.includes('Queue Selected'));
+    queueSelectedBtn!.click();
+    expect(api.batchRequeue).toHaveBeenCalledWith({
+      items: [expect.objectContaining({ job_url: 'https://example.test/recent' })],
+    });
+
+    // Selecting again and switching status filter must clear selections so Queue Selected hides.
+    comp.toggleSelectAll();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Queue Selected (1)');
+
+    api.getTracker.mockReturnValue(of({ records: [], total: 0, version: 't2' }));
+    const filterSelect = fixture.nativeElement.querySelector(
+      'select[aria-label="Filter tracker by status"]',
+    ) as HTMLSelectElement;
+    filterSelect.value = 'applied';
+    filterSelect.dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).not.toContain('Queue Selected');
+  });
+
+  it('ignores late cover-letter saves for closed or switched modals and preserves mid-save edits', () => {
+    const state = TestBed.inject(DashboardStateService);
+    const save1$ = new Subject<{ status: string; message: string }>();
+    api.updateCoverLetter.mockReturnValueOnce(save1$.asObservable());
+
+    // Case 1: edits typed while save is in flight must not be marked as saved.
+    state.openReviewModal('app_1');
+    state.coverLetterDraft.set('Saved draft v1');
+    state.saveCoverLetter();
+    state.coverLetterDraft.set('Unsaved draft v2');
+    save1$.next({ status: 'success', message: 'Saved' });
+    save1$.complete();
+    expect(state.selectedApp()?.cover_letter).toBe('Saved draft v1');
+    expect(state.coverLetterDraft()).toBe('Unsaved draft v2');
+
+    // Case 2: closing modal while save is in flight must not reopen app_1.
+    const save2$ = new Subject<{ status: string; message: string }>();
+    api.updateCoverLetter.mockReturnValueOnce(save2$.asObservable());
+    state.saveCoverLetter();
+    state.closeReviewModal();
+    save2$.next({ status: 'success', message: 'Saved' });
+    save2$.complete();
+    expect(state.selectedApp()).toBeNull();
+
+    // Case 3: switching to app_2 while app_1 save is in flight must not clobber app_2.
+    const save3$ = new Subject<{ status: string; message: string }>();
+    api.updateCoverLetter.mockReturnValueOnce(save3$.asObservable());
+    state.openReviewModal('app_1');
+    state.coverLetterDraft.set('App 1 draft');
+    state.saveCoverLetter();
+    api.getApplication.mockReturnValueOnce(
+      of({
+        id: 'app_2',
+        company: 'Beta',
+        title: 'SRE',
+        job_url: 'https://example.test/beta',
+        cv_filename: 'CV_Beta.pdf',
+        cv_pdf_url: '/files/applications/app_2/CV_Beta.pdf',
+        cover_letter: 'App 2 letter',
+        tailored_resume: {},
+        bookmarklet: '',
+        proof_screenshot_url: '',
+        fail_screenshot_url: '',
+      }),
+    );
+    state.openReviewModal('app_2');
+    save3$.next({ status: 'success', message: 'Saved' });
+    save3$.complete();
+    expect(state.selectedApp()?.id).toBe('app_2');
+    expect(state.selectedApp()?.cover_letter).toBe('App 2 letter');
+    expect(state.coverLetterDraft()).toBe('App 2 letter');
+  });
+
+  it('reloads application detail on CV regeneration without clearing PDF link or unsaved cover letter', () => {
+    const state = TestBed.inject(DashboardStateService);
+    state.openReviewModal('app_1');
+    state.coverLetterDraft.set('My unsaved edits');
+
+    // Simulate backend returning pdf_path only or regenerated metadata, then fresh detail reload.
+    api.regenerateCv.mockReturnValueOnce(
+      of({
+        status: 'regenerated',
+        pdf_path: '/tmp/output/applications/app_1/CV_Acme.pdf',
+      } as unknown as {
+        status: string;
+        cv_filename: string;
+        cv_pdf_url: string;
+        cover_letter: string;
+        message: string;
+      }),
+    );
+    api.getApplication.mockReturnValueOnce(
+      of({
+        id: 'app_1',
+        company: 'Acme',
+        title: 'Staff Rust Engineer',
+        job_url: 'https://boards.greenhouse.io/acme/jobs/1',
+        cv_filename: 'CV_Acme_Regenerated.pdf',
+        cv_pdf_url: '/files/applications/app_1/CV_Acme_Regenerated.pdf',
+        cover_letter: 'Server cover letter',
+        tailored_resume: {},
+        bookmarklet: 'javascript:void(0)',
+        proof_screenshot_url: '',
+        fail_screenshot_url: '',
+      }),
+    );
+
+    state.regenerateCv('app_1');
+    expect(state.selectedApp()?.cv_filename).toBe('CV_Acme_Regenerated.pdf');
+    expect(state.selectedApp()?.cv_pdf_url).toBe(
+      '/files/applications/app_1/CV_Acme_Regenerated.pdf',
+    );
+    expect(state.coverLetterDraft()).toBe('My unsaved edits');
+  });
+
+  it('focuses main content on skip link click without navigating away from the active route', async () => {
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl('/metrics');
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const skipLink = fixture.nativeElement.querySelector(
+      'a[href="#main-content"]',
+    ) as HTMLAnchorElement;
+    const mainEl = fixture.nativeElement.querySelector('#main-content') as HTMLElement;
+    expect(skipLink).toBeTruthy();
+    expect(mainEl).toBeTruthy();
+
+    const focusSpy = vi.spyOn(mainEl, 'focus');
+    const clickEvent = new MouseEvent('click', { bubbles: true, cancelable: true });
+    skipLink.dispatchEvent(clickEvent);
+    fixture.detectChanges();
+
+    expect(clickEvent.defaultPrevented).toBe(true);
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(router.url).toBe('/metrics');
+    expect(mainEl.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('shows Public fields preview wording and explicit approved-answer scope labels', () => {
+    const profileFixture = TestBed.createComponent(ProfileComponent);
+    profileFixture.detectChanges();
+    const profileText = profileFixture.nativeElement.textContent as string;
+    expect(profileText).toContain('Public fields preview');
+    expect(profileText).not.toContain('Zero-PII Allowlist Verified');
+    expect(profileText).toContain('email, phone');
+
+    const state = TestBed.inject(DashboardStateService);
+    const appFixture = TestBed.createComponent(App);
+    state.openResolveModal('job_1', 'work_auth');
+    appFixture.detectChanges();
+    const scopeSelect = appFixture.nativeElement.querySelector(
+      '#resolve-scope',
+    ) as HTMLSelectElement;
+    expect(scopeSelect).toBeTruthy();
+    const options = Array.from(scopeSelect.options).map((o) => o.textContent?.trim() || '');
+    expect(options.some((t) => t.startsWith('global'))).toBe(true);
+    expect(options.some((t) => t.startsWith('employer'))).toBe(true);
+    expect(options.some((t) => t.startsWith('job'))).toBe(true);
+  });
+
+  it('ignores older failed status edit after a newer status edit supersedes it', () => {
+    const state = TestBed.inject(DashboardStateService);
+    const req1$ = new Subject<{ status: string; updated: boolean; message: string }>();
+    const req2$ = new Subject<{ status: string; updated: boolean; message: string }>();
+    api.updateTrackerStatus
+      .mockReturnValueOnce(req1$.asObservable())
+      .mockReturnValueOnce(req2$.asObservable());
+    api.getTracker.mockReturnValueOnce(
+      of({
+        records: [
+          {
+            id: 'app_1',
+            timestamp: new Date().toISOString(),
+            company: 'Acme',
+            title: 'SRE',
+            job_url: 'https://example.test/race-1',
+            platform: 'greenhouse',
+            status: 'failed',
+            submission_type: 'manual',
+            folder_name: 'app_1',
+          },
+        ],
+        total: 1,
+        version: 't1',
+      }),
+    );
+
+    const fixture = TestBed.createComponent(MetricsComponent);
+    fixture.detectChanges();
+
+    const selectEl = fixture.nativeElement.querySelector('tbody select') as HTMLSelectElement;
+    // Rapidly change failed -> applied (req1), then applied -> interviewing (req2).
+    selectEl.value = 'applied';
+    selectEl.dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+
+    selectEl.value = 'interviewing';
+    selectEl.dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+
+    // Second POST waits until the first settles; a failed first POST must not roll back.
+    expect(api.updateTrackerStatus).toHaveBeenCalledTimes(1);
+    expect(api.updateTrackerStatus).toHaveBeenLastCalledWith(
+      'https://example.test/race-1',
+      'applied',
+      '',
+      'app_1',
+    );
+    api.getTracker.mockReturnValue(
+      of({
+        records: [
+          {
+            id: 'app_1',
+            timestamp: new Date().toISOString(),
+            company: 'Acme',
+            title: 'SRE',
+            job_url: 'https://example.test/race-1',
+            platform: 'greenhouse',
+            status: 'interviewing',
+            submission_type: 'manual',
+            folder_name: 'app_1',
+          },
+        ],
+        total: 1,
+        version: 't2',
+      }),
+    );
+    req1$.error(new HttpErrorResponse({ status: 500, error: { detail: 'first failure' } }));
+    fixture.detectChanges();
+    expect(state.trackerRecords()[0].status).toBe('interviewing');
+    expect(api.updateTrackerStatus).toHaveBeenCalledTimes(2);
+    expect(api.updateTrackerStatus).toHaveBeenLastCalledWith(
+      'https://example.test/race-1',
+      'interviewing',
+      '',
+      'app_1',
+    );
+
+    req2$.next({ status: 'success', updated: true, message: 'Updated' });
+    req2$.complete();
+    fixture.detectChanges();
+
+    expect(state.trackerRecords()[0].status).toBe('interviewing');
+    expect(selectEl.value).toBe('interviewing');
+  });
+
+  it('prevents selecting or queueing stale rows while a tracker filter reload is in flight', () => {
+    const state = TestBed.inject(DashboardStateService);
+    const failedRow = {
+      id: 'f1',
+      timestamp: new Date().toISOString(),
+      company: 'FailCo',
+      title: 'Engineer',
+      job_url: 'https://example.test/failed-1',
+      platform: 'greenhouse',
+      status: 'failed',
+      submission_type: 'manual',
+      folder_name: 'f1',
+    };
+    const appliedRow = {
+      ...failedRow,
+      id: 'a1',
+      company: 'AppCo',
+      job_url: 'https://example.test/applied-1',
+      status: 'applied',
+    };
+    api.getTracker.mockReturnValueOnce(of({ records: [failedRow], total: 1, version: 't1' }));
+
+    const fixture = TestBed.createComponent(MetricsComponent);
+    const comp = fixture.componentInstance;
+    fixture.detectChanges();
+
+    // Switch filter to applied while keeping the request pending.
+    const pendingApplied$ = new Subject<{
+      records: Array<typeof appliedRow>;
+      total: number;
+      version: string;
+    }>();
+    api.getTracker.mockReturnValueOnce(pendingApplied$.asObservable());
+    state.setTrackerFilter('applied');
+    fixture.detectChanges();
+
+    const rowCheckbox = fixture.nativeElement.querySelector(
+      'tbody input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(rowCheckbox.disabled).toBe(true);
+
+    comp.toggleRowSelection(failedRow.job_url);
+    comp.toggleSelectAll();
+    state.sendSelectedTrackerToQueue([failedRow]);
+    expect(api.batchRequeue).not.toHaveBeenCalled();
+
+    // Once the applied response arrives, selection works on the loaded rows.
+    pendingApplied$.next({ records: [appliedRow], total: 1, version: 't2' });
+    pendingApplied$.complete();
+    fixture.detectChanges();
+
+    const nextCheckbox = fixture.nativeElement.querySelector(
+      'tbody input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(nextCheckbox.disabled).toBe(false);
+    comp.toggleRowSelection(appliedRow.job_url);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Queue Selected (1)');
+  });
+
+  it('includes folder-only rows in Overview Applied card and ignores stale trackerUnfilteredTotal', () => {
+    const state = TestBed.inject(DashboardStateService);
+    api.getStats.mockReturnValue(
+      of({
+        pending: 1,
+        applied_folders: 6,
+        tracker: {
+          total_records: 12,
+          applied: 6,
+          auto_filled: 0,
+          skipped: 1,
+          failed: 1,
+          platforms: { linkedin: 6, greenhouse: 4, Generic: 2 } as Record<string, number>,
+        },
+        db: {
+          total_records: 10,
+          applied: 4,
+          auto_filled: 0,
+          pending: 4,
+          failed: 1,
+          skipped: 1,
+          platforms: { linkedin: 6, greenhouse: 4 } as Record<string, number>,
+        },
+        pipeline: { is_running: false, status: 'idle' },
+        queue: { active_jobs: 0, ready: 1 },
+      }),
+    );
+    api.getTracker.mockReturnValue(of({ records: [], total: 15, version: 't1' }));
+
+    state.init();
+    state.loadTracker();
+    // Stale tracker total (15) must NOT inflate stats.tracker (12) into 9 applied / 5 generic.
+    const overviewFixture = TestBed.createComponent(OverviewComponent);
+    overviewFixture.detectChanges();
+    const overviewText = overviewFixture.nativeElement.textContent as string;
+    expect(overviewText).toContain('12 tracked total');
+    expect(overviewText).toMatch(/Applied\s*6\s*12 tracked total/);
+
+    const metricsFixture = TestBed.createComponent(MetricsComponent);
+    metricsFixture.detectChanges();
+    expect(metricsFixture.componentInstance.rangeStats().total).toBe(12);
+    expect(metricsFixture.componentInstance.rangeStats().applied).toBe(6);
+    expect(
+      metricsFixture.componentInstance.platformBreakdown().find((p) => p.name === 'generic')?.count,
+    ).toBe(2);
+  });
+
+  it('updates clean cover-letter on CV regen and ignores delayed regen detail after modal reopen', () => {
+    const state = TestBed.inject(DashboardStateService);
+    // Case A: clean editor must update to the regenerated cover letter.
+    state.openReviewModal('app_1');
+    expect(state.coverLetterDraft()).toBe('Private cover letter text');
+
+    api.regenerateCv.mockReturnValueOnce(
+      of({
+        status: 'regenerated',
+        cv_filename: 'CV_2.pdf',
+        cv_pdf_url: '/files/applications/app_1/CV_2.pdf',
+        cover_letter: 'Regenerated letter',
+        message: 'Tailored CV regenerated.',
+      }),
+    );
+    api.getApplication.mockReturnValueOnce(
+      of({
+        id: 'app_1',
+        company: 'Acme',
+        title: 'Staff Rust Engineer',
+        job_url: 'https://boards.greenhouse.io/acme/jobs/1',
+        cv_filename: 'CV_2.pdf',
+        cv_pdf_url: '/files/applications/app_1/CV_2.pdf',
+        cover_letter: 'Regenerated letter',
+        tailored_resume: {},
+        bookmarklet: 'javascript:void(0)',
+        proof_screenshot_url: '',
+        fail_screenshot_url: '',
+      }),
+    );
+    state.regenerateCv('app_1');
+    expect(state.coverLetterDraft()).toBe('Regenerated letter');
+
+    // Case B: delayed detail response from an earlier modal open must be ignored after reopen.
+    const delayedDetail$ = new Subject<{
+      id: string;
+      company: string;
+      title: string;
+      job_url: string;
+      cv_filename: string;
+      cv_pdf_url: string;
+      cover_letter: string;
+      tailored_resume: Record<string, unknown>;
+      bookmarklet: string;
+      proof_screenshot_url: string;
+      fail_screenshot_url: string;
+    }>();
+    api.regenerateCv.mockReturnValueOnce(
+      of({
+        status: 'regenerated',
+        cv_filename: 'CV_3.pdf',
+        cv_pdf_url: '/files/applications/app_1/CV_3.pdf',
+        cover_letter: '',
+        message: 'Tailored CV regenerated.',
+      }),
+    );
+    api.getApplication.mockReturnValueOnce(delayedDetail$.asObservable());
+    state.regenerateCv('app_1');
+
+    // Close and reopen the SAME application, then type a new edit.
+    state.closeReviewModal();
+    api.getApplication.mockReturnValueOnce(
+      of({
+        id: 'app_1',
+        company: 'Acme',
+        title: 'Staff Rust Engineer',
+        job_url: 'https://boards.greenhouse.io/acme/jobs/1',
+        cv_filename: 'CV_3.pdf',
+        cv_pdf_url: '/files/applications/app_1/CV_3.pdf',
+        cover_letter: 'Fresh reopened letter',
+        tailored_resume: {},
+        bookmarklet: 'javascript:void(0)',
+        proof_screenshot_url: '',
+        fail_screenshot_url: '',
+      }),
+    );
+    state.openReviewModal('app_1');
+    state.coverLetterDraft.set('Fresh reopened letter');
+
+    // Delayed detail from the previous modal session arrives and must be ignored.
+    delayedDetail$.next({
+      id: 'app_1',
+      company: 'Acme',
+      title: 'Staff Rust Engineer',
+      job_url: 'https://boards.greenhouse.io/acme/jobs/1',
+      cv_filename: 'CV_STALE.pdf',
+      cv_pdf_url: '/files/applications/app_1/CV_STALE.pdf',
+      cover_letter: 'Stale regen letter',
+      tailored_resume: {},
+      bookmarklet: 'javascript:void(0)',
+      proof_screenshot_url: '',
+      fail_screenshot_url: '',
+    });
+    delayedDetail$.complete();
+
+    expect(state.selectedApp()?.cv_filename).toBe('CV_3.pdf');
+    expect(state.selectedApp()?.cover_letter).toBe('Fresh reopened letter');
+    expect(state.coverLetterDraft()).toBe('Fresh reopened letter');
+  });
+
+  it('guards Queue Selected, Queue All, and Load More while a tracker filter reload is in flight', () => {
+    const state = TestBed.inject(DashboardStateService);
+    const makeRow = (id: string, status: string) => ({
+      id,
+      timestamp: new Date().toISOString(),
+      company: 'Acme',
+      title: 'Engineer',
+      job_url: `https://example.test/${id}`,
+      platform: 'greenhouse',
+      status,
+      submission_type: 'manual',
+      folder_name: id,
+    });
+    const staleRow = makeRow('r1', 'failed');
+    const freshRow = makeRow('r2', 'applied');
+    api.getTracker.mockReturnValueOnce(of({ records: [staleRow], total: 5, version: 't1' }));
+
+    const fixture = TestBed.createComponent(MetricsComponent);
+    fixture.detectChanges();
+    expect(state.canLoadMoreTracker()).toBe(true);
+
+    // Switch All -> failed -> All while both requests stay in flight.
+    type TrackerPage = { records: Array<typeof staleRow>; total: number; version: string };
+    const reqFailed$ = new Subject<TrackerPage>();
+    const reqAll2$ = new Subject<TrackerPage>();
+    api.getTracker.mockReturnValueOnce(reqFailed$.asObservable());
+    state.setTrackerFilter('failed');
+    api.getTracker.mockReturnValueOnce(reqAll2$.asObservable());
+    state.setTrackerFilter('');
+    fixture.detectChanges();
+
+    const trackerCallsBefore = api.getTracker.mock.calls.length;
+    expect(state.isLoadingTracker()).toBe(true);
+    expect(state.isTrackerFilterTransitioning()).toBe(true);
+    expect(state.canLoadMoreTracker()).toBe(false);
+
+    state.selectedTrackerUrls.set(new Set([staleRow.job_url]));
+    state.sendSelectedTrackerToQueue([staleRow]);
+    state.sendAllTrackerToQueue([staleRow], 'All time');
+    state.loadMoreTracker();
+    expect(api.batchRequeue).not.toHaveBeenCalled();
+    expect(api.getTracker.mock.calls.length).toBe(trackerCallsBefore);
+
+    // Resolving the superseded failed response must keep the guards active.
+    reqFailed$.next({ records: [staleRow], total: 1, version: 't2' });
+    reqFailed$.complete();
+    expect(state.isLoadingTracker()).toBe(true);
+    expect(state.canLoadMoreTracker()).toBe(false);
+
+    // Resolving the latest response re-enables pagination.
+    reqAll2$.next({ records: [freshRow], total: 5, version: 't3' });
+    reqAll2$.complete();
+    fixture.detectChanges();
+    expect(state.isLoadingTracker()).toBe(false);
+    expect(state.canLoadMoreTracker()).toBe(true);
+  });
+
+  it('serializes and coalesces rapid status edits per row and reloads persisted status on failure', () => {
+    const state = TestBed.inject(DashboardStateService);
+    type StatusRes = { status: string; updated: boolean; message: string };
+    const req1$ = new Subject<StatusRes>();
+    const req2$ = new Subject<StatusRes>();
+    const req3$ = new Subject<StatusRes>();
+    api.updateTrackerStatus
+      .mockReturnValueOnce(req1$.asObservable())
+      .mockReturnValueOnce(req2$.asObservable())
+      .mockReturnValueOnce(req3$.asObservable());
+    const url = 'https://example.test/rollback-1';
+    const baseRow = {
+      id: 'rb1',
+      timestamp: new Date().toISOString(),
+      company: 'Acme',
+      title: 'SRE',
+      job_url: url,
+      platform: 'greenhouse',
+      status: 'failed',
+      submission_type: 'manual',
+      folder_name: 'rb1',
+    };
+    state.trackerRecords.set([baseRow]);
+
+    // Rapid edits while req1 is in flight coalesce to the latest target.
+    state.updateTrackerStatus(url, 'applied');
+    state.updateTrackerStatus(url, 'skipped');
+    let restored2: string | undefined;
+    state.updateTrackerStatus(url, 'interviewing', { onError: (val) => (restored2 = val) });
+    expect(api.updateTrackerStatus).toHaveBeenCalledTimes(1);
+    expect(api.updateTrackerStatus).toHaveBeenNthCalledWith(1, url, 'applied', '', 'rb1');
+
+    // Only after req1 succeeds is the coalesced interviewing POST sent.
+    req1$.next({ status: 'success', updated: true, message: 'Updated' });
+    req1$.complete();
+    expect(api.updateTrackerStatus).toHaveBeenCalledTimes(2);
+    expect(api.updateTrackerStatus).toHaveBeenNthCalledWith(2, url, 'interviewing', '', 'rb1');
+
+    // If req2 fails, restore confirmed 'applied' and reload the persisted server status.
+    api.getTracker.mockClear();
+    api.getTracker.mockReturnValueOnce(
+      of({
+        records: [{ ...baseRow, status: 'rejected' }],
+        total: 1,
+        version: 't2',
+      }),
+    );
+    req2$.error(new HttpErrorResponse({ status: 500, error: { detail: 'boom' } }));
+    expect(restored2).toBe('applied');
+    expect(api.getTracker).toHaveBeenCalledTimes(1);
+    expect(state.trackerRecords()[0].status).toBe('rejected');
+
+    // A subsequent edit is not blocked and uses the reloaded baseline on failure.
+    api.getTracker.mockReturnValueOnce(
+      of({
+        records: [{ ...baseRow, status: 'rejected' }],
+        total: 1,
+        version: 't3',
+      }),
+    );
+    let restored3: string | undefined;
+    state.updateTrackerStatus(url, 'offered', { onError: (val) => (restored3 = val) });
+    expect(api.updateTrackerStatus).toHaveBeenCalledTimes(3);
+    req3$.error(new HttpErrorResponse({ status: 500, error: { detail: 'boom again' } }));
+    expect(restored3).toBe('rejected');
+    expect(state.trackerRecords()[0].status).toBe('rejected');
+  });
+
+  it('invalidates pending CV regen detail load when cover-letter save succeeds', () => {
+    const state = TestBed.inject(DashboardStateService);
+    state.openReviewModal('app_1');
+
+    type Detail = {
+      id: string;
+      company: string;
+      title: string;
+      job_url: string;
+      cv_filename: string;
+      cv_pdf_url: string;
+      cover_letter: string;
+      tailored_resume: Record<string, unknown>;
+      bookmarklet: string;
+      proof_screenshot_url: string;
+      fail_screenshot_url: string;
+    };
+    const delayedDetail$ = new Subject<Detail>();
+    api.regenerateCv.mockReturnValueOnce(
+      of({
+        status: 'regenerated',
+        cv_filename: 'CV_2.pdf',
+        cv_pdf_url: '/files/applications/app_1/CV_2.pdf',
+        cover_letter: '',
+        message: 'Tailored CV regenerated.',
+      }),
+    );
+    api.getApplication.mockReturnValueOnce(delayedDetail$.asObservable());
+    state.regenerateCv('app_1');
+
+    state.coverLetterDraft.set('Freshly saved letter');
+    state.saveCoverLetter();
+    expect(state.selectedApp()?.cover_letter).toBe('Freshly saved letter');
+
+    delayedDetail$.next({
+      id: 'app_1',
+      company: 'Acme',
+      title: 'Staff Rust Engineer',
+      job_url: 'https://boards.greenhouse.io/acme/jobs/1',
+      cv_filename: 'CV_2.pdf',
+      cv_pdf_url: '/files/applications/app_1/CV_2.pdf',
+      cover_letter: 'Stale regen letter',
+      tailored_resume: {},
+      bookmarklet: 'javascript:void(0)',
+      proof_screenshot_url: '',
+      fail_screenshot_url: '',
+    });
+    delayedDetail$.complete();
+
+    expect(state.selectedApp()?.cover_letter).toBe('Freshly saved letter');
+    expect(state.coverLetterDraft()).toBe('Freshly saved letter');
+  });
+
+  it('preserves freshly saved cover letter when a delayed CV regen POST resolves', () => {
+    const state = TestBed.inject(DashboardStateService);
+    state.openReviewModal('app_1');
+
+    const regenPost$ = new Subject<{
+      status: string;
+      cv_filename: string;
+      cv_pdf_url: string;
+      cover_letter: string;
+      message: string;
+    }>();
+    const delayedDetail$ = new Subject<{
+      id: string;
+      company: string;
+      title: string;
+      job_url: string;
+      cv_filename: string;
+      cv_pdf_url: string;
+      cover_letter: string;
+      tailored_resume: Record<string, unknown>;
+      bookmarklet: string;
+      proof_screenshot_url: string;
+      fail_screenshot_url: string;
+    }>();
+    api.regenerateCv.mockReturnValueOnce(regenPost$.asObservable());
+    state.regenerateCv('app_1');
+
+    // Save succeeds while the regeneration POST is still in flight.
+    state.coverLetterDraft.set('Saved during regen');
+    state.saveCoverLetter();
+    expect(state.selectedApp()?.cover_letter).toBe('Saved during regen');
+
+    // Delayed POST resolves while the follow-up detail GET remains pending.
+    api.getApplication.mockReturnValueOnce(delayedDetail$.asObservable());
+    regenPost$.next({
+      status: 'regenerated',
+      cv_filename: 'CV_2.pdf',
+      cv_pdf_url: '/files/applications/app_1/CV_2.pdf',
+      cover_letter: 'Stale regen letter',
+      message: 'Tailored CV regenerated.',
+    });
+    regenPost$.complete();
+
+    expect(state.selectedApp()?.cv_filename).toBe('CV_2.pdf');
+    expect(state.selectedApp()?.cover_letter).toBe('Saved during regen');
+    expect(state.coverLetterDraft()).toBe('Saved during regen');
+
+    // Follow-up detail GET must also keep the saved baseline and draft.
+    delayedDetail$.next({
+      id: 'app_1',
+      company: 'Acme',
+      title: 'Staff Rust Engineer',
+      job_url: 'https://boards.greenhouse.io/acme/jobs/1',
+      cv_filename: 'CV_2.pdf',
+      cv_pdf_url: '/files/applications/app_1/CV_2.pdf',
+      cover_letter: 'Stale regen letter',
+      tailored_resume: {},
+      bookmarklet: 'javascript:void(0)',
+      proof_screenshot_url: '',
+      fail_screenshot_url: '',
+    });
+    delayedDetail$.complete();
+
+    expect(state.selectedApp()?.cv_filename).toBe('CV_2.pdf');
+    expect(state.selectedApp()?.cover_letter).toBe('Saved during regen');
+    expect(state.coverLetterDraft()).toBe('Saved during regen');
+    expect(api.regenerateCv).toHaveBeenLastCalledWith('app_1', 'Private cover letter text');
+  });
+
+  it('keys status edits, refresh preservation, and rollback by tracker record ID across URL variants', () => {
+    const state = TestBed.inject(DashboardStateService);
+    type StatusRes = { status: string; updated: boolean; message: string };
+    const reqA$ = new Subject<StatusRes>();
+    const reqB$ = new Subject<StatusRes>();
+    api.updateTrackerStatus
+      .mockReturnValueOnce(reqA$.asObservable())
+      .mockReturnValueOnce(reqB$.asObservable());
+    const rowA = {
+      id: 'id_a',
+      timestamp: new Date().toISOString(),
+      company: 'Acme',
+      title: 'SRE',
+      job_url: 'https://example.test/job?ref=a',
+      platform: 'greenhouse',
+      status: 'pending',
+      submission_type: 'manual',
+      folder_name: '',
+    };
+    const rowB = {
+      ...rowA,
+      id: 'id_b',
+      job_url: 'https://example.test/job?ref=b',
+    };
+    const rowDup = {
+      ...rowA,
+      id: 'id_dup',
+    };
+    state.trackerRecords.set([rowA, rowB, rowDup]);
+
+    state.updateTrackerStatus(rowA.job_url, 'applied', { appId: 'id_a' });
+    state.updateTrackerStatus(rowB.job_url, 'interviewing', { appId: 'id_b' });
+    expect(api.updateTrackerStatus).toHaveBeenNthCalledWith(1, rowA.job_url, 'applied', '', 'id_a');
+    expect(api.updateTrackerStatus).toHaveBeenNthCalledWith(
+      2,
+      rowB.job_url,
+      'interviewing',
+      '',
+      'id_b',
+    );
+    expect(state.trackerRecords().map((r) => r.status)).toEqual([
+      'applied',
+      'interviewing',
+      'pending',
+    ]);
+
+    // When A completes and reloads stale B from server, B keeps its in-flight optimistic status.
+    api.getTracker.mockReturnValueOnce(
+      of({ records: [{ ...rowA, status: 'applied' }, rowB, rowDup], total: 3, version: 'v2' }),
+    );
+    reqA$.next({ status: 'success', updated: true, message: 'Updated' });
+    reqA$.complete();
+    expect(state.trackerRecords().map((r) => r.status)).toEqual([
+      'applied',
+      'interviewing',
+      'pending',
+    ]);
+
+    // When B fails, only B rolls back.
+    api.getTracker.mockReturnValueOnce(
+      of({ records: [{ ...rowA, status: 'applied' }, rowB, rowDup], total: 3, version: 'v3' }),
+    );
+    reqB$.error(new HttpErrorResponse({ status: 500, error: { detail: 'fail' } }));
+    expect(state.trackerRecords().map((r) => r.status)).toEqual(['applied', 'pending', 'pending']);
+  });
+
+  it('preserves exact opaque tracker IDs with surrounding whitespace', () => {
+    const state = TestBed.inject(DashboardStateService);
+    type StatusRes = { status: string; updated: boolean; message: string };
+    const req$ = new Subject<StatusRes>();
+    api.updateTrackerStatus.mockReturnValueOnce(req$.asObservable());
+    const rowPlain = {
+      id: 'one',
+      timestamp: new Date().toISOString(),
+      company: 'Acme',
+      title: 'SRE',
+      job_url: 'https://example.test/u/1',
+      platform: 'greenhouse',
+      status: 'pending',
+      submission_type: 'manual',
+      folder_name: '',
+    };
+    const rowPadded = {
+      ...rowPlain,
+      id: 'one ',
+      job_url: 'https://example.test/u/2',
+    };
+    state.trackerRecords.set([rowPlain, rowPadded]);
+
+    state.updateTrackerStatus(rowPadded.job_url, 'applied', { appId: 'one ' });
+    expect(api.updateTrackerStatus).toHaveBeenCalledWith(rowPadded.job_url, 'applied', '', 'one ');
+    expect(state.trackerRecords().map((r) => [r.id, r.status])).toEqual([
+      ['one', 'pending'],
+      ['one ', 'applied'],
+    ]);
+
+    api.getTracker.mockReturnValueOnce(
+      of({ records: [rowPlain, rowPadded], total: 2, version: 'v2' }),
+    );
+    req$.error(new HttpErrorResponse({ status: 500, error: { detail: 'fail' } }));
+    expect(state.trackerRecords().map((r) => [r.id, r.status])).toEqual([
+      ['one', 'pending'],
+      ['one ', 'pending'],
+    ]);
+  });
+
+  it('opens dashboard diagnostics by app ID without falling back to raw folder names', () => {
+    const baseItem = {
+      company: 'Acme',
+      title: 'Engineer',
+      cv_filename: 'CV.pdf',
+      has_cover_letter: false,
+      cover_letter_preview: '',
+      pdf_url: '',
+      created_at: '2026-01-01T10:00:00Z',
+      platform: 'greenhouse',
+      status: 'pending',
+      job_id: 'j1',
+      job_state: 'ready',
+    };
+    api.getApplications.mockReturnValueOnce(
+      of({
+        items: [
+          {
+            ...baseItem,
+            id: 'app_owned',
+            job_url: 'https://example.test/1',
+            folder_name: 'Shared',
+          },
+          { ...baseItem, id: 'Shared', job_url: 'https://example.test/2', folder_name: '' },
+        ],
+        total: 2,
+        version: 'v1',
+        counts: {
+          all: 2,
+          queued: 2,
+          action_required: 0,
+          pending: 2,
+          applied: 0,
+          skipped: 0,
+          failed: 0,
+        },
+      }),
+    );
+    const state = TestBed.inject(DashboardStateService);
+    state.loadApplications();
+    const overview = TestBed.createComponent(OverviewComponent);
+    overview.detectChanges();
+    const overviewBtns = Array.from(
+      overview.nativeElement.querySelectorAll(
+        'button[aria-label="Inspect diagnostics"]',
+      ) as NodeListOf<HTMLButtonElement>,
+    );
+    expect(overviewBtns.length).toBe(1);
+    overviewBtns[0].click();
+    expect(api.getDiagnostics).toHaveBeenLastCalledWith('app_owned');
+
+    api.getTracker.mockReturnValueOnce(
+      of({
+        records: [
+          {
+            id: 'app_applied',
+            timestamp: new Date().toISOString(),
+            company: 'Acme',
+            title: 'Engineer',
+            job_url: 'https://example.test/1',
+            platform: 'greenhouse',
+            status: 'applied',
+            submission_type: 'manual',
+            folder_name: 'Shared',
+          },
+          {
+            timestamp: new Date().toISOString(),
+            company: 'FolderCo',
+            title: 'SRE',
+            job_url: 'https://example.test/folder',
+            platform: 'Generic',
+            status: 'applied',
+            submission_type: 'folder_applied',
+            folder_name: 'Shared',
+          },
+        ],
+        total: 2,
+        version: 't1',
+      }),
+    );
+    const metrics = TestBed.createComponent(MetricsComponent);
+    metrics.detectChanges();
+    const metricBtns = Array.from(
+      metrics.nativeElement.querySelectorAll('tbody button') as NodeListOf<HTMLButtonElement>,
+    ).filter((btn) => btn.textContent?.trim() === 'Diagnostics');
+    expect(metricBtns.length).toBe(2);
+    metricBtns[0].click();
+    expect(api.getDiagnostics).toHaveBeenLastCalledWith('app_applied');
+    metricBtns[1].click();
+    expect(api.getDiagnostics).toHaveBeenLastCalledWith('Shared', 'applied');
   });
 });

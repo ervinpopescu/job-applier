@@ -159,4 +159,32 @@ describe('ApiService - HTTP Requests', () => {
     expect(trackerRes?.version).toBe('12:0');
     httpMock.verify();
   });
+
+  it('sends app_id, expected_cover_letter, and separated diagnostics routes', () => {
+    service
+      .updateTrackerStatus('https://example.test/job?ref=a', 'applied', '', 'app_1')
+      .subscribe();
+    const statusReq = httpMock.expectOne((r) => r.url.endsWith('/api/tracker/update-status'));
+    expect(statusReq.request.body).toEqual({
+      job_url: 'https://example.test/job?ref=a',
+      app_id: 'app_1',
+      status: 'applied',
+      notes: '',
+    });
+    statusReq.flush({ status: 'success' });
+
+    service.regenerateCv('app_1', 'Old letter').subscribe();
+    const regenReq = httpMock.expectOne((r) =>
+      r.url.endsWith('/api/applications/app_1/regenerate-cv'),
+    );
+    expect(regenReq.request.body).toEqual({ expected_cover_letter: 'Old letter' });
+    regenReq.flush({ status: 'regenerated' });
+
+    service.getDiagnostics('app_1').subscribe();
+    httpMock.expectOne((r) => r.url.endsWith('/api/applications/app_1/diagnostics')).flush({});
+
+    service.getDiagnostics('Shared', 'applied').subscribe();
+    httpMock.expectOne((r) => r.url.endsWith('/api/folders/applied/Shared/diagnostics')).flush({});
+    httpMock.verify();
+  });
 });

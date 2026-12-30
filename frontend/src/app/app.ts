@@ -72,6 +72,16 @@ export class App implements OnInit, OnDestroy {
     this.mobileNavOpen.set(false);
   }
 
+  skipToMainContent(event: Event): void {
+    event.preventDefault();
+    if (typeof document === 'undefined') return;
+    const main = document.getElementById('main-content');
+    if (main) {
+      main.focus();
+      main.scrollIntoView?.({ block: 'start' });
+    }
+  }
+
   onImportSelected(event: Event): void {
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
