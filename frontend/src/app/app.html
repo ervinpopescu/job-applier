@@ -1,5 +1,6 @@
 <a
   href="#main-content"
+  (click)="skipToMainContent($event)"
   class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-3 focus:py-2 focus:rounded-xl focus:bg-slate-100 focus:text-slate-950 focus:text-xs focus:font-semibold"
 >
   Skip to main content
@@ -216,7 +217,11 @@
     </header>
 
     <!-- Global Banners + Routed View -->
-    <main id="main-content" class="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto space-y-5">
+    <main
+      id="main-content"
+      tabindex="-1"
+      class="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto space-y-5 focus:outline-none"
+    >
       <!-- Expired / Signed-Out Recovery Gate (Eliminates Silent 401 Loops) -->
       <div
         *ngIf="authSession.isSessionBlocked()"

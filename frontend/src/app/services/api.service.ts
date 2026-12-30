@@ -143,20 +143,28 @@ export class ApiService {
     );
   }
 
-  regenerateCv(appId: string): Observable<{
+  regenerateCv(
+    appId: string,
+    expectedCoverLetter?: string,
+  ): Observable<{
     status: string;
-    cv_filename: string;
-    cv_pdf_url: string;
-    cover_letter: string;
-    message: string;
+    pdf_path?: string;
+    cv_filename?: string;
+    cv_pdf_url?: string;
+    cover_letter?: string;
+    message?: string;
   }> {
     return this.http.post<{
       status: string;
-      cv_filename: string;
-      cv_pdf_url: string;
-      cover_letter: string;
-      message: string;
-    }>(this.resolveUrl(`/api/applications/${encodeURIComponent(appId)}/regenerate-cv`), {});
+      pdf_path?: string;
+      cv_filename?: string;
+      cv_pdf_url?: string;
+      cover_letter?: string;
+      message?: string;
+    }>(
+      this.resolveUrl(`/api/applications/${encodeURIComponent(appId)}/regenerate-cv`),
+      expectedCoverLetter !== undefined ? { expected_cover_letter: expectedCoverLetter } : {},
+    );
   }
 
   applyForJob(
@@ -286,9 +294,11 @@ export class ApiService {
     jobUrl: string,
     status: string,
     notes = '',
+    appId?: string,
   ): Observable<Record<string, unknown>> {
     return this.http.post<Record<string, unknown>>(this.resolveUrl('/api/tracker/update-status'), {
       job_url: jobUrl,
+      ...(appId ? { app_id: appId } : {}),
       status,
       notes,
     });
@@ -325,10 +335,14 @@ export class ApiService {
     );
   }
 
-  getDiagnostics(appId: string): Observable<Record<string, unknown>> {
-    return this.http.get<Record<string, unknown>>(
-      this.resolveUrl(`/api/applications/${encodeURIComponent(appId)}/diagnostics`),
-    );
+  getDiagnostics(
+    target: string,
+    folderRoot?: 'applications' | 'applied',
+  ): Observable<Record<string, unknown>> {
+    const path = folderRoot
+      ? `/api/folders/${folderRoot}/${encodeURIComponent(target)}/diagnostics`
+      : `/api/applications/${encodeURIComponent(target)}/diagnostics`;
+    return this.http.get<Record<string, unknown>>(this.resolveUrl(path));
   }
 
   getMainResume(): Observable<MainResumeResponse> {

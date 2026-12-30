@@ -85,10 +85,10 @@ import { DashboardStateService, type AppFilterKey } from '../../services/dashboa
         <div class="rounded-2xl bg-slate-900/90 border border-slate-800/90 p-4">
           <div class="text-[11px] font-medium text-slate-400">Applied</div>
           <div class="mt-1.5 text-2xl font-semibold text-emerald-400 tabular-nums">
-            {{ state.appCounts().applied | number }}
+            {{ state.overviewAppliedCount() | number }}
           </div>
           <div class="mt-1 text-[11px] text-slate-400">
-            {{ state.stats()?.tracker?.total_records ?? 0 | number }} tracked total
+            {{ state.trackerSummary().total | number }} tracked total
           </div>
         </div>
 
@@ -509,8 +509,9 @@ import { DashboardStateService, type AppFilterKey } from '../../services/dashboa
                 <app-icon name="check" className="w-3.5 h-3.5"></app-icon>
               </button>
               <button
+                *ngIf="app.folder_name"
                 type="button"
-                (click)="state.openDiagnostics(app.folder_name || app.id)"
+                (click)="state.openDiagnostics(app.id)"
                 class="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition"
                 title="Inspect diagnostics"
                 aria-label="Inspect diagnostics"

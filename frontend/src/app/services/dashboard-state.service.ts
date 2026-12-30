@@ -79,10 +79,12 @@ export class DashboardStateService {
   trackerUnfilteredTotal = signal<number | null>(null);
   trackerVersion = signal<string | null>(null);
   trackerFilter = signal('');
+  trackerLoadedFilter = signal('');
   trackerSortCol = signal<
     'timestamp' | 'company' | 'title' | 'platform' | 'status' | 'submission_type'
   >('timestamp');
   trackerSortAsc = signal(false);
+  isLoadingTracker = signal(false);
   isLoadingMoreTracker = signal(false);
   selectedTrackerUrls = signal<Set<string>>(new Set());
 
@@ -172,6 +174,18 @@ export class DashboardStateService {
   private appsRequestSeq = 0;
   private trackerRequestSeq = 0;
   private trackerUnfilteredSeq = 0;
+  private reviewModalSeq = 0;
+  private coverLetterSaveSeq = 0;
+  private coverLetterSavedSeq = 0;
+  private cvRegenDetailSeq = 0;
+  private trackerStatusEpoch = 0;
+  private trackerStatusSeq = new Map<string, number>();
+  private trackerConfirmedStatus = new Map<string, string>();
+  private trackerStatusInFlight = new Map<string, string>();
+  private trackerStatusPending = new Map<
+    string,
+    { status: string; seq: number; onError?: (restoredStatus?: string) => void }
+  >();
   private pendingUnfilteredTracker = false;
   private importEpoch = 0;
   private initialized = false;
@@ -185,7 +199,16 @@ export class DashboardStateService {
     () => this.hasMoreApplications() && !this.isLoadingApps() && !this.isLoadingMoreApps(),
   );
   hasMoreTracker = computed(() => this.trackerRecords().length < this.trackerTotal());
-  canLoadMoreTracker = computed(() => this.hasMoreTracker() && !this.isLoadingMoreTracker());
+  isTrackerFilterTransitioning = computed(
+    () => this.trackerFilter() !== this.trackerLoadedFilter() || this.isLoadingTracker(),
+  );
+  canLoadMoreTracker = computed(
+    () =>
+      this.hasMoreTracker() &&
+      !this.isLoadingTracker() &&
+      !this.isLoadingMoreTracker() &&
+      !this.isTrackerFilterTransitioning(),
+  );
   selectedAppCount = computed(() => this.selectedAppIds().size);
   selectedTrackerCount = computed(() => this.selectedTrackerUrls().size);
 
@@ -294,6 +317,35 @@ export class DashboardStateService {
     return records;
   });
 
+  trackerSummary = computed(() => {
+    const tr = this.stats()?.tracker;
+    const platforms: Record<string, number> = {};
+    if (tr?.platforms) {
+      for (const [name, count] of Object.entries(tr.platforms)) {
+        const key = (name || 'generic').toLowerCase();
+        platforms[key] = (platforms[key] || 0) + count;
+      }
+    }
+    if (tr) {
+      // /api/stats.tracker already merges deduplicated folder-only records; never fabricate
+      // synthetic Generic applied rows from a stale cached trackerUnfilteredTotal.
+      return {
+        total: tr.total_records,
+        applied: tr.applied,
+        failed: tr.failed,
+        platforms,
+      };
+    }
+    const unfilteredTotal = this.trackerUnfilteredTotal();
+    const total =
+      unfilteredTotal !== null ? unfilteredTotal : this.trackerFilter() ? 0 : this.trackerTotal();
+    return { total, applied: 0, failed: 0, platforms };
+  });
+
+  overviewAppliedCount = computed(() =>
+    this.stats()?.tracker ? this.trackerSummary().applied : this.appCounts().applied,
+  );
+
   init(): void {
     if (this.initialized) return;
     this.initialized = true;
@@ -371,11 +423,22 @@ export class DashboardStateService {
     this.selectedAppIds.set(new Set());
     this.trackerRequestSeq += 1;
     this.trackerUnfilteredSeq += 1;
+    this.reviewModalSeq += 1;
+    this.coverLetterSaveSeq += 1;
+    this.coverLetterSavedSeq += 1;
+    this.cvRegenDetailSeq += 1;
+    this.trackerStatusEpoch += 1;
+    this.trackerStatusSeq.clear();
+    this.trackerConfirmedStatus.clear();
+    this.trackerStatusInFlight.clear();
+    this.trackerStatusPending.clear();
     this.pendingUnfilteredTracker = false;
     this.trackerRecords.set([]);
     this.trackerTotal.set(0);
     this.trackerUnfilteredTotal.set(null);
     this.trackerVersion.set(null);
+    this.trackerLoadedFilter.set(this.trackerFilter());
+    this.isLoadingTracker.set(false);
     this.selectedTrackerUrls.set(new Set());
     this.pipelineStatus.set(null);
     this.automationStatus.set(null);
@@ -723,6 +786,8 @@ export class DashboardStateService {
     if (append) {
       this.isLoadingMoreTracker.set(true);
     } else {
+      this.isLoadingTracker.set(true);
+      this.isLoadingMoreTracker.set(false);
       this.setResourceStatus('tracker', 'loading');
     }
 
@@ -741,10 +806,20 @@ export class DashboardStateService {
         }
         if (res.version) this.trackerVersion.set(res.version);
         this.trackerTotal.set(res.total);
+        const records = this.applyInFlightTrackerStatuses(res.records);
         if (append) {
-          this.trackerRecords.set([...this.trackerRecords(), ...res.records]);
+          this.trackerRecords.set([...this.trackerRecords(), ...records]);
         } else {
-          this.trackerRecords.set(res.records);
+          this.trackerRecords.set(records);
+          this.trackerLoadedFilter.set(status);
+          const loadedUrls = new Set(res.records.map((r) => r.job_url));
+          this.selectedTrackerUrls.update((prev) => {
+            const next = new Set<string>();
+            for (const url of prev) {
+              if (loadedUrls.has(url)) next.add(url);
+            }
+            return next;
+          });
         }
         this.setResourceStatus('tracker', 'ready');
       }),
@@ -759,6 +834,7 @@ export class DashboardStateService {
           this.pendingUnfilteredTracker = false;
         }
         if (seq === this.trackerRequestSeq) {
+          this.isLoadingTracker.set(false);
           this.isLoadingMoreTracker.set(false);
         }
       }),
@@ -767,6 +843,13 @@ export class DashboardStateService {
 
   loadTracker(): void {
     this.fetchTracker(false).subscribe();
+  }
+
+  setTrackerFilter(status: string): void {
+    if (this.trackerFilter() === status) return;
+    this.trackerFilter.set(status);
+    this.selectedTrackerUrls.set(new Set());
+    this.loadTracker();
   }
 
   loadMoreTracker(): void {
@@ -1125,6 +1208,7 @@ export class DashboardStateService {
     }
     this.api.deleteApplication(appId).subscribe({
       next: () => {
+        this.trackerUnfilteredTotal.set(null);
         this.showToast('Application removed.', 'info');
         this.loadApplications();
         this.fetchStats().subscribe();
@@ -1202,30 +1286,164 @@ export class DashboardStateService {
     this.selectedAppIds.set(new Set());
   }
 
-  updateTrackerStatus(jobUrl: string, status: string): void {
-    this.api.updateTrackerStatus(jobUrl, status).subscribe({
-      next: () => {
-        this.trackerRecords.update((list) =>
-          list.map((r) => (r.job_url === jobUrl ? { ...r, status } : r)),
-        );
-        this.showToast(`Status updated to ${status}.`, 'success');
-      },
-      error: (err) =>
-        this.showToast(classifyHttpError(err).message || 'Failed to update status.', 'error'),
+  private opaqueAppId(appId?: string): string | undefined {
+    return appId && appId.trim().length > 0 ? appId : undefined;
+  }
+
+  private trackerStatusKey(appId?: string, jobUrl = ''): string {
+    const id = this.opaqueAppId(appId);
+    return id !== undefined ? `id:${id}` : `url:${jobUrl}`;
+  }
+
+  private applyInFlightTrackerStatuses(records: TrackerRecord[]): TrackerRecord[] {
+    if (this.trackerStatusInFlight.size === 0 && this.trackerStatusPending.size === 0) {
+      return records;
+    }
+    return records.map((r) => {
+      const key = this.trackerStatusKey(r.id, r.job_url);
+      const active =
+        this.trackerStatusPending.get(key)?.status ?? this.trackerStatusInFlight.get(key);
+      return active !== undefined && active !== r.status ? { ...r, status: active } : r;
     });
   }
 
-  sendSelectedTrackerToQueue(): void {
+  updateTrackerStatus(
+    jobUrl: string,
+    status: string,
+    options?: { appId?: string; onError?: (restoredStatus?: string) => void },
+  ): void {
+    const requestedId = this.opaqueAppId(options?.appId);
+    const existing =
+      requestedId !== undefined
+        ? this.trackerRecords().find((r) => r.id === requestedId)
+        : this.trackerRecords().find((r) => r.job_url === jobUrl);
+    const appId = requestedId ?? this.opaqueAppId(existing?.id);
+    const effectiveUrl = jobUrl || existing?.job_url || '';
+    if ((!effectiveUrl && !appId) || existing?.submission_type === 'folder_applied') {
+      options?.onError?.(existing?.status);
+      return;
+    }
+    const previousStatus = existing?.status;
+    if (previousStatus === status) return;
+    const key = this.trackerStatusKey(appId, effectiveUrl);
+    if (!this.trackerConfirmedStatus.has(key) && previousStatus !== undefined) {
+      this.trackerConfirmedStatus.set(key, previousStatus);
+    }
+    const seq = (this.trackerStatusSeq.get(key) ?? 0) + 1;
+    this.trackerStatusSeq.set(key, seq);
+    this.trackerRecords.update((list) =>
+      list.map((r) =>
+        (appId ? r.id === appId : r.job_url === effectiveUrl) ? { ...r, status } : r,
+      ),
+    );
+    const entry = { status, seq, onError: options?.onError };
+    if (this.trackerStatusInFlight.has(key)) {
+      this.trackerStatusPending.set(key, entry);
+      return;
+    }
+    this.dispatchTrackerStatusUpdate(key, effectiveUrl, appId, entry, previousStatus);
+  }
+
+  private refreshAfterTrackerStatus(): void {
+    this.loadTracker();
+    this.fetchStats().subscribe();
+    this.loadApplications();
+    this.fetchAutomationFunnel().subscribe();
+  }
+
+  private dispatchTrackerStatusUpdate(
+    key: string,
+    jobUrl: string,
+    appId: string | undefined,
+    entry: { status: string; seq: number; onError?: (restoredStatus?: string) => void },
+    fallbackStatus?: string,
+  ): void {
+    const epoch = this.trackerStatusEpoch;
+    this.trackerStatusInFlight.set(key, entry.status);
+    let settled = false;
+    const takePending = () => {
+      this.trackerStatusInFlight.delete(key);
+      const pending = this.trackerStatusPending.get(key);
+      this.trackerStatusPending.delete(key);
+      return pending;
+    };
+    const matchesRow = (r: TrackerRecord) => (appId ? r.id === appId : r.job_url === jobUrl);
+    this.api.updateTrackerStatus(jobUrl, entry.status, '', appId).subscribe({
+      next: () => {
+        if (settled || epoch !== this.trackerStatusEpoch) return;
+        settled = true;
+        const pending = takePending();
+        if (pending && pending.status !== entry.status) {
+          this.trackerConfirmedStatus.set(key, entry.status);
+          this.dispatchTrackerStatusUpdate(key, jobUrl, appId, pending, entry.status);
+          return;
+        }
+        if (!pending && this.trackerStatusSeq.get(key) !== entry.seq) return;
+        this.trackerConfirmedStatus.delete(key);
+        this.showToast(`Status updated to ${entry.status}.`, 'success');
+        this.refreshAfterTrackerStatus();
+      },
+      error: (err) => {
+        if (settled || epoch !== this.trackerStatusEpoch) return;
+        settled = true;
+        const pending = takePending();
+        if (pending) {
+          this.dispatchTrackerStatusUpdate(key, jobUrl, appId, pending, fallbackStatus);
+          return;
+        }
+        if (this.trackerStatusSeq.get(key) !== entry.seq) return;
+        const restored = this.trackerConfirmedStatus.get(key) ?? fallbackStatus;
+        this.trackerConfirmedStatus.delete(key);
+        if (restored !== undefined) {
+          this.trackerRecords.update((list) =>
+            list.map((r) => (matchesRow(r) ? { ...r, status: restored } : r)),
+          );
+        }
+        entry.onError?.(restored);
+        this.showToast(classifyHttpError(err).message || 'Failed to update status.', 'error');
+        if (!this.authSession.isSessionBlocked()) {
+          this.refreshAfterTrackerStatus();
+        }
+      },
+      complete: () => {
+        if (settled || epoch !== this.trackerStatusEpoch) return;
+        settled = true;
+        const pending = takePending();
+        if (pending) {
+          this.dispatchTrackerStatusUpdate(key, jobUrl, appId, pending, fallbackStatus);
+        } else {
+          this.trackerConfirmedStatus.delete(key);
+        }
+      },
+    });
+  }
+
+  sendSelectedTrackerToQueue(rows?: TrackerRecord[]): void {
+    if (this.isTrackerFilterTransitioning() || this.isLoadingTracker()) {
+      this.selectedTrackerUrls.set(new Set());
+      this.showToast('Wait for the filtered tracker rows to finish loading.', 'info');
+      return;
+    }
     const selected = this.selectedTrackerUrls();
-    const items = this.trackerRecords()
-      .filter((r) => selected.has(r.job_url))
+    const activeFilter = this.trackerFilter().trim().toLowerCase();
+    const source = rows ?? this.trackerRecords();
+    const items = source
+      .filter(
+        (r) =>
+          selected.has(r.job_url) &&
+          (!activeFilter || (r.status || '').toLowerCase() === activeFilter),
+      )
       .map((r) => ({
         job_url: r.job_url,
         folder_name: r.folder_name || '',
         expected_status: r.status,
         expected_revision: r.state_revision,
       }));
-    if (items.length === 0) return;
+    if (items.length === 0) {
+      this.selectedTrackerUrls.set(new Set());
+      this.showToast('No visible selected applications to queue.', 'warning');
+      return;
+    }
     this.api.batchRequeue({ items }).subscribe({
       next: (res) => {
         const count = Number(res['count'] ?? res['requeued_count'] ?? 0);
@@ -1248,6 +1466,10 @@ export class DashboardStateService {
   }
 
   sendAllTrackerToQueue(visibleRecords?: TrackerRecord[], timeRangeLabel = 'All time'): void {
+    if (this.isTrackerFilterTransitioning() || this.isLoadingTracker()) {
+      this.showToast('Wait for the filtered tracker rows to finish loading.', 'info');
+      return;
+    }
     const isFilteredByTime = timeRangeLabel !== 'All time';
     const sendExactRows = isFilteredByTime || !this.hasMoreTracker();
     const rows = visibleRecords ?? this.trackerRecords();
@@ -1305,6 +1527,7 @@ export class DashboardStateService {
     }
     this.api.pruneDuplicates().subscribe({
       next: (res) => {
+        this.trackerUnfilteredTotal.set(null);
         this.showToast(res.message || `Removed ${res.pruned_count} duplicate entries.`, 'success');
         this.loadApplications();
         this.fetchStats().subscribe();
@@ -1327,6 +1550,7 @@ export class DashboardStateService {
       .pipe(finalize(() => this.isPruningInactive.set(false)))
       .subscribe({
         next: (res) => {
+          this.trackerUnfilteredTotal.set(null);
           this.showToast(res.message || `Pruned ${res.pruned_count} inactive jobs.`, 'success');
           this.loadApplications();
           this.fetchStats().subscribe();
@@ -1337,6 +1561,14 @@ export class DashboardStateService {
   }
 
   pruneNonEmea(region = 'EMEA'): void {
+    if (
+      typeof confirm === 'function' &&
+      !confirm(
+        `Skip all pending applications whose known location is outside ${region}? Existing notes will be preserved.`,
+      )
+    ) {
+      return;
+    }
     this.isPruningRegion.set(true);
     this.api
       .pruneNonEmea(region)
@@ -1364,6 +1596,7 @@ export class DashboardStateService {
     }
     this.api.clearFailed().subscribe({
       next: (res) => {
+        this.trackerUnfilteredTotal.set(null);
         this.showToast(res.message || `Cleared ${res.removed_count} failed items.`, 'info');
         this.loadApplications();
         this.fetchStats().subscribe();
@@ -1508,19 +1741,26 @@ export class DashboardStateService {
   // --- Modals ---
 
   openReviewModal(appId: string, jobId?: string | null): void {
+    const seq = ++this.reviewModalSeq;
+    this.coverLetterSaveSeq += 1;
+    this.cvRegenDetailSeq += 1;
+    this.isSavingCoverLetter.set(false);
     this.appAutomationJobs.set([]);
     this.appAutomationEvents.set([]);
     this.api.getApplication(appId).subscribe({
       next: (detail) => {
+        if (seq !== this.reviewModalSeq) return;
         this.selectedApp.set(detail);
         this.coverLetterDraft.set(detail.cover_letter || '');
         this.loadAppAutomationHistory(appId, jobId);
       },
-      error: (err) =>
+      error: (err) => {
+        if (seq !== this.reviewModalSeq) return;
         this.showToast(
           classifyHttpError(err).message || 'Unable to open application details.',
           'error',
-        ),
+        );
+      },
     });
   }
 
@@ -1545,40 +1785,100 @@ export class DashboardStateService {
   }
 
   closeReviewModal(): void {
+    this.reviewModalSeq += 1;
+    this.coverLetterSaveSeq += 1;
+    this.cvRegenDetailSeq += 1;
+    this.isSavingCoverLetter.set(false);
     this.selectedApp.set(null);
   }
 
   saveCoverLetter(): void {
     const detail = this.selectedApp();
     if (!detail) return;
+    const appId = detail.id;
+    const submittedText = this.coverLetterDraft();
+    const seq = ++this.coverLetterSaveSeq;
     this.isSavingCoverLetter.set(true);
     this.api
-      .updateCoverLetter(detail.id, this.coverLetterDraft())
-      .pipe(finalize(() => this.isSavingCoverLetter.set(false)))
+      .updateCoverLetter(appId, submittedText)
+      .pipe(
+        finalize(() => {
+          if (seq === this.coverLetterSaveSeq) {
+            this.isSavingCoverLetter.set(false);
+          }
+        }),
+      )
       .subscribe({
         next: (res) => {
-          this.selectedApp.set({ ...detail, cover_letter: this.coverLetterDraft() });
+          const cur = this.selectedApp();
+          if (!cur || cur.id !== appId || seq !== this.coverLetterSaveSeq) return;
+          this.coverLetterSavedSeq += 1;
+          this.cvRegenDetailSeq += 1;
+          this.selectedApp.set({ ...cur, cover_letter: submittedText });
           this.showToast(res.message || 'Cover letter saved.', 'success');
         },
-        error: (err) =>
-          this.showToast(classifyHttpError(err).message || 'Failed to save cover letter.', 'error'),
+        error: (err) => {
+          const cur = this.selectedApp();
+          if (!cur || cur.id !== appId || seq !== this.coverLetterSaveSeq) return;
+          this.showToast(classifyHttpError(err).message || 'Failed to save cover letter.', 'error');
+        },
       });
   }
 
   regenerateCv(appId: string): void {
+    const modalSeq = this.reviewModalSeq;
+    const savedSeq = this.coverLetterSavedSeq;
+    const selected = this.selectedApp();
+    const expectedCoverLetter =
+      selected && selected.id === appId ? selected.cover_letter || '' : undefined;
     this.isRegeneratingCv.update((m) => ({ ...m, [appId]: true }));
     this.api
-      .regenerateCv(appId)
+      .regenerateCv(appId, expectedCoverLetter)
       .pipe(finalize(() => this.isRegeneratingCv.update((m) => ({ ...m, [appId]: false }))))
       .subscribe({
         next: (res) => {
           const cur = this.selectedApp();
-          if (cur && cur.id === appId) {
+          if (cur && cur.id === appId && this.reviewModalSeq === modalSeq) {
+            const previousBaseline = cur.cover_letter || '';
+            const wasDirty = this.coverLetterDraft() !== previousBaseline;
+            const savedDuringRegen = this.coverLetterSavedSeq !== savedSeq;
+            const nextBaseline = savedDuringRegen
+              ? previousBaseline
+              : res.cover_letter || previousBaseline;
             this.selectedApp.set({
               ...cur,
-              cv_filename: res.cv_filename,
-              cv_pdf_url: res.cv_pdf_url,
-              cover_letter: res.cover_letter || cur.cover_letter,
+              cv_filename: res.cv_filename || cur.cv_filename,
+              cv_pdf_url: res.cv_pdf_url || cur.cv_pdf_url,
+              cover_letter: nextBaseline,
+            });
+            if (!wasDirty && !savedDuringRegen && res.cover_letter) {
+              this.coverLetterDraft.set(res.cover_letter);
+            }
+            const expectedCleanDraft = wasDirty || savedDuringRegen ? null : nextBaseline;
+            const detailSeq = ++this.cvRegenDetailSeq;
+            this.api.getApplication(appId).subscribe({
+              next: (freshDetail) => {
+                const active = this.selectedApp();
+                if (
+                  !active ||
+                  active.id !== appId ||
+                  this.reviewModalSeq !== modalSeq ||
+                  this.cvRegenDetailSeq !== detailSeq
+                ) {
+                  return;
+                }
+                const stillClean =
+                  expectedCleanDraft !== null && this.coverLetterDraft() === expectedCleanDraft;
+                this.selectedApp.set(
+                  savedDuringRegen
+                    ? { ...freshDetail, cover_letter: active.cover_letter }
+                    : freshDetail,
+                );
+                if (stillClean) {
+                  this.coverLetterDraft.set(freshDetail.cover_letter || '');
+                }
+              },
+              error: () => {},
             });
           }
           this.showToast(res.message || 'Tailored CV regenerated.', 'success');
@@ -1589,8 +1889,12 @@ export class DashboardStateService {
       });
   }
 
-  openDiagnostics(appId: string): void {
-    this.api.getDiagnostics(appId).subscribe({
+  openDiagnostics(target: string, folderRoot?: 'applications' | 'applied'): void {
+    if (!target) return;
+    const req$ = folderRoot
+      ? this.api.getDiagnostics(target, folderRoot)
+      : this.api.getDiagnostics(target);
+    req$.subscribe({
       next: (data) => {
         this.diagData.set(data);
         this.diagModalOpen.set(true);

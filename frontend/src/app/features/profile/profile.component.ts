@@ -30,7 +30,7 @@ import { DashboardStateService } from '../../services/dashboard-state.service';
             </span>
           </div>
           <p class="text-xs text-slate-400 mt-1">
-            Structured autofill profile and zero-PII public CV preview integration.
+            Structured autofill profile and public CV fields preview.
           </p>
         </div>
 
@@ -411,7 +411,7 @@ import { DashboardStateService } from '../../services/dashboard-state.service';
                 <span>Public CV Preview</span>
               </h2>
               <p class="text-[11px] text-slate-400 mt-0.5">
-                Zero-PII allowlist projection of master_resume.json
+                Allowlisted public fields from master_resume.json
               </p>
             </div>
             <button
@@ -436,18 +436,16 @@ import { DashboardStateService } from '../../services/dashboard-state.service';
               <p class="text-[11px] text-slate-400">
                 {{
                   pub.error ||
-                    'Add data/master_resume.json to inspect the zero-PII public projection.'
+                    'Add data/master_resume.json to inspect the public CV fields preview.'
                 }}
               </p>
             </div>
 
             <div *ngIf="pub.status === 'ready' && pub.preview as preview" class="space-y-3 text-xs">
               <div class="rounded-xl bg-emerald-950/25 border border-emerald-800/50 p-3 space-y-1">
-                <div class="text-[11px] font-semibold text-emerald-300">
-                  Zero-PII Allowlist Verified
-                </div>
+                <div class="text-[11px] font-semibold text-emerald-300">Public fields preview</div>
                 <p class="text-[11px] text-slate-400">
-                  Excluded fields: {{ preview.stripped_pii_fields.join(', ') }}
+                  Excluded contact fields: {{ excludedContactFields(preview).join(', ') }}
                 </p>
               </div>
 
@@ -574,5 +572,18 @@ export class ProfileComponent implements OnInit {
     const p = this.state.profile();
     if (!p || !this.canSave()) return;
     this.state.saveProfile(p);
+  }
+
+  excludedContactFields(preview: {
+    excluded_contact_fields?: string[];
+    stripped_pii_fields: string[];
+  }): string[] {
+    if (preview.excluded_contact_fields && preview.excluded_contact_fields.length > 0) {
+      return preview.excluded_contact_fields;
+    }
+    if (preview.stripped_pii_fields.length > 0) {
+      return preview.stripped_pii_fields;
+    }
+    return ['email', 'phone', 'address', 'postal_code'];
   }
 }

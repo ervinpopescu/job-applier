@@ -385,6 +385,7 @@ export interface PublicCvPreview {
   section_count: number;
   html: string;
   stripped_pii_fields: string[];
+  excluded_contact_fields?: string[];
 }
 
 export interface PublicCvPreviewResponse {
