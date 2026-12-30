@@ -412,6 +412,8 @@ struct RequestPolicyAudit<'a> {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct PreviewField {
     label: String,
+    #[serde(default)]
+    question_text: String,
     name: String,
     field_type: String,
     required: bool,
@@ -506,25 +508,59 @@ fn snapshot_fields(html: &str) -> Result<Vec<PreviewField>> {
         .map_err(|error| anyhow::anyhow!("invalid offline form selector: {error}"))?;
     let labels = Selector::parse("label")
         .map_err(|error| anyhow::anyhow!("invalid offline label selector: {error}"))?;
+    let legends = Selector::parse("legend")
+        .map_err(|error| anyhow::anyhow!("invalid offline legend selector: {error}"))?;
     Ok(document
         .select(&selector)
         .map(|field| {
             let id = field.attr("id");
+            let group_legend = field
+                .ancestors()
+                .filter_map(scraper::ElementRef::wrap)
+                .find(|ancestor| ancestor.value().name() == "fieldset")
+                .and_then(|fieldset| {
+                    fieldset
+                        .select(&legends)
+                        .map(|legend| legend.text().collect::<String>().trim().to_owned())
+                        .find(|text| !text.is_empty())
+                })
+                .or_else(|| {
+                    field
+                        .ancestors()
+                        .filter_map(scraper::ElementRef::wrap)
+                        .find(|ancestor| {
+                            matches!(ancestor.attr("role"), Some("radiogroup" | "group"))
+                        })
+                        .and_then(|group| group.attr("aria-label").map(str::to_owned))
+                        .map(|text| text.trim().to_owned())
+                        .filter(|text| !text.is_empty())
+                });
             let label = field
                 .attr("aria-label")
                 .map(str::to_owned)
                 .or_else(|| {
-                    document
-                        .select(&labels)
-                        .filter(|label| {
-                            label.attr("for") == id
-                                || label.descendent_elements().any(|descendant| {
-                                    descendant.attr("id").is_some() && descendant.attr("id") == id
-                                })
-                        })
-                        .map(|label| label.text().collect::<String>().trim().to_owned())
-                        .find(|label| !label.is_empty())
+                    id.and_then(|field_id| {
+                        document
+                            .select(&labels)
+                            .filter(|label| {
+                                label.attr("for") == Some(field_id)
+                                    || label
+                                        .descendent_elements()
+                                        .any(|descendant| descendant.attr("id") == Some(field_id))
+                            })
+                            .map(|label| label.text().collect::<String>().trim().to_owned())
+                            .find(|label| !label.is_empty())
+                    })
                 })
+                .or_else(|| {
+                    field
+                        .ancestors()
+                        .filter_map(scraper::ElementRef::wrap)
+                        .find(|ancestor| ancestor.value().name() == "label")
+                        .map(|label| label.text().collect::<String>().trim().to_owned())
+                        .filter(|text| !text.is_empty())
+                })
+                .or_else(|| group_legend.clone())
                 .unwrap_or_default();
             let tag = field.value().name();
             let field_type = match tag {
@@ -534,8 +570,16 @@ fn snapshot_fields(html: &str) -> Result<Vec<PreviewField>> {
                 "textarea" => "textarea".into(),
                 _ => "contenteditable".into(),
             };
+            let question_text = if field_type == "radio" {
+                group_legend.unwrap_or_else(|| label.clone())
+            } else if !label.is_empty() {
+                label.clone()
+            } else {
+                group_legend.unwrap_or_default()
+            };
             PreviewField {
                 label,
+                question_text,
                 name: field.attr("name").or(id).unwrap_or_default().to_owned(),
                 field_type,
                 required: field.attr("required").is_some(),
@@ -733,12 +777,29 @@ fn proposal_value(
         "cv" => cv_path
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned()),
-        _ => profile.get(key).and_then(Value::as_str).map(str::to_owned),
+        "first_name" | "last_name" | "email" | "phone" | "linkedin" | "github" => profile
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned),
+        _ => profile
+            .get("approved_answers")
+            .and_then(|answers| answers.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                profile
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .map(str::to_owned),
     }
 }
 
 fn field_matches_key(field: &PreviewField, key: &str) -> bool {
-    let haystack = format!("{} {}", field.name, field.label)
+    let raw = format!("{} {}", field.name, field.label);
+    let haystack = raw
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .flat_map(char::to_lowercase)
@@ -752,7 +813,19 @@ fn field_matches_key(field: &PreviewField, key: &str) -> bool {
         "linkedin" => &["linkedin"],
         "github" => &["github"],
         "cover_letter" => &["coverletter", "comments"],
-        _ => &[],
+        _ => {
+            if crate::adapters::is_short_approval_key(key) {
+                return false;
+            }
+            let question = if field.question_text.is_empty() {
+                &field.label
+            } else {
+                &field.question_text
+            };
+            let normalized_question = crate::adapters::normalize_exact_text(question);
+            let normalized_key = crate::adapters::normalize_exact_text(key);
+            return !normalized_question.is_empty() && normalized_question == normalized_key;
+        }
     };
     aliases.iter().any(|needle| haystack.contains(needle))
 }
@@ -765,19 +838,39 @@ fn build_preview_report(
     snapshot: &OfflineSnapshot,
     fill: &crate::adapters::AdapterFillReport,
 ) -> Result<Value> {
+    let use_recorded_controls = !fill.filled_controls.is_empty();
+    let has_recorded_cv_control = fill
+        .filled_controls
+        .iter()
+        .any(|control| control.field_type == "file" && !control.control_indices.is_empty());
     let fields = snapshot
         .fields
         .iter()
-        .map(|field| {
-            let matched_key = fill
-                .filled_fields
-                .iter()
-                .find(|key| field_matches_key(field, key));
-            let cv_proposal = field.field_type == "file" && fill.uploaded_cv;
-            let proposal = if cv_proposal {
-                proposal_value("cv", profile, cover_letter, cv_path)
+        .enumerate()
+        .map(|(index, field)| {
+            let proposal = if field.field_type == "file" {
+                if has_recorded_cv_control {
+                    fill.filled_controls
+                        .iter()
+                        .find(|control| control.control_indices.contains(&index))
+                        .map(|control| control.value.clone())
+                        .filter(|value| !value.trim().is_empty())
+                } else if fill.uploaded_cv {
+                    proposal_value("cv", profile, cover_letter, cv_path)
+                } else {
+                    None
+                }
+            } else if use_recorded_controls {
+                fill.filled_controls
+                    .iter()
+                    .find(|control| control.control_indices.contains(&index))
+                    .map(|control| control.value.clone())
+                    .filter(|value| !value.trim().is_empty())
             } else {
-                matched_key.and_then(|key| proposal_value(key, profile, cover_letter, cv_path))
+                fill.filled_fields
+                    .iter()
+                    .find(|key| field_matches_key(field, key))
+                    .and_then(|key| proposal_value(key, profile, cover_letter, cv_path))
             };
             PreviewFieldProposal {
                 name: &field.name,
@@ -789,14 +882,39 @@ fn build_preview_report(
             }
         })
         .collect::<Vec<_>>();
-    let unanswered_questions = fields
+    let unanswered_questions = snapshot
+        .fields
         .iter()
-        .filter(|field| field.required && field.proposed_value.is_none())
-        .map(|field| {
+        .zip(fields.iter())
+        .filter(|(_, proposal)| {
+            proposal.proposed_value.is_none()
+                && !matches!(
+                    proposal.field_type,
+                    "hidden" | "submit" | "button" | "reset" | "image"
+                )
+        })
+        .map(|(source, proposal)| {
+            let question_text = if source.question_text.is_empty() {
+                source.label.as_str()
+            } else {
+                source.question_text.as_str()
+            };
             serde_json::json!({
-                "name": field.name,
-                "label": field.label,
-                "type": field.field_type
+                "name": proposal.name,
+                "label": proposal.label,
+                "question_text": question_text,
+                "type": proposal.field_type,
+                "required": proposal.required
+            })
+        })
+        .collect::<Vec<_>>();
+    let approvals_needing_exact_question = crate::adapters::extract_approved_answers(profile)
+        .into_iter()
+        .filter(|entry| crate::adapters::is_short_approval_key(&entry.key))
+        .map(|entry| {
+            serde_json::json!({
+                "key": entry.key,
+                "status": "needs the exact question"
             })
         })
         .collect::<Vec<_>>();
@@ -808,7 +926,8 @@ fn build_preview_report(
         "cv_uploaded_offline": fill.uploaded_cv,
         "submitted": false,
         "fields": fields,
-        "unanswered_questions": unanswered_questions
+        "unanswered_questions": unanswered_questions,
+        "approvals_needing_exact_question": approvals_needing_exact_question
     }))
 }
 
@@ -1351,12 +1470,38 @@ impl OfflinePreviewSession {
     }
 }
 
+fn resolve_snapshot_url(live_url: Option<&str>, fallback_job_url: &str) -> String {
+    live_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && *url != "about:blank")
+        .unwrap_or(fallback_job_url)
+        .to_string()
+}
+
+fn profile_with_fresh_approved_answers(
+    base_profile: &Value,
+    job_id: &str,
+    custom_db_path: Option<&Path>,
+) -> Value {
+    let mut fresh = base_profile.clone();
+    if let Some(obj) = fresh.as_object_mut() {
+        obj.remove("approved_answers");
+        obj.remove("approved_answer_entries");
+    }
+    if let Ok(approved) =
+        job_applier_core::queue::load_scoped_approved_answers_for_job(job_id, custom_db_path)
+    {
+        merge_scoped_approved_answers(&mut fresh, &approved);
+    }
+    fresh
+}
+
 async fn run_offline_adapter_fill(
     adapter: &dyn crate::adapters::AtsAdapter,
     session: &mut OfflinePreviewSession,
     safety: &FillSafety<'_>,
     input: &OfflinePreviewInput<'_>,
-) -> Result<crate::adapters::AdapterFillReport> {
+) -> Result<(crate::adapters::AdapterFillReport, Value)> {
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(30),
         Duration::from_secs(30),
@@ -1364,11 +1509,13 @@ async fn run_offline_adapter_fill(
     let mut policy_checks = tokio::time::interval(Duration::from_millis(100));
     loop {
         session.check_targets().await?;
+        let active_profile =
+            profile_with_fresh_approved_answers(input.profile, &input.job.id, input.custom_db_path);
         let result = {
             let fill_form = adapter.fill_form(
                 &session.page,
                 safety,
-                input.profile,
+                &active_profile,
                 input.cv_path,
                 input.cover_letter,
                 false,
@@ -1402,7 +1549,7 @@ async fn run_offline_adapter_fill(
                 if let Some(target) = session.violation.lock().unwrap().clone() {
                     anyhow::bail!("offline-preview network request blocked: {target}");
                 }
-                return Ok(report);
+                return Ok((report, active_profile));
             }
             Err(error) if error.downcast_ref::<WorkerPaused>().is_some() => {
                 wait_for_worker_resume(
@@ -1422,9 +1569,15 @@ async fn run_offline_preview(
     adapter: &dyn crate::adapters::AtsAdapter,
     input: &OfflinePreviewInput<'_>,
 ) -> Result<(crate::adapters::AdapterFillReport, Value)> {
+    let live_url = input.live_page.url().await?;
+    let snapshot_url = resolve_snapshot_url(live_url.as_deref(), input.job_url);
     let snapshot = capture_offline_snapshot(input.live_page).await?;
     let mut session = OfflinePreviewSession::launch(snapshot.html.clone()).await?;
-    complete_offline_preview(adapter, input, &snapshot, &mut session).await
+    let bound_input = OfflinePreviewInput {
+        job_url: &snapshot_url,
+        ..*input
+    };
+    complete_offline_preview(adapter, &bound_input, &snapshot, &mut session).await
 }
 
 /// Captures the full page: the form is usually below the job description.
@@ -1462,13 +1615,13 @@ async fn fill_offline_preview(
         execution_context_id: Some(session.execution_context_id),
         recorder: &NOOP_CANDIDATE_MUTATION_RECORDER,
     };
-    let fill = run_offline_adapter_fill(adapter, session, &safety, input).await?;
+    let (fill, active_profile) = run_offline_adapter_fill(adapter, session, &safety, input).await?;
     session.check_targets().await?;
     let screenshot = capture_preview_screenshot(&session.page).await?;
     session.check_targets().await?;
     let report = build_preview_report(
         input.job_url,
-        input.profile,
+        &active_profile,
         input.cover_letter,
         input.cv_path,
         snapshot,
@@ -2098,6 +2251,7 @@ pub async fn execute_job(
             custom_db_path,
         )?;
     }
+    let completion_details = job_completed_event_details(&report);
     record_event(
         Some(&job.id),
         Some(&app.id),
@@ -2109,7 +2263,7 @@ pub async fn execute_job(
             report.filled_fields.len(),
             report.submitted
         ),
-        serde_json::to_value(&report).ok().as_ref(),
+        Some(&completion_details),
         custom_db_path,
     )?;
 
@@ -2286,6 +2440,85 @@ pub async fn run_worker_loop(
         lock.release();
     }
     Ok(())
+}
+
+const KNOWN_COMPLETION_EVENT_FIELD_KEYS: &[&str] = &[
+    "first_name",
+    "last_name",
+    "full_name",
+    "email",
+    "phone",
+    "linkedin",
+    "github",
+    "cover_letter",
+    "sponsorship_required",
+    "work_auth",
+    "work_authorization",
+    "notice_period",
+    "relocation_consent",
+    "salary_expectation",
+    "citizenship_status",
+    "security_clearance",
+];
+
+fn job_completed_event_details(report: &crate::adapters::AdapterFillReport) -> Value {
+    let mut known_fields = Vec::new();
+    let mut custom_questions_filled_count = 0usize;
+    for key in &report.filled_fields {
+        if KNOWN_COMPLETION_EVENT_FIELD_KEYS.contains(&key.as_str()) {
+            known_fields.push(key.clone());
+        } else {
+            custom_questions_filled_count += 1;
+        }
+    }
+    serde_json::json!({
+        "adapter": report.adapter,
+        "filled_fields": known_fields,
+        "custom_questions_filled_count": custom_questions_filled_count,
+        "uploaded_cv": report.uploaded_cv,
+        "submitted": report.submitted,
+        "confirmation_text": report.confirmation_text,
+    })
+}
+
+fn merge_scoped_approved_answers(
+    profile: &mut serde_json::Value,
+    answers: &[job_applier_core::queue::ScopedApprovedAnswer],
+) {
+    if answers.is_empty() {
+        return;
+    }
+    let map: std::collections::HashMap<String, String> = answers
+        .iter()
+        .map(|entry| (entry.key.clone(), entry.value.clone()))
+        .collect();
+    merge_approved_answers(profile, &map);
+    if let Some(obj) = profile.as_object_mut() {
+        obj.insert(
+            "approved_answer_entries".to_string(),
+            serde_json::to_value(answers).unwrap_or(serde_json::Value::Array(Vec::new())),
+        );
+    }
+}
+
+fn merge_approved_answers(
+    profile: &mut serde_json::Value,
+    answers: &std::collections::HashMap<String, String>,
+) {
+    if answers.is_empty() {
+        return;
+    }
+    let Some(obj) = profile.as_object_mut() else {
+        return;
+    };
+    let approved_map: serde_json::Map<String, serde_json::Value> = answers
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    obj.insert(
+        "approved_answers".to_string(),
+        serde_json::Value::Object(approved_map),
+    );
 }
 
 #[cfg(test)]
@@ -2968,18 +3201,21 @@ mod tests {
             fields: vec![
                 PreviewField {
                     label: "Email address".into(),
+                    question_text: "Email address".into(),
                     name: "email".into(),
                     field_type: "email".into(),
                     required: true,
                 },
                 PreviewField {
                     label: "Work authorization".into(),
+                    question_text: "Work authorization".into(),
                     name: "work_auth".into(),
                     field_type: "select-one".into(),
                     required: true,
                 },
                 PreviewField {
                     label: "Resume".into(),
+                    question_text: "Resume".into(),
                     name: "resume".into(),
                     field_type: "file".into(),
                     required: false,
@@ -2989,6 +3225,7 @@ mod tests {
         let fill = crate::adapters::AdapterFillReport {
             adapter: "generic".into(),
             filled_fields: vec!["email".into()],
+            filled_controls: Vec::new(),
             uploaded_cv: true,
             submitted: false,
             confirmation_text: None,
@@ -4138,6 +4375,2834 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(3),
             "expected immediate kill without 10s wait, elapsed={:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn merge_approved_answers_wires_replies_into_profile_without_clobbering_nonempty_fields() {
+        let mut profile = serde_json::json!({
+            "full_name": "Ada Lovelace",
+            "sponsorship_required": ""
+        });
+        let mut answers = std::collections::HashMap::new();
+        answers.insert("sponsorship_required".to_string(), "No".to_string());
+        answers.insert("custom_q".to_string(), "Approved".to_string());
+        answers.insert("full_name".to_string(), "Override Attempt".to_string());
+
+        super::merge_approved_answers(&mut profile, &answers);
+        // Approvals stay strictly in approved_answers and never populate top-level profile fields.
+        assert_eq!(profile["sponsorship_required"], "");
+        assert!(profile.get("custom_q").is_none());
+        assert_eq!(profile["full_name"], "Ada Lovelace");
+        assert_eq!(profile["approved_answers"]["sponsorship_required"], "No");
+        assert_eq!(profile["approved_answers"]["custom_q"], "Approved");
+        assert_eq!(profile["approved_answers"]["full_name"], "Override Attempt");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_fills_approved_screening_answers_without_clobbering() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+        use job_applier_core::db::{init_db, upsert_application, ApplicationRecord};
+        use job_applier_core::queue::{
+            enqueue_job, load_approved_answers_for_job, resolve_job, transition_job_state,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("screening_preview.db");
+        init_db(Some(&db)).unwrap();
+        upsert_application(
+            &ApplicationRecord {
+                id: "app_screen".into(),
+                company: "Acme Corp".into(),
+                title: "Rust Engineer".into(),
+                job_url: "https://boards.greenhouse.io/acme/jobs/777".into(),
+                platform: "Greenhouse".into(),
+                status: "pending".into(),
+                submission_type: "autonomous_browser".into(),
+                folder_name: "Acme_777".into(),
+                cv_filename: "cv.pdf".into(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: "2026-01-01 00:00:00".into(),
+                updated_at: "2026-01-01 00:00:00".into(),
+            },
+            Some(&db),
+        )
+        .unwrap();
+        let job_id = enqueue_job("app_screen", "greenhouse", 0, Some(&db)).unwrap();
+        for (key, val) in [
+            (
+                "Will you now or in the future require visa sponsorship?",
+                "No",
+            ),
+            ("Are you legally authorized to work?", "Yes"),
+            ("What is your notice period?", "30 days"),
+            ("Open to relocation", "Yes"),
+            ("Salary expectation", "120000"),
+            ("Citizenship status", "No"),
+            ("Do you hold a security clearance?", "Yes"),
+            ("first_name", "ShouldNotClobber"),
+            ("legacy_short_key", "Yes"),
+        ] {
+            transition_job_state(
+                &job_id,
+                "unknown_question",
+                None,
+                None,
+                Some("question"),
+                None,
+                None,
+                Some(&db),
+            )
+            .unwrap();
+            assert!(resolve_job(&job_id, "answer", val, key, "employer", Some(&db)).unwrap());
+        }
+
+        let mut profile = serde_json::json!({
+            "first_name": "Ada",
+            "last_name": "Lovelace",
+            "email": "ada@example.test"
+        });
+        let approved = load_approved_answers_for_job(&job_id, Some(&db)).unwrap();
+        super::merge_approved_answers(&mut profile, &approved);
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="first_name">First Name</label>
+            <input id="first_name" name="first_name" required>
+            <label for="last_name">Last Name</label>
+            <input id="last_name" name="last_name" required>
+            <label for="email">Email</label>
+            <input id="email" name="email" type="email" required>
+            <label for="sponsorship">Will you now or in the future require visa sponsorship?</label>
+            <select id="sponsorship" name="sponsorship" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <fieldset>
+                <legend>Are you legally authorized to work?</legend>
+                <label><input type="radio" id="wa_yes" name="work_authorization" value="yes" required> Yes</label>
+                <label><input type="radio" id="wa_no" name="work_authorization" value="no" required> No</label>
+            </fieldset>
+            <label for="notice">What is your notice period?</label>
+            <input id="notice" name="notice_period" type="text" required>
+            <label for="salary">Salary expectation</label>
+            <input id="salary" name="salary_expectation" type="text">
+            <label for="citizenship">Citizenship status</label>
+            <select id="citizenship" name="citizenship_status">
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <fieldset>
+                <legend>Do you hold a security clearance?</legend>
+                <label><input type="radio" id="clr_yes" name="security_clearance" value="yes"> Yes</label>
+                <label><input type="radio" id="clr_no" name="security_clearance" value="no"> No</label>
+            </fieldset>
+            <label><input type="checkbox" id="reloc" name="relocation_consent" required> Open to relocation</label>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        // Pre-populate a text input, select, and radio group to prove fill_form never overwrites filled controls.
+        let mut seed_eval = EvaluateParams::new(
+            r#"(() => {
+                document.getElementById('salary').value = '150000';
+                document.getElementById('citizenship').value = 'yes';
+                document.getElementById('clr_no').checked = true;
+            })()"#,
+        );
+        seed_eval.context_id = Some(session.execution_context_id);
+        seed_eval.return_by_value = Some(true);
+        seed_eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        session.page.execute(seed_eval).await.unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/777",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/777");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                firstName: document.getElementById('first_name').value,
+                sponsorship: document.getElementById('sponsorship').value,
+                workAuthYes: document.getElementById('wa_yes').checked,
+                workAuthNo: document.getElementById('wa_no').checked,
+                notice: document.getElementById('notice').value,
+                salary: document.getElementById('salary').value,
+                citizenship: document.getElementById('citizenship').value,
+                clearanceYes: document.getElementById('clr_yes').checked,
+                clearanceNo: document.getElementById('clr_no').checked,
+                relocation: document.getElementById('reloc').checked
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["firstName"], "Ada",
+            "must not clobber already-filled first_name"
+        );
+        assert_eq!(
+            dom_state["sponsorship"], "no",
+            "approved answer No must fill sponsorship select in Chromium preview"
+        );
+        assert_eq!(dom_state["workAuthYes"], true);
+        assert_eq!(dom_state["workAuthNo"], false);
+        assert_eq!(dom_state["notice"], "30 days");
+        assert_eq!(
+            dom_state["salary"], "150000",
+            "must not overwrite already-filled text screening control"
+        );
+        assert_eq!(
+            dom_state["citizenship"], "yes",
+            "must not overwrite already-selected screening dropdown"
+        );
+        assert_eq!(
+            dom_state["clearanceYes"], false,
+            "must not overwrite already-checked screening radio group"
+        );
+        assert_eq!(dom_state["clearanceNo"], true);
+        assert_eq!(dom_state["relocation"], true);
+
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/777",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        let first_name_field = report["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "first_name")
+            .expect("first_name field in preview report");
+        assert_eq!(
+            first_name_field["proposed_value"], "Ada",
+            "preview report must preserve fixed profile value over approved_answers override"
+        );
+        let sponsorship_field = report["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "sponsorship")
+            .expect("sponsorship field in preview report");
+        assert_eq!(sponsorship_field["proposed_value"], "No");
+        assert_eq!(sponsorship_field["matched_confidence"], "high");
+        let required_unanswered = report["unanswered_questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|q| q["required"] == true)
+            .count();
+        assert_eq!(
+            required_unanswered, 0,
+            "all required screening questions should be answered: {report}"
+        );
+        assert_eq!(
+            report["approvals_needing_exact_question"],
+            serde_json::json!([
+                {
+                    "key": "first_name",
+                    "status": "needs the exact question"
+                },
+                {
+                    "key": "legacy_short_key",
+                    "status": "needs the exact question"
+                }
+            ])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_prefers_option_labels_over_numeric_option_ids() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "first_name": "Ada",
+            "last_name": "Lovelace",
+            "email": "ada@example.test",
+            "approved_answers": {
+                "Will you require visa sponsorship?": "Yes",
+                "Are you legally authorized to work?": "Yes",
+                "Open to relocation?": "No",
+                "Citizenship status": "No",
+                "Do you hold a security clearance?": "Yes",
+                "Export control eligibility": "Yes"
+            }
+        });
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="sponsorship">Will you require visa sponsorship?</label>
+            <select id="sponsorship" name="sponsorship_required" required>
+                <option value="">-- Select --</option>
+                <option value="1">No</option>
+                <option value="2">Yes</option>
+            </select>
+            <label for="work_auth">Are you legally authorized to work?</label>
+            <select id="work_auth" name="work_auth" required>
+                <option value="">-- Select --</option>
+                <option value="0">Yes</option>
+                <option value="1">No</option>
+            </select>
+            <label for="relocation">Open to relocation?</label>
+            <select id="relocation" name="relocation_consent" required>
+                <option value="">-- Select --</option>
+                <option value="0">No</option>
+                <option value="1">Yes</option>
+            </select>
+            <label for="citizenship">Citizenship status</label>
+            <select id="citizenship" name="citizenship_status" required>
+                <option value="">-- Select --</option>
+                <option value="1">No</option>
+                <option value="2">Yes</option>
+            </select>
+            <fieldset>
+                <legend>Do you hold a security clearance?</legend>
+                <label><input type="radio" id="clr_1" name="security_clearance" value="1" required> No</label>
+                <label><input type="radio" id="clr_2" name="security_clearance" value="2" required> Yes</label>
+            </fieldset>
+            <label for="export_control">Export control eligibility</label>
+            <select id="export_control" name="export_control" required>
+                <option value="">-- Select --</option>
+                <option value="1">No</option>
+                <option value="2">Prefer not to say</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/778",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/778");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                sponsorship: document.getElementById('sponsorship').value,
+                sponsorshipText: document.getElementById('sponsorship').selectedOptions[0]?.textContent || '',
+                workAuth: document.getElementById('work_auth').value,
+                relocation: document.getElementById('relocation').value,
+                citizenship: document.getElementById('citizenship').value,
+                clearanceNo: document.getElementById('clr_1').checked,
+                clearanceYes: document.getElementById('clr_2').checked,
+                exportControl: document.getElementById('export_control').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["sponsorship"], "2",
+            "approved Yes must select option 2=Yes, not 1=No"
+        );
+        assert_eq!(dom_state["sponsorshipText"], "Yes");
+        assert_eq!(
+            dom_state["workAuth"], "0",
+            "approved Yes must select reversed option 0=Yes, not 1=No"
+        );
+        assert_eq!(
+            dom_state["relocation"], "0",
+            "approved No must select normal option 0=No"
+        );
+        assert_eq!(
+            dom_state["citizenship"], "1",
+            "approved No must select option 1=No"
+        );
+        assert_eq!(dom_state["clearanceYes"], true);
+        assert_eq!(dom_state["clearanceNo"], false);
+        assert_eq!(
+            dom_state["exportControl"], "",
+            "numeric value 1=No must never fill approved Yes when no Yes option exists"
+        );
+        assert!(
+            !fill.filled_fields.iter().any(|k| k == "export_control"),
+            "unmatched field must not be reported as filled: {:?}",
+            fill.filled_fields
+        );
+
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/778",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        let unanswered = report["unanswered_questions"].as_array().unwrap();
+        assert_eq!(
+            unanswered.len(),
+            1,
+            "expected only export_control unanswered: {report}"
+        );
+        assert_eq!(unanswered[0]["name"], "export_control");
+        assert_eq!(unanswered[0]["question_text"], "Export control eligibility");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_ranks_exact_questions_before_aliases_and_preserves_qualified_answers(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "first_name": "Ada",
+            "last_name": "Lovelace",
+            "email": "ada@example.test",
+            "approved_answers": {
+                "Will you require sponsorship?": "Yes",
+                "Future sponsorship": "Yes, in the future only",
+                "Work authorization timing": "Yes",
+                "Relocation timing": "Yes, in the future only"
+            }
+        });
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="visa_holder">Are you a current visa holder?</label>
+            <select id="visa_holder" name="visa_holder">
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="sponsorship_required">Will you require sponsorship?</label>
+            <select id="sponsorship_required" name="sponsorship_required" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="future_sponsorship">Future sponsorship</label>
+            <select id="future_sponsorship" name="future_sponsorship" required>
+                <option value="">-- Select --</option>
+                <option value="now">Yes, now</option>
+                <option value="no">No</option>
+            </select>
+            <label for="work_auth_timing">Work authorization timing</label>
+            <select id="work_auth_timing" name="work_auth_timing" required>
+                <option value="">-- Select --</option>
+                <option value="now">Yes, now</option>
+                <option value="future">Yes, in the future</option>
+                <option value="no">No</option>
+            </select>
+            <label for="relocation_timing">Relocation timing</label>
+            <select id="relocation_timing" name="relocation_timing">
+                <option value="">-- Select --</option>
+                <option value="now">Yes, now</option>
+                <option value="future">Yes, in the future only</option>
+                <option value="no">No</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/779",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/779");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                visaHolder: document.getElementById('visa_holder').value,
+                sponsorshipRequired: document.getElementById('sponsorship_required').value,
+                futureSponsorship: document.getElementById('future_sponsorship').value,
+                workAuthTiming: document.getElementById('work_auth_timing').value,
+                relocationTiming: document.getElementById('relocation_timing').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["visaHolder"], "",
+            "alias visa_holder must not be filled when exact sponsorship_required exists"
+        );
+        assert_eq!(
+            dom_state["sponsorshipRequired"], "yes",
+            "exact sponsorship_required field must be filled"
+        );
+        assert_eq!(
+            dom_state["futureSponsorship"], "",
+            "qualified answer 'Yes, in the future only' must not select 'Yes, now'"
+        );
+        assert_eq!(
+            dom_state["workAuthTiming"], "",
+            "ambiguous bare Yes across 'Yes, now' and 'Yes, in the future' must be left for review"
+        );
+        assert_eq!(
+            dom_state["relocationTiming"], "future",
+            "exact qualified label match must still select the matching option"
+        );
+        assert!(!fill.filled_fields.iter().any(|k| k == "future sponsorship"));
+        assert!(!fill
+            .filled_fields
+            .iter()
+            .any(|k| k == "work authorization timing"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_report_uses_filled_control_text_and_keeps_unfilled_required_fields_unanswered(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        // Profile default is "No", while exact question approval selects the exact option label.
+        let profile = serde_json::json!({
+            "first_name": "Ada",
+            "last_name": "Lovelace",
+            "email": "ada@example.test",
+            "sponsorship_required": "No",
+            "approved_answers": {
+                "Will you require sponsorship?": "Yes, I require sponsorship"
+            }
+        });
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="sponsorship_required">Will you require sponsorship?</label>
+            <select id="sponsorship_required" name="sponsorship_required" required>
+                <option value="">-- Select --</option>
+                <option value="1">No, I do not</option>
+                <option value="2">Yes, I require sponsorship</option>
+            </select>
+            <label for="visa_status">Current visa category</label>
+            <select id="visa_status" name="visa_status" required>
+                <option value="">-- Select --</option>
+                <option value="h1b">H-1B</option>
+                <option value="l1">L-1</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/780",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/780");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                sponsorshipVal: document.getElementById('sponsorship_required').value,
+                visaVal: document.getElementById('visa_status').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(dom_state["sponsorshipVal"], "2");
+        assert_eq!(dom_state["visaVal"], "");
+
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/780",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        let fields = report["fields"].as_array().unwrap();
+        let sponsorship_field = fields
+            .iter()
+            .find(|f| f["name"] == "sponsorship_required")
+            .expect("sponsorship_required in preview report");
+        assert_eq!(
+            sponsorship_field["proposed_value"], "Yes, I require sponsorship",
+            "preview report must reflect the actually selected control text from the job approval, not profile default No"
+        );
+        assert_eq!(sponsorship_field["matched_confidence"], "high");
+
+        let visa_field = fields
+            .iter()
+            .find(|f| f["name"] == "visa_status")
+            .expect("visa_status in preview report");
+        assert_eq!(
+            visa_field["proposed_value"],
+            serde_json::Value::Null,
+            "unfilled required alias field must not borrow proposed_value from sponsorship_required"
+        );
+        assert_eq!(visa_field["matched_confidence"], "none");
+
+        let unanswered = report["unanswered_questions"].as_array().unwrap();
+        assert_eq!(
+            unanswered.len(),
+            1,
+            "unfilled required visa_status must remain in unanswered_questions: {report}"
+        );
+        assert_eq!(unanswered[0]["name"], "visa_status");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_shared_name_checkboxes_record_only_selected_box() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Select consents": "Terms"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <fieldset>
+                <legend>Select consents</legend>
+                <label><input type="checkbox" id="c_terms" name="consents[]" value="terms" required> Terms</label>
+                <label><input type="checkbox" id="c_privacy" name="consents[]" value="privacy" required> Privacy</label>
+            </fieldset>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/781",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/781");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                terms: document.getElementById('c_terms').checked,
+                privacy: document.getElementById('c_privacy').checked
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(dom_state["terms"], true);
+        assert_eq!(dom_state["privacy"], false);
+
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/781",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        let fields = report["fields"].as_array().unwrap();
+        let terms_field = fields
+            .iter()
+            .find(|f| f["label"] == "Terms")
+            .expect("Terms checkbox in report");
+        let privacy_field = fields
+            .iter()
+            .find(|f| f["label"] == "Privacy")
+            .expect("Privacy checkbox in report");
+        assert_eq!(terms_field["proposed_value"], "Terms");
+        assert_eq!(
+            privacy_field["proposed_value"],
+            serde_json::Value::Null,
+            "unchecked required Privacy checkbox must not be marked filled"
+        );
+        let unanswered = report["unanswered_questions"].as_array().unwrap();
+        assert_eq!(
+            unanswered.len(),
+            1,
+            "unchecked required Privacy checkbox must remain in unanswered_questions: {report}"
+        );
+        assert_eq!(unanswered[0]["label"], "Privacy");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_rejects_invalid_date_input_value_when_dom_stays_empty() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Start date": "Immediate",
+                "Available date": "2026-06-01"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="start_date">Start date</label>
+            <input id="start_date" name="start_date" type="date" required>
+            <label for="available_date">Available date</label>
+            <input id="available_date" name="available_date" type="date" required>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/782",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/782");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                startDate: document.getElementById('start_date').value,
+                availableDate: document.getElementById('available_date').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(dom_state["startDate"], "");
+        assert_eq!(dom_state["availableDate"], "2026-06-01");
+        assert!(
+            !fill.filled_fields.iter().any(|k| k == "start date"),
+            "rejected date input value 'Immediate' must not be reported as filled: {:?}",
+            fill.filled_fields
+        );
+        assert!(fill.filled_fields.iter().any(|k| k == "available date"));
+
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/782",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        let unanswered = report["unanswered_questions"].as_array().unwrap();
+        assert_eq!(
+            unanswered.len(),
+            1,
+            "start_date rejected by date input must remain unanswered: {report}"
+        );
+        assert_eq!(unanswered[0]["name"], "start_date");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_resolves_exact_approved_answers_across_all_keys_before_aliases(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        // Short keys do not match any form; a site-bound field id matches only on the same site.
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "sponsorship_required": "Yes",
+                "field:other.example:visa_holder": "Yes",
+                "field:boards.greenhouse.io:visa_holder": "No"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="visa_holder">Are you a current visa holder?</label>
+            <select id="visa_holder" name="visa_holder" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/783",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/783");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(r#"document.getElementById('visa_holder').value"#);
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_val = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_val, "no",
+            "exact visa_holder=No must beat alias sponsorship_required=Yes across approved answers"
+        );
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/783",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["fields"][0]["proposed_value"], "No");
+        assert_eq!(
+            report["approvals_needing_exact_question"],
+            serde_json::json!([
+                {
+                    "key": "sponsorship_required",
+                    "status": "needs the exact question"
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn job_completed_event_payload_omits_candidate_values_and_stores_only_field_names() {
+        let report = crate::adapters::AdapterFillReport {
+            adapter: "greenhouse".into(),
+            filled_fields: vec!["email".into(), "salary_expectation".into()],
+            filled_controls: vec![
+                crate::adapters::FilledControl {
+                    key: "email".into(),
+                    control_indices: vec![0],
+                    name: "email".into(),
+                    id: "email".into(),
+                    field_type: "email".into(),
+                    value: "ada.secret@example.test".into(),
+                },
+                crate::adapters::FilledControl {
+                    key: "salary_expectation".into(),
+                    control_indices: vec![1],
+                    name: "salary".into(),
+                    id: "salary".into(),
+                    field_type: "text".into(),
+                    value: "145000 EUR".into(),
+                },
+            ],
+            uploaded_cv: false,
+            submitted: false,
+            confirmation_text: None,
+        };
+        let details = serde_json::to_value(&report).unwrap();
+        let serialized = details.to_string();
+        assert_eq!(
+            details["filled_fields"],
+            serde_json::json!(["email", "salary_expectation"])
+        );
+        assert!(
+            details.get("filled_controls").is_none(),
+            "serialized completion event must not include filled_controls: {serialized}"
+        );
+        assert!(
+            !serialized.contains("ada.secret@example.test"),
+            "candidate email must never be serialized into completion events: {serialized}"
+        );
+        assert!(
+            !serialized.contains("145000 EUR"),
+            "candidate salary must never be serialized into completion events: {serialized}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_reserves_unusable_exact_approval_and_blocks_broad_word_aliases(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Are you a current visa holder?": "Yes, pending",
+                "sponsorship_required": "No",
+                "salary_expectation": "82000"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="visa_holder">Are you a current visa holder?</label>
+            <select id="visa_holder" name="visa_holder" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="current_salary">Current salary</label>
+            <input id="current_salary" name="current_salary" type="text" required>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/784",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/784");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                visaHolder: document.getElementById('visa_holder').value,
+                currentSalary: document.getElementById('current_salary').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["visaHolder"], "",
+            "unusable exact approval visa_holder='Yes, pending' must reserve the control so sponsorship_required=No never fills it"
+        );
+        assert_eq!(
+            dom_state["currentSalary"], "",
+            "salary_expectation must not fill Current salary via broad word alias"
+        );
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/784",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["unanswered_questions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            report["approvals_needing_exact_question"],
+            serde_json::json!([
+                {
+                    "key": "salary_expectation",
+                    "status": "needs the exact question"
+                },
+                {
+                    "key": "sponsorship_required",
+                    "status": "needs the exact question"
+                }
+            ])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_prefers_job_scope_over_global_across_punctuation_variants() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+        use job_applier_core::db::{init_db, upsert_application, ApplicationRecord};
+        use job_applier_core::queue::{enqueue_job, resolve_job, transition_job_state};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("scope_precedence.db");
+        init_db(Some(&db)).unwrap();
+        upsert_application(
+            &ApplicationRecord {
+                id: "app_scope_prec".into(),
+                company: "Acme Corp".into(),
+                title: "Rust Engineer".into(),
+                job_url: "https://boards.greenhouse.io/acme/jobs/785".into(),
+                platform: "Greenhouse".into(),
+                status: "pending".into(),
+                submission_type: "autonomous_browser".into(),
+                folder_name: "Acme_785".into(),
+                cv_filename: "cv.pdf".into(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: "2026-01-01 00:00:00".into(),
+                updated_at: "2026-01-01 00:00:00".into(),
+            },
+            Some(&db),
+        )
+        .unwrap();
+        let job_id = enqueue_job("app_scope_prec", "greenhouse", 0, Some(&db)).unwrap();
+        for (key, val, scope) in [
+            ("Work authorization?", "No", "global"),
+            ("Work authorization * (required):", "Yes", "job"),
+        ] {
+            transition_job_state(
+                &job_id,
+                "unknown_question",
+                None,
+                None,
+                Some("question"),
+                None,
+                None,
+                Some(&db),
+            )
+            .unwrap();
+            assert!(resolve_job(&job_id, "answer", val, key, scope, Some(&db)).unwrap());
+        }
+
+        let mut profile = serde_json::json!({});
+        let approved =
+            job_applier_core::queue::load_scoped_approved_answers_for_job(&job_id, Some(&db))
+                .unwrap();
+        super::merge_scoped_approved_answers(&mut profile, &approved);
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="work_auth">Work authorization</label>
+            <select id="work_auth" name="work_auth" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/785",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/785");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(r#"document.getElementById('work_auth').value"#);
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_val = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_val, "yes",
+            "job-specific work_auth=Yes must beat global work-auth=No"
+        );
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/785",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["fields"][0]["proposed_value"], "Yes");
+
+        // Unresolved same-scope tie with conflicting values must stay empty.
+        let tie_profile = serde_json::json!({
+            "approved_answers": {
+                "Work authorization?": "No",
+                "Work authorization *": "Yes"
+            }
+        });
+        let mut tie_session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let tie_safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/785",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(tie_session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let tie_fill = adapter
+            .fill_form(
+                &tie_session.page,
+                &tie_safety,
+                &tie_profile,
+                None,
+                "",
+                false,
+            )
+            .await
+            .unwrap();
+        let mut tie_eval = EvaluateParams::new(r#"document.getElementById('work_auth').value"#);
+        tie_eval.context_id = Some(tie_session.execution_context_id);
+        tie_eval.return_by_value = Some(true);
+        tie_eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let tie_val = tie_session
+            .page
+            .execute(tie_eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        tie_session.close().await.unwrap();
+        assert_eq!(
+            tie_val, "",
+            "same-scope conflicting punctuation variants must leave control empty"
+        );
+        let tie_report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/785",
+            &tie_profile,
+            "",
+            None,
+            &snapshot,
+            &tie_fill,
+        )
+        .unwrap();
+        assert_eq!(
+            tie_report["unanswered_questions"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_rejects_duplicate_option_values_and_arbitrary_numeric_option_ids(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Will you require sponsorship?": "Yes",
+                "Number of dependents": "1"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="sponsorship_required">Will you require sponsorship?</label>
+            <select id="sponsorship_required" name="sponsorship_required" required>
+                <option value="">-- Select --</option>
+                <option value="1">No</option>
+                <option value="1">Yes</option>
+            </select>
+            <label for="dependents">Number of dependents</label>
+            <select id="dependents" name="dependents" required>
+                <option value="">-- Select --</option>
+                <option value="1">None</option>
+                <option value="2">One</option>
+                <option value="3">Two</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/786",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/786");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                sponsorshipVal: document.getElementById('sponsorship_required').value,
+                dependentsVal: document.getElementById('dependents').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["sponsorshipVal"], "",
+            "duplicate option value='1' for both No and Yes must leave select empty"
+        );
+        assert_eq!(
+            dom_state["dependentsVal"], "",
+            "approval '1' must not match arbitrary option value='1' labeled None"
+        );
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/786",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["unanswered_questions"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn job_completed_event_redacts_free_text_question_keys_in_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("event_redaction.db");
+        job_applier_core::db::init_db(Some(&db)).unwrap();
+
+        let report = crate::adapters::AdapterFillReport {
+            adapter: "greenhouse".into(),
+            filled_fields: vec![
+                "email".into(),
+                "can we contact fixture@example.test about this job?".into(),
+            ],
+            filled_controls: vec![],
+            uploaded_cv: false,
+            submitted: false,
+            confirmation_text: None,
+        };
+        let details = super::job_completed_event_details(&report);
+        job_applier_core::queue::record_event(
+            Some("job_redact"),
+            Some("app_redact"),
+            "job_completed",
+            "INFO",
+            "filled_only",
+            "Filled 2 fields (submitted=false)",
+            Some(&details),
+            Some(&db),
+        )
+        .unwrap();
+
+        let conn = job_applier_core::db::get_connection(Some(&db)).unwrap();
+        let raw_json: String = conn
+            .query_row(
+                "SELECT details_json FROM automation_events WHERE job_id = 'job_redact' AND event_type = 'job_completed';",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !raw_json.contains("fixture@example.test"),
+            "free-text question key containing PII must not be stored in SQLite events: {raw_json}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed["filled_fields"], serde_json::json!(["email"]));
+        assert_eq!(parsed["custom_questions_filled_count"], 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_rejects_natively_invalid_input_values() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Years of experience": "99",
+                "Earliest start": "2020-01-01",
+                "Reference email": "No"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="years_experience">Years of experience</label>
+            <input id="years_experience" name="years_experience" type="number" min="0" max="50" required>
+            <label for="earliest_start">Earliest start</label>
+            <input id="earliest_start" name="earliest_start" type="date" min="2026-01-01" required>
+            <label for="ref_email">Reference email</label>
+            <input id="ref_email" name="ref_email" type="email" required>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/787",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/787");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                years: document.getElementById('years_experience').value,
+                start: document.getElementById('earliest_start').value,
+                email: document.getElementById('ref_email').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(dom_state["years"], "");
+        assert_eq!(dom_state["start"], "");
+        assert_eq!(dom_state["email"], "");
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/787",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(
+            report["unanswered_questions"].as_array().unwrap().len(),
+            3,
+            "all three natively invalid inputs must remain unanswered: {report}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_scopes_radios_by_form_and_tracks_shared_name_checkboxes_independently(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Work auth A": "Yes",
+                "Accept terms": "Yes",
+                "Accept privacy": "Yes"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body>
+            <form id="form_a">
+                <fieldset>
+                    <legend>Work auth A</legend>
+                    <label><input type="radio" id="a_yes" name="choice" value="yes" required> Yes</label>
+                    <label><input type="radio" id="a_no" name="choice" value="no" required> No</label>
+                </fieldset>
+                <fieldset>
+                    <legend>Select consents</legend>
+                    <label><input type="checkbox" id="c_terms" name="consents[]" value="terms" required> Accept terms</label>
+                    <label><input type="checkbox" id="c_privacy" name="consents[]" value="privacy" required> Accept privacy</label>
+                </fieldset>
+            </form>
+            <form id="form_b">
+                <fieldset>
+                    <legend>Relocation B</legend>
+                    <label><input type="radio" id="b_yes" name="choice" value="yes" required> Yes</label>
+                    <label><input type="radio" id="b_no" name="choice" value="no" required> No</label>
+                </fieldset>
+            </form>
+        </body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/788",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/788");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                aYes: document.getElementById('a_yes').checked,
+                bYes: document.getElementById('b_yes').checked,
+                terms: document.getElementById('c_terms').checked,
+                privacy: document.getElementById('c_privacy').checked
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(dom_state["aYes"], true);
+        assert_eq!(dom_state["bYes"], false);
+        assert_eq!(dom_state["terms"], true, "Terms checkbox must be checked");
+        assert_eq!(
+            dom_state["privacy"], true,
+            "Privacy checkbox must also be checked independently"
+        );
+
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/788",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        let unanswered = report["unanswered_questions"].as_array().unwrap();
+        assert_eq!(
+            unanswered.len(),
+            2,
+            "form_b radio controls must stay unanswered even though form_a shares name='choice': {report}"
+        );
+        assert_eq!(unanswered[0]["question_text"], "Relocation B");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_ashby_reserves_approved_textarea_before_generic_cover_letter_selector(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Notice period": "60 days"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="notice_period">Notice period</label>
+            <textarea id="notice_period" name="notice_period" required></textarea>
+            <label for="cover_letter">Cover letter</label>
+            <textarea id="cover_letter" name="cover_letter"></textarea>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://jobs.ashbyhq.com/acme/789",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://jobs.ashbyhq.com/acme/789");
+        let fill = adapter
+            .fill_form(
+                &session.page,
+                &safety,
+                &profile,
+                None,
+                "Dear hiring team,",
+                false,
+            )
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                notice: document.getElementById('notice_period').value,
+                cover: document.getElementById('cover_letter').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(dom_state["notice"], "60 days");
+        assert_eq!(dom_state["cover"], "Dear hiring team,");
+        let report = build_preview_report(
+            "https://jobs.ashbyhq.com/acme/789",
+            &profile,
+            "Dear hiring team,",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["fields"][0]["proposed_value"], "60 days");
+        assert_eq!(report["fields"][1]["proposed_value"], "Dear hiring team,");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_file_upload_only_marks_uploaded_file_control_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cv_path = dir.path().join("candidate_cv.pdf");
+        std::fs::write(&cv_path, b"%PDF-1.4\n").unwrap();
+
+        let profile = serde_json::json!({});
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="resume">Resume</label>
+            <input id="resume" name="resume" type="file" required>
+            <label for="transcript">Transcript</label>
+            <input id="transcript" name="transcript" type="file" required>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/790",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/790");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, Some(&cv_path), "", false)
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert!(fill.uploaded_cv);
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/790",
+            &profile,
+            "",
+            Some(&cv_path),
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        let fields = report["fields"].as_array().unwrap();
+        assert_eq!(fields[0]["proposed_value"], "candidate_cv.pdf");
+        assert_eq!(
+            fields[1]["proposed_value"],
+            serde_json::Value::Null,
+            "second file input (Transcript) must not inherit Resume upload: {report}"
+        );
+        let unanswered = report["unanswered_questions"].as_array().unwrap();
+        assert_eq!(
+            unanswered.len(),
+            1,
+            "unfilled required Transcript file input must stay unanswered: {report}"
+        );
+        assert_eq!(unanswered[0]["name"], "transcript");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_leaves_opposite_polarity_sponsorship_question_empty() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "sponsorship_required": "Yes",
+                "Will you now or in the future require visa sponsorship?": "Yes",
+                "Do you currently require visa sponsorship?": "No",
+                "Are you willing to relocate?": "Yes"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="sponsorship_q">Can you work without sponsorship?</label>
+            <select id="sponsorship_q" name="sponsorship_q" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="confirm_no_sponsorship">I confirm that visa sponsorship is not required</label>
+            <select id="confirm_no_sponsorship" name="confirm_no_sponsorship" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="current_sponsorship">Do you currently require visa sponsorship?</label>
+            <select id="current_sponsorship" name="current_sponsorship" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="future_sponsorship_q">Will you require visa sponsorship in the future?</label>
+            <select id="future_sponsorship_q" name="future_sponsorship_q" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="reloc_assist">Do you require relocation assistance?</label>
+            <select id="reloc_assist" name="reloc_assist" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="reloc_willing">Are you willing to relocate?</label>
+            <select id="reloc_willing" name="reloc_willing" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/791",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/791");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                withoutSponsorship: document.getElementById('sponsorship_q').value,
+                confirmNotRequired: document.getElementById('confirm_no_sponsorship').value,
+                currentSponsorship: document.getElementById('current_sponsorship').value,
+                futureSponsorship: document.getElementById('future_sponsorship_q').value,
+                relocAssist: document.getElementById('reloc_assist').value,
+                relocWilling: document.getElementById('reloc_willing').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(dom_state["withoutSponsorship"], "");
+        assert_eq!(
+            dom_state["confirmNotRequired"], "",
+            "'I confirm that visa sponsorship is not required' must stay empty without exact approval"
+        );
+        assert_eq!(dom_state["currentSponsorship"], "no");
+        assert_eq!(
+            dom_state["futureSponsorship"], "",
+            "current sponsorship approval must not fill future sponsorship question"
+        );
+        assert_eq!(
+            dom_state["relocAssist"], "",
+            "willing to relocate approval must not fill relocation assistance question"
+        );
+        assert_eq!(dom_state["relocWilling"], "yes");
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/791",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["unanswered_questions"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            report["approvals_needing_exact_question"],
+            serde_json::json!([
+                {
+                    "key": "sponsorship_required",
+                    "status": "needs the exact question"
+                }
+            ])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_job_checkbox_refusal_beats_global_group_approval_and_label_values_work(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <fieldset>
+                <legend>Select consents</legend>
+                <label><input type="checkbox" id="c_terms" name="consents[]" value="terms" required> Accept terms</label>
+                <label><input type="checkbox" id="c_privacy" name="consents[]" value="privacy" required> Accept privacy</label>
+            </fieldset>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let allow_mutation = || Ok(true);
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/792");
+
+        // Part A (blocker): global Select consents=Accept terms vs job-specific Accept terms=No -> stays unchecked.
+        let mut refusal_profile = serde_json::json!({});
+        super::merge_scoped_approved_answers(
+            &mut refusal_profile,
+            &[
+                job_applier_core::queue::ScopedApprovedAnswer {
+                    key: "Select consents".into(),
+                    value: "Accept terms".into(),
+                    scope_rank: 1,
+                },
+                job_applier_core::queue::ScopedApprovedAnswer {
+                    key: "Accept terms".into(),
+                    value: "No".into(),
+                    scope_rank: 3,
+                },
+            ],
+        );
+        let mut session_a = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let safety_a = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/792",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session_a.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let fill_a = adapter
+            .fill_form(
+                &session_a.page,
+                &safety_a,
+                &refusal_profile,
+                None,
+                "",
+                false,
+            )
+            .await
+            .unwrap();
+        let mut eval_a = EvaluateParams::new(
+            r#"({ terms: document.getElementById('c_terms').checked, privacy: document.getElementById('c_privacy').checked })"#,
+        );
+        eval_a.context_id = Some(session_a.execution_context_id);
+        eval_a.return_by_value = Some(true);
+        eval_a.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_a = session_a
+            .page
+            .execute(eval_a)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session_a.close().await.unwrap();
+        assert_eq!(
+            dom_a["terms"], false,
+            "job-specific terms=No must override global consents=Terms for physical checkbox"
+        );
+        assert_eq!(dom_a["privacy"], false);
+        let report_a = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/792",
+            &refusal_profile,
+            "",
+            None,
+            &snapshot,
+            &fill_a,
+        )
+        .unwrap();
+        assert_eq!(
+            report_a["unanswered_questions"].as_array().unwrap().len(),
+            2
+        );
+
+        // Part B: direct single-checkbox match requires a clear yes; non-boolean values stay unchecked.
+        let label_profile = serde_json::json!({
+            "approved_answers": {
+                "Accept terms": "Accept terms",
+                "Accept privacy": "Accept privacy"
+            }
+        });
+        let mut session_b = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let safety_b = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/792",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session_b.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let fill_b = adapter
+            .fill_form(&session_b.page, &safety_b, &label_profile, None, "", false)
+            .await
+            .unwrap();
+        let mut eval_b = EvaluateParams::new(
+            r#"({ terms: document.getElementById('c_terms').checked, privacy: document.getElementById('c_privacy').checked })"#,
+        );
+        eval_b.context_id = Some(session_b.execution_context_id);
+        eval_b.return_by_value = Some(true);
+        eval_b.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_b = session_b
+            .page
+            .execute(eval_b)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session_b.close().await.unwrap();
+        assert_eq!(
+            dom_b["terms"], false,
+            "non-boolean value on a single checkbox must stay unchecked"
+        );
+        assert_eq!(
+            dom_b["privacy"], false,
+            "non-boolean value on a single checkbox must stay unchecked"
+        );
+        let report_b = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/792",
+            &label_profile,
+            "",
+            None,
+            &snapshot,
+            &fill_b,
+        )
+        .unwrap();
+        assert_eq!(
+            report_b["unanswered_questions"].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_ashby_reserves_ambiguous_screening_textareas_before_cover_letter(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Notice period": "60 days"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="notice_a">Notice period</label>
+            <textarea id="notice_a" name="notice_a" required></textarea>
+            <label for="notice_b">Notice period</label>
+            <textarea id="notice_b" name="notice_b" required></textarea>
+            <label for="cover_letter">Cover letter</label>
+            <textarea id="cover_letter" name="cover_letter"></textarea>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://jobs.ashbyhq.com/acme/793",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://jobs.ashbyhq.com/acme/793");
+        let fill = adapter
+            .fill_form(
+                &session.page,
+                &safety,
+                &profile,
+                None,
+                "Dear hiring team,",
+                false,
+            )
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                noticeA: document.getElementById('notice_a').value,
+                noticeB: document.getElementById('notice_b').value,
+                cover: document.getElementById('cover_letter').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["noticeA"], "",
+            "first ambiguous notice_period textarea must stay reserved and empty"
+        );
+        assert_eq!(
+            dom_state["noticeB"], "",
+            "second ambiguous notice_period textarea must stay reserved and empty"
+        );
+        assert_eq!(
+            dom_state["cover"], "Dear hiring team,",
+            "generic Ashby textarea selector must skip reserved ambiguous screening textareas"
+        );
+        let report = build_preview_report(
+            "https://jobs.ashbyhq.com/acme/793",
+            &profile,
+            "Dear hiring team,",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["unanswered_questions"].as_array().unwrap().len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_blocks_short_keys_from_profile_fields_and_reports_them() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        // Profile has NO first_name; approvals contain legacy short keys first_name and authorized.
+        let mut profile = serde_json::json!({});
+        let mut answers = std::collections::HashMap::new();
+        answers.insert("first_name".to_string(), "Ada".to_string());
+        answers.insert("authorized".to_string(), "Yes".to_string());
+        super::merge_approved_answers(&mut profile, &answers);
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="first_employer">What is your first employer?</label>
+            <input id="first_employer" name="first_employer" type="text" required>
+            <label for="authorized_q">Authorized</label>
+            <select id="authorized_q" name="authorized_q" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://careers.example.test/jobs/801",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://careers.example.test/jobs/801");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                firstEmployer: document.getElementById('first_employer').value,
+                authorized: document.getElementById('authorized_q').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["firstEmployer"], "",
+            "first_name approval must never leak into profile fields or fill 'What is your first employer?'"
+        );
+        assert_eq!(
+            dom_state["authorized"], "",
+            "single-word legacy key 'authorized' must not fill 'Authorized'"
+        );
+        let report = build_preview_report(
+            "https://careers.example.test/jobs/801",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(
+            report["approvals_needing_exact_question"],
+            serde_json::json!([
+                { "key": "authorized", "status": "needs the exact question" },
+                { "key": "first_name", "status": "needs the exact question" }
+            ])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_rejects_hidden_or_conflicting_aria_labels() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Will you NOT need sponsorship?": "Yes"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <span id="dup_lbl" hidden>Will you NOT need sponsorship?</span>
+            <span id="dup_lbl">Will you need sponsorship?</span>
+            <label for="spons_q">Will you need sponsorship?</label>
+            <select id="spons_q" name="spons_q" aria-labelledby="dup_lbl" required>
+                <option value="">-- Select --</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/802",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/802");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(r#"document.getElementById('spons_q').value"#);
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_val = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_val, "",
+            "hidden or conflicting aria-labelledby must never reverse the visible prompt"
+        );
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/802",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["unanswered_questions"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_isolates_checkbox_and_radio_groups_and_rejects_duplicate_prompts(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Which office do you want?": "Berlin",
+                "Split question A": "Yes",
+                "Preferred office": "Berlin"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body>
+            <form id="f1">
+                <fieldset>
+                    <legend>Which office do you want?</legend>
+                    <label><input type="checkbox" id="want_lon" name="offices[]" value="lon"> London</label>
+                    <label><input type="checkbox" id="want_par" name="offices[]" value="par"> Paris</label>
+                </fieldset>
+                <fieldset>
+                    <legend>Split question A</legend>
+                    <label><input type="radio" id="split_a_yes" name="split_choice" value="yes"> Yes</label>
+                </fieldset>
+                <fieldset>
+                    <legend>Split question B</legend>
+                    <label><input type="radio" id="split_b_no" name="split_choice" value="no"> No</label>
+                </fieldset>
+                <fieldset>
+                    <legend>Preferred office</legend>
+                    <label><input type="checkbox" id="dup1_lon" name="pref1[]" value="lon"> London</label>
+                    <label><input type="checkbox" id="dup1_par" name="pref1[]" value="par"> Paris</label>
+                </fieldset>
+                <fieldset>
+                    <legend>Preferred office</legend>
+                    <label><input type="checkbox" id="dup2_ber" name="pref2[]" value="ber"> Berlin</label>
+                    <label><input type="checkbox" id="dup2_mad" name="pref2[]" value="mad"> Madrid</label>
+                </fieldset>
+            </form>
+            <form id="f2">
+                <fieldset>
+                    <legend>Which office do you refuse?</legend>
+                    <label><input type="checkbox" id="refuse_ber" name="offices[]" value="ber"> Berlin</label>
+                    <label><input type="checkbox" id="refuse_mad" name="offices[]" value="mad"> Madrid</label>
+                </fieldset>
+            </form>
+        </body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/803",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/803");
+        let _fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                refuseBer: document.getElementById('refuse_ber').checked,
+                splitAYes: document.getElementById('split_a_yes').checked,
+                dup2Ber: document.getElementById('dup2_ber').checked
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["refuseBer"], false,
+            "approval for 'Which office do you want?' must not check Berlin under 'Which office do you refuse?'"
+        );
+        assert_eq!(
+            dom_state["splitAYes"], false,
+            "radios sharing one name split across two legends must remain unchecked"
+        );
+        assert_eq!(
+            dom_state["dup2Ber"], false,
+            "duplicate checkbox prompts must stay empty even when only one group offers the option"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_resolves_checkbox_group_no_and_scope_conflicts_at_question_level(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <fieldset>
+                <legend>Need visa sponsorship?</legend>
+                <label><input type="checkbox" id="cb_yes" name="need_visa[]" value="yes"> Yes</label>
+                <label><input type="checkbox" id="cb_no" name="need_visa[]" value="no"> No</label>
+            </fieldset>
+            <fieldset>
+                <legend>Preferred region?</legend>
+                <label><input type="checkbox" id="reg_n" name="region[]" value="north"> North</label>
+                <label><input type="checkbox" id="reg_s" name="region[]" value="south"> South</label>
+            </fieldset>
+            <fieldset>
+                <legend>Conflict region?</legend>
+                <label><input type="checkbox" id="conf_n" name="conflict_region[]" value="north"> North</label>
+                <label><input type="checkbox" id="conf_s" name="conflict_region[]" value="south"> South</label>
+            </fieldset>
+        </form></body></html>"#;
+
+        let mut profile = serde_json::json!({});
+        super::merge_scoped_approved_answers(
+            &mut profile,
+            &[
+                job_applier_core::queue::ScopedApprovedAnswer {
+                    key: "Need visa sponsorship?".into(),
+                    value: "No".into(),
+                    scope_rank: 1,
+                },
+                job_applier_core::queue::ScopedApprovedAnswer {
+                    key: "Preferred region?".into(),
+                    value: "North".into(),
+                    scope_rank: 1,
+                },
+                job_applier_core::queue::ScopedApprovedAnswer {
+                    key: "Preferred region? *".into(),
+                    value: "South".into(),
+                    scope_rank: 3,
+                },
+                job_applier_core::queue::ScopedApprovedAnswer {
+                    key: "Conflict region?".into(),
+                    value: "North".into(),
+                    scope_rank: 1,
+                },
+                job_applier_core::queue::ScopedApprovedAnswer {
+                    key: "Conflict region? *".into(),
+                    value: "South".into(),
+                    scope_rank: 1,
+                },
+            ],
+        );
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/804",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/804");
+        let _fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                cbYes: document.getElementById('cb_yes').checked,
+                cbNo: document.getElementById('cb_no').checked,
+                regN: document.getElementById('reg_n').checked,
+                regS: document.getElementById('reg_s').checked,
+                confN: document.getElementById('conf_n').checked,
+                confS: document.getElementById('conf_s').checked
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(dom_state["cbYes"], false);
+        assert_eq!(
+            dom_state["cbNo"], true,
+            "approved 'No' on a Yes/No checkbox group must check the 'No' box"
+        );
+        assert_eq!(
+            dom_state["regN"], false,
+            "global North must not be checked when job-scoped South wins"
+        );
+        assert_eq!(dom_state["regS"], true);
+        assert_eq!(
+            dom_state["confN"], false,
+            "same-scope conflicting choices must check neither box"
+        );
+        assert_eq!(
+            dom_state["confS"], false,
+            "same-scope conflicting choices must check neither box"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_binds_field_id_to_snapshot_host_and_exact_case_sensitive_id()
+    {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        // Snapshot host is job-boards.greenhouse.io (after redirect from boards.greenhouse.io).
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "field:boards.greenhouse.io:WrongHost": "Yes",
+                "field:job-boards.greenhouse.io:ABC": "Yes",
+                "field:job-boards.greenhouse.io:NameOnly": "Yes"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="WrongHost">Wrong host field</label>
+            <input id="WrongHost" name="WrongHost" type="text">
+            <label for="abc">Lowercase id field</label>
+            <input id="abc" name="abc" type="text">
+            <label for="actual_id">Name only match field</label>
+            <input id="actual_id" name="NameOnly" type="text">
+            <label for="ABC">Exact id field</label>
+            <input id="ABC" name="other_name" type="text">
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://job-boards.greenhouse.io/acme/jobs/805",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter =
+            crate::adapters::select_adapter("https://job-boards.greenhouse.io/acme/jobs/805");
+        let _fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                wrongHost: document.getElementById('WrongHost').value,
+                lowerId: document.getElementById('abc').value,
+                nameOnly: document.getElementById('actual_id').value,
+                exactId: document.getElementById('ABC').value
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            super::resolve_snapshot_url(
+                Some("https://job-boards.greenhouse.io/acme/jobs/805"),
+                "https://boards.greenhouse.io/acme/jobs/805"
+            ),
+            "https://job-boards.greenhouse.io/acme/jobs/805"
+        );
+        assert_eq!(dom_state["wrongHost"], "");
+        assert_eq!(
+            dom_state["lowerId"], "",
+            "field-ID approval ABC must not match lowercase id='abc'"
+        );
+        assert_eq!(
+            dom_state["nameOnly"], "",
+            "field-ID approval must compare actual id, not name when id differs"
+        );
+        assert_eq!(
+            dom_state["exactId"], "Yes",
+            "exact case-sensitive id='ABC' on matching snapshot host must fill"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_rechecks_approval_expiry_at_fill_time() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+        use job_applier_core::db::{
+            get_connection, init_db, upsert_application, ApplicationRecord,
+        };
+        use job_applier_core::queue::{enqueue_job, resolve_job, transition_job_state};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fill_time_expiry.db");
+        init_db(Some(&db)).unwrap();
+        upsert_application(
+            &ApplicationRecord {
+                id: "app_fill_exp".into(),
+                company: "Acme Corp".into(),
+                title: "Rust Engineer".into(),
+                job_url: "https://boards.greenhouse.io/acme/jobs/806".into(),
+                platform: "Greenhouse".into(),
+                status: "pending".into(),
+                submission_type: "autonomous_browser".into(),
+                folder_name: "Acme_806".into(),
+                cv_filename: "cv.pdf".into(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: "2026-01-01 00:00:00".into(),
+                updated_at: "2026-01-01 00:00:00".into(),
+            },
+            Some(&db),
+        )
+        .unwrap();
+        let job_id = enqueue_job("app_fill_exp", "greenhouse", 0, Some(&db)).unwrap();
+        transition_job_state(
+            &job_id,
+            "unknown_question",
+            None,
+            None,
+            Some("question"),
+            None,
+            None,
+            Some(&db),
+        )
+        .unwrap();
+        assert!(resolve_job(
+            &job_id,
+            "answer",
+            "30 days",
+            "What is your notice period?",
+            "job",
+            Some(&db)
+        )
+        .unwrap());
+
+        // Simulate stale pre-launch profile loaded before the approval expired.
+        let mut stale_profile = serde_json::json!({});
+        let pre_launch =
+            job_applier_core::queue::load_scoped_approved_answers_for_job(&job_id, Some(&db))
+                .unwrap();
+        super::merge_scoped_approved_answers(&mut stale_profile, &pre_launch);
+
+        // Expire the approval in SQLite before fill time.
+        get_connection(Some(&db))
+            .unwrap()
+            .execute(
+                "UPDATE approved_answers SET expires_at = '2021-01-01 00:00:00' WHERE question_key = 'what is your notice period?';",
+                [],
+            )
+            .unwrap();
+
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="notice">What is your notice period?</label>
+            <input id="notice" name="notice" type="text" required>
+        </form></body></html>"#;
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let job = job_applier_core::queue::AutomationJob {
+            id: job_id.clone(),
+            app_id: "app_fill_exp".into(),
+            adapter: "greenhouse".into(),
+            adapter_version: "1.0.0".into(),
+            state: "filling".into(),
+            priority: 0,
+            lease_owner: Some("test-worker".into()),
+            lease_expires_at: None,
+            fencing_generation: 1,
+            checkpoint: None,
+            attempt_count: 1,
+            max_retries: 1,
+            next_retry_at: None,
+            error_code: None,
+            error_message: None,
+            is_cancelled: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let app_folder = dir.path().join("artifacts");
+        let allow_mutation = || Ok(true);
+        let live_page_clone = session.page.clone();
+        let input = super::OfflinePreviewInput {
+            live_page: &live_page_clone,
+            app_folder: &app_folder,
+            job_url: "https://boards.greenhouse.io/acme/jobs/806",
+            profile: &stale_profile,
+            cv_path: None,
+            cover_letter: "",
+            job: &job,
+            worker_id: "test-worker",
+            custom_db_path: Some(&db),
+            mutation_guard: &allow_mutation,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/806");
+        let (_fill, report, _png) =
+            super::fill_offline_preview(adapter.as_ref(), &input, &snapshot, &mut session)
+                .await
+                .unwrap();
+
+        let mut eval = EvaluateParams::new(r#"document.getElementById('notice').value"#);
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_val = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_val, "",
+            "approval that expired between pre-launch load and fill time must not be filled"
+        );
+        assert_eq!(report["unanswered_questions"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_treats_case_different_free_text_answers_as_conflict() {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({
+            "approved_answers": {
+                "Referral code": "ABC",
+                "Referral code *": "abc"
+            }
+        });
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="ref_code">Referral code</label>
+            <input id="ref_code" name="ref_code" type="text" required>
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://boards.greenhouse.io/acme/jobs/807",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://boards.greenhouse.io/acme/jobs/807");
+        let fill = adapter
+            .fill_form(&session.page, &safety, &profile, None, "", false)
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(r#"document.getElementById('ref_code').value"#);
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_val = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_val, "",
+            "case-different same-scope free-text answers ABC vs abc must conflict and leave field empty"
+        );
+        let report = build_preview_report(
+            "https://boards.greenhouse.io/acme/jobs/807",
+            &profile,
+            "",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        assert_eq!(report["unanswered_questions"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_chromium_preview_ashby_skips_unapproved_textarea_clears_placeholderless_select_and_reports_optional_unanswered(
+    ) {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+
+        let profile = serde_json::json!({});
+        let raw_html = r#"<!doctype html><html><body><form>
+            <label for="why_left">Why did you leave your last job?</label>
+            <textarea id="why_left" name="why_left"></textarea>
+            <label for="no_placeholder">Will you need relocation?</label>
+            <select id="no_placeholder" name="no_placeholder">
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+            </select>
+            <label for="opt_note">Optional referral note</label>
+            <input id="opt_note" name="opt_note" type="text">
+        </form></body></html>"#;
+
+        let snapshot = sanitize_snapshot_html(raw_html).unwrap();
+        let mut session = super::OfflinePreviewSession::launch(snapshot.html.clone())
+            .await
+            .unwrap();
+        let allow_mutation = || Ok(true);
+        let safety = crate::adapters::FillSafety {
+            expected_url: "https://jobs.ashbyhq.com/acme/808",
+            mutation_guard: &allow_mutation,
+            offline_preview: true,
+            context: crate::adapters::CandidateDataContext::OfflinePreview,
+            execution_context_id: Some(session.execution_context_id),
+            recorder: &super::NOOP_CANDIDATE_MUTATION_RECORDER,
+        };
+        let adapter = crate::adapters::select_adapter("https://jobs.ashbyhq.com/acme/808");
+        let fill = adapter
+            .fill_form(
+                &session.page,
+                &safety,
+                &profile,
+                None,
+                "Dear hiring team,",
+                false,
+            )
+            .await
+            .unwrap();
+
+        let mut eval = EvaluateParams::new(
+            r#"({
+                whyLeft: document.getElementById('why_left').value,
+                selectVal: document.getElementById('no_placeholder').value,
+                selectIdx: document.getElementById('no_placeholder').selectedIndex
+            })"#,
+        );
+        eval.context_id = Some(session.execution_context_id);
+        eval.return_by_value = Some(true);
+        eval.allow_unsafe_eval_blocked_by_csp = Some(true);
+        let dom_state = session
+            .page
+            .execute(eval)
+            .await
+            .unwrap()
+            .result
+            .result
+            .value
+            .unwrap();
+        session.close().await.unwrap();
+
+        assert_eq!(
+            dom_state["whyLeft"], "",
+            "Ashby cover letter must never fill an unapproved screening textarea"
+        );
+        assert_eq!(
+            dom_state["selectVal"], "",
+            "unmatched placeholderless select must be cleared instead of displaying implicit 'Yes'"
+        );
+        assert_eq!(dom_state["selectIdx"], -1);
+        let report = build_preview_report(
+            "https://jobs.ashbyhq.com/acme/808",
+            &profile,
+            "Dear hiring team,",
+            None,
+            &snapshot,
+            &fill,
+        )
+        .unwrap();
+        let unanswered = report["unanswered_questions"].as_array().unwrap();
+        assert_eq!(
+            unanswered.len(),
+            3,
+            "all 3 unmatched optional questions must appear in unanswered_questions: {report}"
         );
     }
 }

@@ -97,6 +97,8 @@ impl Drop for ExclusivePathGuard {
 pub enum DbError {
     #[error("storage coordination error: {0}")]
     Coordination(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("database busy, retry")]
     Busy,
     #[error(transparent)]

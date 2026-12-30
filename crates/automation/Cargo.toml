@@ -10,6 +10,7 @@ async-trait.workspace = true
 chrono.workspace = true
 chromiumoxide.workspace = true
 futures-util.workspace = true
+icu_normalizer.workspace = true
 job-applier-core.workspace = true
 job-applier-ops.workspace = true
 job-applier-resume.workspace = true

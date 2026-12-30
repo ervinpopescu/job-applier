@@ -1817,6 +1817,7 @@ dependencies = [
  "chromiumoxide",
  "chrono",
  "futures-util",
+ "icu_normalizer",
  "job-applier-core",
  "job-applier-ops",
  "job-applier-resume",
