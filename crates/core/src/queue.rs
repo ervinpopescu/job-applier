@@ -1380,6 +1380,46 @@ pub fn resolve_job(
     ) {
         return Ok(false);
     }
+    let answer_to_store = if resolution_type == "answer" {
+        let scope_trimmed = approved_scope.trim();
+        let effective_scope = if scope_trimmed.eq_ignore_ascii_case("job") {
+            format!("job:{actual_id}")
+        } else if scope_trimmed.eq_ignore_ascii_case("employer") {
+            let company: Option<String> = tx
+                .query_row(
+                    "SELECT company FROM applications WHERE id = ?1;",
+                    [&app_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            company
+                .as_deref()
+                .and_then(normalize_employer_scope_key)
+                .unwrap_or_else(|| format!("job:{actual_id}"))
+        } else if scope_trimmed.eq_ignore_ascii_case("global") || scope_trimmed.is_empty() {
+            "global".to_string()
+        } else {
+            return Err(DbError::InvalidInput(format!(
+                "unsupported approved_scope '{scope_trimmed}'"
+            )));
+        };
+        let normalized_key = canonical_approval_question_key(question_key);
+        let existing_status: Option<String> = tx
+            .query_row(
+                "SELECT approval_status FROM approved_answers WHERE question_key = ?1 AND scope = ?2;",
+                params![&normalized_key, &effective_scope],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_status.as_deref() == Some("revoked") {
+            return Err(DbError::InvalidInput(format!(
+                "approved answer '{normalized_key}' in scope '{effective_scope}' is revoked"
+            )));
+        }
+        Some((normalized_key, effective_scope))
+    } else {
+        None
+    };
     let now = now_local_str();
     let updated = tx.execute(
         "UPDATE automation_jobs SET state = 'ready', is_cancelled = 0, lease_owner = NULL,
@@ -1391,21 +1431,29 @@ pub fn resolve_job(
     if updated != 1 {
         return Ok(false);
     }
-    if resolution_type == "answer" {
+    if let Some((normalized_key, effective_scope)) = answer_to_store {
         let answer_id = format!("ans_{}", Uuid::new_v4().simple());
         tx.execute(
             "INSERT INTO approved_answers (
                  id, question_key, answer_value, provenance, sensitivity_class, scope,
-                 approval_status, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, 'manual_approval', 'standard', ?4, 'approved', ?5, ?5)
+                 approval_status, expires_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'manual_approval', 'standard', ?4, 'approved', NULL, ?5, ?5)
              ON CONFLICT(question_key, scope) DO UPDATE SET
-                 answer_value = excluded.answer_value, revision = approved_answers.revision + 1,
+                 answer_value = excluded.answer_value,
+                 expires_at = CASE
+                     WHEN approved_answers.expires_at IS NOT NULL
+                          AND trim(approved_answers.expires_at) != ''
+                          AND datetime(approved_answers.expires_at) <= datetime('now')
+                     THEN NULL
+                     ELSE approved_answers.expires_at
+                 END,
+                 revision = approved_answers.revision + 1,
                  updated_at = excluded.updated_at;",
             params![
                 answer_id,
-                question_key.trim().to_lowercase(),
+                normalized_key,
                 answer_value.trim(),
-                approved_scope,
+                effective_scope,
                 now
             ],
         )?;
@@ -1426,6 +1474,198 @@ pub fn resolve_job(
     }
     tx.commit()?;
     Ok(true)
+}
+
+fn canonical_approval_question_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("field:")
+        .or_else(|| trimmed.strip_prefix("FIELD:"))
+    {
+        if let Some((site, field_id)) = rest.split_once(':') {
+            let site = site.trim().to_ascii_lowercase();
+            let field_id = field_id.trim();
+            if !site.is_empty() && !field_id.is_empty() {
+                return format!("field:{site}:{field_id}");
+            }
+        }
+    }
+    trimmed.to_lowercase()
+}
+
+fn normalize_employer_scope_key(company: &str) -> Option<String> {
+    let mut canonical = String::new();
+    let mut prev_ws = true;
+    for ch in company.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                canonical.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                canonical.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    let canonical = canonical.trim();
+    let placeholder_check: String = canonical
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    if canonical.is_empty()
+        || matches!(
+            placeholder_check.trim_matches('_'),
+            "unknown"
+                | "unknown_company"
+                | "n_a"
+                | "na"
+                | "none"
+                | "null"
+                | "tbd"
+                | "confidential"
+                | "anonymous"
+                | "not_specified"
+                | "unspecified"
+                | "missing"
+                | "unlisted"
+        )
+    {
+        return None;
+    }
+    let mut encoded = String::with_capacity(canonical.len() + 16);
+    encoded.push_str("employer:");
+    for byte in canonical.as_bytes() {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+            encoded.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut encoded, "%{byte:02x}");
+        }
+    }
+    Some(encoded)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedApprovedAnswer {
+    pub key: String,
+    pub value: String,
+    /// Scope precedence rank: 1 = global, 2 = employer, 3 = job.
+    pub scope_rank: u8,
+}
+
+/// Loads non-expired approved screening replies applicable to `job_id` while
+/// preserving each answer's scope rank (`3 = job > 2 = employer > 1 = global`).
+pub fn load_scoped_approved_answers_for_job(
+    job_id: &str,
+    custom_path: Option<&Path>,
+) -> Result<Vec<ScopedApprovedAnswer>, DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    let job_scope = format!("job:{job_id}");
+    let employer_scope = conn
+        .query_row(
+            "SELECT a.company
+             FROM automation_jobs j
+             JOIN applications a ON a.id = j.app_id
+             WHERE j.id = ?1;",
+            [job_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .as_deref()
+        .and_then(normalize_employer_scope_key);
+
+    let mut by_key: std::collections::HashMap<String, ScopedApprovedAnswer> =
+        std::collections::HashMap::new();
+    let mut collect_rows = |rows: Vec<(String, String, u8)>| {
+        for (key, value, scope_rank) in rows {
+            let norm_key = canonical_approval_question_key(&key);
+            let norm_val = value.trim().to_string();
+            if !norm_key.is_empty() && !norm_val.is_empty() {
+                by_key.insert(
+                    norm_key.clone(),
+                    ScopedApprovedAnswer {
+                        key: norm_key,
+                        value: norm_val,
+                        scope_rank,
+                    },
+                );
+            }
+        }
+    };
+
+    if let Some(emp_scope) = employer_scope {
+        let mut stmt = conn.prepare(
+            "SELECT question_key, answer_value,
+                    CASE
+                        WHEN scope = 'global' THEN 1
+                        WHEN scope = ?1 THEN 2
+                        ELSE 3
+                    END AS scope_rank
+             FROM approved_answers
+             WHERE approval_status = 'approved'
+               AND (expires_at IS NULL OR trim(expires_at) = '' OR datetime(expires_at) > datetime('now'))
+               AND scope IN ('global', ?1, ?2)
+             ORDER BY scope_rank ASC, revision ASC;",
+        )?;
+        let rows = stmt
+            .query_map(params![emp_scope, job_scope], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u8>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        collect_rows(rows);
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT question_key, answer_value,
+                    CASE
+                        WHEN scope = 'global' THEN 1
+                        ELSE 3
+                    END AS scope_rank
+             FROM approved_answers
+             WHERE approval_status = 'approved'
+               AND (expires_at IS NULL OR trim(expires_at) = '' OR datetime(expires_at) > datetime('now'))
+               AND scope IN ('global', ?1)
+             ORDER BY scope_rank ASC, revision ASC;",
+        )?;
+        let rows = stmt
+            .query_map([job_scope], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u8>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        collect_rows(rows);
+    }
+
+    let mut out: Vec<ScopedApprovedAnswer> = by_key.into_values().collect();
+    out.sort_by(|a, b| {
+        b.scope_rank
+            .cmp(&a.scope_rank)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    Ok(out)
+}
+
+/// Loads non-expired approved screening replies applicable to `job_id`, preferring
+/// job-scoped answers over employer-scoped (matched by normalized employer key)
+/// over global answers.
+pub fn load_approved_answers_for_job(
+    job_id: &str,
+    custom_path: Option<&Path>,
+) -> Result<std::collections::HashMap<String, String>, DbError> {
+    let scoped = load_scoped_approved_answers_for_job(job_id, custom_path)?;
+    Ok(scoped
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect())
 }
 
 pub fn operator_transition_job_state(
@@ -2210,5 +2450,684 @@ mod takeover_tests {
         let rc = get_existing_runtime_control(Some(&existing)).unwrap();
         assert!(!rc.browser_active);
         assert!(rc.browser_is_closed);
+    }
+
+    #[test]
+    fn job_scoped_approved_answers_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("job_answers.db");
+        init_db(Some(&db)).unwrap();
+
+        let make_job = |app_id: &str| {
+            crate::db::upsert_application(
+                &crate::db::ApplicationRecord {
+                    id: app_id.into(),
+                    company: "Acme".into(),
+                    title: "Engineer".into(),
+                    job_url: format!("https://example.test/jobs/{app_id}"),
+                    platform: "greenhouse".into(),
+                    status: "pending".into(),
+                    submission_type: "manual".into(),
+                    folder_name: app_id.into(),
+                    cv_filename: "cv.pdf".into(),
+                    has_cover_letter: false,
+                    proof_screenshot: String::new(),
+                    notes: String::new(),
+                    has_artifacts: false,
+                    created_at: "2026-01-01 00:00:00".into(),
+                    updated_at: "2026-01-01 00:00:00".into(),
+                },
+                Some(&db),
+            )
+            .unwrap();
+            let jid = enqueue_job(app_id, "greenhouse", 0, Some(&db)).unwrap();
+            transition_job_state(
+                &jid,
+                "unknown_question",
+                None,
+                None,
+                Some("question"),
+                None,
+                None,
+                Some(&db),
+            )
+            .unwrap();
+            jid
+        };
+
+        let j1 = make_job("app_a");
+        let j2 = make_job("app_b");
+
+        assert!(resolve_job(&j1, "answer", "Yes", "work_auth", "job", Some(&db)).unwrap());
+        assert!(resolve_job(&j2, "answer", "No", "work_auth", "job", Some(&db)).unwrap());
+
+        let a1 = load_approved_answers_for_job(&j1, Some(&db)).unwrap();
+        let a2 = load_approved_answers_for_job(&j2, Some(&db)).unwrap();
+        assert_eq!(a1.get("work_auth").map(String::as_str), Some("Yes"));
+        assert_eq!(a2.get("work_auth").map(String::as_str), Some("No"));
+    }
+
+    #[test]
+    fn employer_scoped_approved_answers_are_isolated_per_normalized_employer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("employer_answers.db");
+        init_db(Some(&db)).unwrap();
+
+        let make_job = |app_id: &str, company: &str| {
+            crate::db::upsert_application(
+                &crate::db::ApplicationRecord {
+                    id: app_id.into(),
+                    company: company.into(),
+                    title: "Engineer".into(),
+                    job_url: format!("https://example.test/jobs/{app_id}"),
+                    platform: "greenhouse".into(),
+                    status: "pending".into(),
+                    submission_type: "manual".into(),
+                    folder_name: app_id.into(),
+                    cv_filename: "cv.pdf".into(),
+                    has_cover_letter: false,
+                    proof_screenshot: String::new(),
+                    notes: String::new(),
+                    has_artifacts: false,
+                    created_at: "2026-01-01 00:00:00".into(),
+                    updated_at: "2026-01-01 00:00:00".into(),
+                },
+                Some(&db),
+            )
+            .unwrap();
+            let jid = enqueue_job(app_id, "greenhouse", 0, Some(&db)).unwrap();
+            transition_job_state(
+                &jid,
+                "unknown_question",
+                None,
+                None,
+                Some("question"),
+                None,
+                None,
+                Some(&db),
+            )
+            .unwrap();
+            jid
+        };
+
+        let acme_1 = make_job("app_acme_1", "Acme Corp");
+        let acme_2 = make_job("app_acme_2", "  ACME   corp ");
+        let beta_1 = make_job("app_beta_1", "Beta Labs");
+        let gamma_1 = make_job("app_gamma_1", "Gamma LLC");
+
+        // Global baseline answer.
+        assert!(resolve_job(
+            &gamma_1,
+            "answer",
+            "GlobalDefault",
+            "sponsorship",
+            "global",
+            Some(&db)
+        )
+        .unwrap());
+        // Employer-scoped answer for Acme and a different one for Beta.
+        assert!(resolve_job(
+            &acme_1,
+            "answer",
+            "No-Acme",
+            "sponsorship",
+            "employer",
+            Some(&db)
+        )
+        .unwrap());
+        assert!(resolve_job(
+            &beta_1,
+            "answer",
+            "Yes-Beta",
+            "sponsorship",
+            "employer",
+            Some(&db)
+        )
+        .unwrap());
+        assert!(resolve_job(
+            &acme_2,
+            "answer",
+            "AcmeOnlyNotice",
+            "notice_period",
+            "employer",
+            Some(&db)
+        )
+        .unwrap());
+
+        // Acme jobs share normalized employer scope; Beta does not overwrite Acme; Gamma sees only global.
+        let ans_acme_1 = load_approved_answers_for_job(&acme_1, Some(&db)).unwrap();
+        let ans_acme_2 = load_approved_answers_for_job(&acme_2, Some(&db)).unwrap();
+        let ans_beta = load_approved_answers_for_job(&beta_1, Some(&db)).unwrap();
+        let ans_gamma = load_approved_answers_for_job(&gamma_1, Some(&db)).unwrap();
+
+        assert_eq!(
+            ans_acme_1.get("sponsorship").map(String::as_str),
+            Some("No-Acme")
+        );
+        assert_eq!(
+            ans_acme_2.get("sponsorship").map(String::as_str),
+            Some("No-Acme")
+        );
+        assert_eq!(
+            ans_acme_1.get("notice_period").map(String::as_str),
+            Some("AcmeOnlyNotice")
+        );
+        assert_eq!(
+            ans_beta.get("sponsorship").map(String::as_str),
+            Some("Yes-Beta")
+        );
+        assert_eq!(ans_beta.get("notice_period"), None);
+        assert_eq!(
+            ans_gamma.get("sponsorship").map(String::as_str),
+            Some("GlobalDefault")
+        );
+        assert_eq!(ans_gamma.get("notice_period"), None);
+
+        // Job-scoped answer overrides employer-scoped answer for that single job only.
+        transition_job_state(
+            &acme_2,
+            "unknown_question",
+            None,
+            None,
+            Some("question"),
+            None,
+            None,
+            Some(&db),
+        )
+        .unwrap();
+        assert!(resolve_job(
+            &acme_2,
+            "answer",
+            "JobOverride",
+            "sponsorship",
+            "job",
+            Some(&db)
+        )
+        .unwrap());
+        assert_eq!(
+            load_approved_answers_for_job(&acme_2, Some(&db))
+                .unwrap()
+                .get("sponsorship")
+                .map(String::as_str),
+            Some("JobOverride")
+        );
+        assert_eq!(
+            load_approved_answers_for_job(&acme_1, Some(&db))
+                .unwrap()
+                .get("sponsorship")
+                .map(String::as_str),
+            Some("No-Acme")
+        );
+
+        // Blank company names fall back to job scope so they never leak across unrelated jobs.
+        let blank_1 = make_job("app_blank_1", "   ");
+        let blank_2 = make_job("app_blank_2", "---");
+        assert!(resolve_job(
+            &blank_1,
+            "answer",
+            "BlankOnly",
+            "custom_q",
+            "employer",
+            Some(&db)
+        )
+        .unwrap());
+        assert_eq!(
+            load_approved_answers_for_job(&blank_1, Some(&db))
+                .unwrap()
+                .get("custom_q")
+                .map(String::as_str),
+            Some("BlankOnly")
+        );
+        assert_eq!(
+            load_approved_answers_for_job(&blank_2, Some(&db))
+                .unwrap()
+                .get("custom_q"),
+            None
+        );
+    }
+
+    #[test]
+    fn unknown_company_placeholder_falls_back_to_job_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("unknown_company.db");
+        init_db(Some(&db)).unwrap();
+
+        let make_job = |app_id: &str, company: &str| {
+            crate::db::upsert_application(
+                &crate::db::ApplicationRecord {
+                    id: app_id.into(),
+                    company: company.into(),
+                    title: "Engineer".into(),
+                    job_url: format!("https://example.test/jobs/{app_id}"),
+                    platform: "greenhouse".into(),
+                    status: "pending".into(),
+                    submission_type: "autonomous_browser".into(),
+                    folder_name: app_id.into(),
+                    cv_filename: "cv.pdf".into(),
+                    has_cover_letter: false,
+                    proof_screenshot: String::new(),
+                    notes: String::new(),
+                    has_artifacts: false,
+                    created_at: "2026-01-01 00:00:00".into(),
+                    updated_at: "2026-01-01 00:00:00".into(),
+                },
+                Some(&db),
+            )
+            .unwrap();
+            let job_id = enqueue_job(app_id, "greenhouse", 0, Some(&db)).unwrap();
+            transition_job_state(
+                &job_id,
+                "unknown_question",
+                None,
+                None,
+                Some("question"),
+                None,
+                None,
+                Some(&db),
+            )
+            .unwrap();
+            job_id
+        };
+
+        let job_a = make_job("app_unk_a", "Unknown");
+        let job_b = make_job("app_unk_b", "Unknown");
+
+        assert!(resolve_job(
+            &job_a,
+            "answer",
+            "Yes",
+            "sponsorship_required",
+            "employer",
+            Some(&db)
+        )
+        .unwrap());
+        assert_eq!(
+            load_approved_answers_for_job(&job_b, Some(&db))
+                .unwrap()
+                .get("sponsorship_required"),
+            None,
+            "unrelated job with Unknown company must not inherit another job's employer approval"
+        );
+
+        assert!(resolve_job(
+            &job_b,
+            "answer",
+            "No",
+            "sponsorship_required",
+            "employer",
+            Some(&db)
+        )
+        .unwrap());
+        assert_eq!(
+            load_approved_answers_for_job(&job_a, Some(&db))
+                .unwrap()
+                .get("sponsorship_required")
+                .map(String::as_str),
+            Some("Yes"),
+            "approving No for unrelated Unknown-company job B must not overwrite job A"
+        );
+        assert_eq!(
+            load_approved_answers_for_job(&job_b, Some(&db))
+                .unwrap()
+                .get("sponsorship_required")
+                .map(String::as_str),
+            Some("No")
+        );
+    }
+
+    #[test]
+    fn expired_approved_answers_are_excluded_for_known_and_blank_employers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("expired_answers.db");
+        init_db(Some(&db)).unwrap();
+
+        let make_job = |app_id: &str, company: &str| {
+            crate::db::upsert_application(
+                &crate::db::ApplicationRecord {
+                    id: app_id.into(),
+                    company: company.into(),
+                    title: "Engineer".into(),
+                    job_url: format!("https://example.test/jobs/{app_id}"),
+                    platform: "greenhouse".into(),
+                    status: "pending".into(),
+                    submission_type: "autonomous_browser".into(),
+                    folder_name: app_id.into(),
+                    cv_filename: "cv.pdf".into(),
+                    has_cover_letter: false,
+                    proof_screenshot: String::new(),
+                    notes: String::new(),
+                    has_artifacts: false,
+                    created_at: "2026-01-01 00:00:00".into(),
+                    updated_at: "2026-01-01 00:00:00".into(),
+                },
+                Some(&db),
+            )
+            .unwrap();
+            enqueue_job(app_id, "greenhouse", 0, Some(&db)).unwrap()
+        };
+
+        let known_job = make_job("app_exp_known", "Acme Corp");
+        let blank_job = make_job("app_exp_blank", "");
+        let conn = get_connection(Some(&db)).unwrap();
+        conn.execute(
+            "INSERT INTO approved_answers
+                (id, question_key, answer_value, provenance, sensitivity_class, scope, approval_status, expires_at, created_at, updated_at)
+             VALUES
+                ('a1', 'work_auth', 'Yes', 'manual_approval', 'standard', ?1, 'approved', '2021-01-01 00:00:00', '2020-01-01 00:00:00', '2020-01-01 00:00:00'),
+                ('a2', 'work_auth', 'No', 'manual_approval', 'standard', 'global', 'approved', NULL, '2025-01-01 00:00:00', '2025-01-01 00:00:00'),
+                ('a3', 'clearance', 'Yes', 'manual_approval', 'standard', 'employer:acme%20corp', 'approved', '2021-06-01T00:00:00Z', '2020-01-01 00:00:00', '2020-01-01 00:00:00'),
+                ('a4', 'notice_period', '90 days', 'manual_approval', 'standard', ?2, 'approved', '2021-01-01T00:00:00Z', '2020-01-01 00:00:00', '2020-01-01 00:00:00'),
+                ('a5', 'relocation_consent', 'Yes', 'manual_approval', 'standard', ?2, 'approved', '2099-01-01 00:00:00', '2025-01-01 00:00:00', '2025-01-01 00:00:00');",
+            params![format!("job:{known_job}"), format!("job:{blank_job}")],
+        )
+        .unwrap();
+
+        let known_answers = load_approved_answers_for_job(&known_job, Some(&db)).unwrap();
+        assert_eq!(
+            known_answers.get("work_auth").map(String::as_str),
+            Some("No"),
+            "expired job answer must be excluded before scope precedence"
+        );
+        assert_eq!(
+            known_answers.get("clearance"),
+            None,
+            "expired employer answer must be excluded"
+        );
+
+        let blank_answers = load_approved_answers_for_job(&blank_job, Some(&db)).unwrap();
+        assert_eq!(
+            blank_answers.get("notice_period"),
+            None,
+            "expired job answer on blank employer must be excluded"
+        );
+        assert_eq!(
+            blank_answers.get("relocation_consent").map(String::as_str),
+            Some("Yes"),
+            "unexpired future answer must remain active"
+        );
+    }
+
+    #[test]
+    fn resolve_job_rejects_unsupported_scope_and_revoked_row_reapproval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("resolve_validation.db");
+        init_db(Some(&db)).unwrap();
+        crate::db::upsert_application(
+            &crate::db::ApplicationRecord {
+                id: "app_res_val".into(),
+                company: "Acme Corp".into(),
+                title: "Rust Engineer".into(),
+                job_url: "https://boards.greenhouse.io/acme/jobs/909".into(),
+                platform: "Greenhouse".into(),
+                status: "pending".into(),
+                submission_type: "autonomous_browser".into(),
+                folder_name: "Acme_909".into(),
+                cv_filename: "cv.pdf".into(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: "2026-01-01 00:00:00".into(),
+                updated_at: "2026-01-01 00:00:00".into(),
+            },
+            Some(&db),
+        )
+        .unwrap();
+        let job_id = enqueue_job("app_res_val", "greenhouse", 0, Some(&db)).unwrap();
+        transition_job_state(
+            &job_id,
+            "unknown_question",
+            None,
+            None,
+            Some("question"),
+            None,
+            None,
+            Some(&db),
+        )
+        .unwrap();
+
+        // Unsupported scope must fail before requeueing the job.
+        assert!(
+            resolve_job(&job_id, "answer", "Yes", "work_auth", "other", Some(&db)).is_err(),
+            "unsupported approved_scope must return an error"
+        );
+        let state_after_bad_scope: String = get_connection(Some(&db))
+            .unwrap()
+            .query_row(
+                "SELECT state FROM automation_jobs WHERE id = ?1;",
+                [&job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            state_after_bad_scope, "unknown_question",
+            "job must not be requeued when scope is unsupported"
+        );
+
+        // Revoked row must not silently stay revoked while requeueing, nor silently restore permission.
+        get_connection(Some(&db))
+            .unwrap()
+            .execute(
+                "INSERT INTO approved_answers
+                    (id, question_key, answer_value, provenance, sensitivity_class, scope, approval_status, created_at, updated_at)
+                 VALUES ('rev1', 'work_auth', 'Yes', 'manual_approval', 'standard', 'employer:acme%20corp', 'revoked', '2026-01-01 00:00:00', '2026-01-01 00:00:00');",
+                [],
+            )
+            .unwrap();
+        assert!(
+            resolve_job(&job_id, "answer", "No", "work_auth", "employer", Some(&db)).is_err(),
+            "reapproving a revoked employer answer must fail explicitly rather than silently leaving it revoked or restoring it"
+        );
+        let (state_after_revoked, approval_status, revision): (String, String, i64) = {
+            let conn = get_connection(Some(&db)).unwrap();
+            let st: String = conn
+                .query_row(
+                    "SELECT state FROM automation_jobs WHERE id = ?1;",
+                    [&job_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let (status, rev): (String, i64) = conn
+                .query_row(
+                    "SELECT approval_status, revision FROM approved_answers WHERE id = 'rev1';",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            (st, status, rev)
+        };
+        assert_eq!(state_after_revoked, "unknown_question");
+        assert_eq!(approval_status, "revoked");
+        assert_eq!(revision, 1);
+    }
+
+    #[test]
+    fn renewing_expired_approved_answer_clears_expiry_and_takes_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("renew_expired.db");
+        init_db(Some(&db)).unwrap();
+        crate::db::upsert_application(
+            &crate::db::ApplicationRecord {
+                id: "app_renew".into(),
+                company: "Acme Corp".into(),
+                title: "Rust Engineer".into(),
+                job_url: "https://boards.greenhouse.io/acme/jobs/910".into(),
+                platform: "Greenhouse".into(),
+                status: "pending".into(),
+                submission_type: "autonomous_browser".into(),
+                folder_name: "Acme_910".into(),
+                cv_filename: "cv.pdf".into(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: false,
+                created_at: "2026-01-01 00:00:00".into(),
+                updated_at: "2026-01-01 00:00:00".into(),
+            },
+            Some(&db),
+        )
+        .unwrap();
+        let job_id = enqueue_job("app_renew", "greenhouse", 0, Some(&db)).unwrap();
+        transition_job_state(
+            &job_id,
+            "unknown_question",
+            None,
+            None,
+            Some("question"),
+            None,
+            None,
+            Some(&db),
+        )
+        .unwrap();
+        {
+            let conn = get_connection(Some(&db)).unwrap();
+            conn.execute(
+                "INSERT INTO approved_answers
+                    (id, question_key, answer_value, provenance, sensitivity_class, scope, approval_status, expires_at, created_at, updated_at)
+                 VALUES
+                    ('g1', 'work_auth', 'No', 'manual_approval', 'standard', 'global', 'approved', NULL, '2025-01-01 00:00:00', '2025-01-01 00:00:00'),
+                    ('j1', 'work_auth', 'No', 'manual_approval', 'standard', ?1, 'approved', '2021-01-01 00:00:00', '2020-01-01 00:00:00', '2020-01-01 00:00:00');",
+                params![format!("job:{job_id}")],
+            )
+            .unwrap();
+        }
+        assert!(resolve_job(&job_id, "answer", "Yes", "work_auth", "job", Some(&db)).unwrap());
+        let (expires_at, revision): (Option<String>, i64) = get_connection(Some(&db))
+            .unwrap()
+            .query_row(
+                "SELECT expires_at, revision FROM approved_answers WHERE id = 'j1';",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(revision, 2);
+        assert_eq!(
+            expires_at, None,
+            "renewing an expired answer must atomically clear the old expires_at"
+        );
+        let answers = load_approved_answers_for_job(&job_id, Some(&db)).unwrap();
+        assert_eq!(
+            answers.get("work_auth").map(String::as_str),
+            Some("Yes"),
+            "renewed job-specific answer must be returned and override global No"
+        );
+
+        // Changing an active approval with a future expiry date must keep its future expiry.
+        {
+            let conn = get_connection(Some(&db)).unwrap();
+            conn.execute(
+                "INSERT INTO approved_answers
+                    (id, question_key, answer_value, provenance, sensitivity_class, scope, approval_status, expires_at, created_at, updated_at)
+                 VALUES
+                    ('j2', 'notice period', '30 days', 'manual_approval', 'standard', ?1, 'approved', '2099-06-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00');",
+                params![format!("job:{job_id}")],
+            )
+            .unwrap();
+        }
+        transition_job_state(
+            &job_id,
+            "unknown_question",
+            None,
+            None,
+            Some("question"),
+            None,
+            None,
+            Some(&db),
+        )
+        .unwrap();
+        assert!(resolve_job(
+            &job_id,
+            "answer",
+            "60 days",
+            "notice period",
+            "job",
+            Some(&db)
+        )
+        .unwrap());
+        let (future_expiry, updated_val, future_rev): (Option<String>, String, i64) =
+            get_connection(Some(&db))
+                .unwrap()
+                .query_row(
+                    "SELECT expires_at, answer_value, revision FROM approved_answers WHERE id = 'j2';",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(updated_val, "60 days");
+        assert_eq!(future_rev, 2);
+        assert_eq!(
+            future_expiry.as_deref(),
+            Some("2099-06-01 00:00:00"),
+            "updating an active approval must preserve its future expiry date"
+        );
+    }
+
+    #[test]
+    fn distinct_employers_with_different_punctuation_do_not_share_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("employer_collision.db");
+        init_db(Some(&db)).unwrap();
+
+        let make_job = |app_id: &str, company: &str| {
+            crate::db::upsert_application(
+                &crate::db::ApplicationRecord {
+                    id: app_id.into(),
+                    company: company.into(),
+                    title: "Rust Engineer".into(),
+                    job_url: format!("https://boards.greenhouse.io/acme/jobs/{app_id}"),
+                    platform: "Greenhouse".into(),
+                    status: "pending".into(),
+                    submission_type: "autonomous_browser".into(),
+                    folder_name: format!("Folder_{app_id}"),
+                    cv_filename: "cv.pdf".into(),
+                    has_cover_letter: false,
+                    proof_screenshot: String::new(),
+                    notes: String::new(),
+                    has_artifacts: false,
+                    created_at: "2026-01-01 00:00:00".into(),
+                    updated_at: "2026-01-01 00:00:00".into(),
+                },
+                Some(&db),
+            )
+            .unwrap();
+            enqueue_job(app_id, "greenhouse", 0, Some(&db)).unwrap()
+        };
+
+        let job_plus = make_job("app_plus", "A+B Consulting");
+        let job_dash = make_job("app_dash", "A-B Consulting");
+        transition_job_state(
+            &job_plus,
+            "unknown_question",
+            None,
+            None,
+            Some("question"),
+            None,
+            None,
+            Some(&db),
+        )
+        .unwrap();
+        assert!(resolve_job(
+            &job_plus,
+            "answer",
+            "Yes",
+            "Are you willing to relocate?",
+            "employer",
+            Some(&db)
+        )
+        .unwrap());
+
+        let plus_answers = load_approved_answers_for_job(&job_plus, Some(&db)).unwrap();
+        let dash_answers = load_approved_answers_for_job(&job_dash, Some(&db)).unwrap();
+        assert_eq!(
+            plus_answers
+                .get("are you willing to relocate?")
+                .map(String::as_str),
+            Some("Yes")
+        );
+        assert_eq!(
+            dash_answers.get("are you willing to relocate?"),
+            None,
+            "A-B Consulting must never inherit A+B Consulting employer approvals"
+        );
     }
 }
