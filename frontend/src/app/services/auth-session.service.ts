@@ -8,6 +8,7 @@ export type DashboardSessionState = 'checking' | 'active' | 'expired' | 'signed_
 
 const AUTH_SYNC_CHANNEL = 'job_applier_auth_session';
 const AUTH_SYNC_STORAGE_KEY = 'job_applier_auth_sync_event';
+const LOCAL_SIGNED_OUT_STORAGE_KEY = 'job_applier_local_signed_out';
 
 /**
  * Validates that a redirect target is a strictly safe relative path on the same origin.
@@ -76,6 +77,32 @@ export class AuthSessionService {
     this.initMultiTabSync();
   }
 
+  private readLocalSignedOut(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      return localStorage.getItem(LOCAL_SIGNED_OUT_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  private writeLocalSignedOut(signedOut: boolean): void {
+    if (typeof window === 'undefined') return;
+    try {
+      if (signedOut) {
+        localStorage.setItem(LOCAL_SIGNED_OUT_STORAGE_KEY, '1');
+      } else {
+        localStorage.removeItem(LOCAL_SIGNED_OUT_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  hasPendingLocalSignOut(): boolean {
+    return this.readLocalSignedOut();
+  }
+
   private initMultiTabSync(): void {
     if (typeof window === 'undefined') return;
     if ('BroadcastChannel' in window) {
@@ -127,6 +154,7 @@ export class AuthSessionService {
       this.lastSyncNotice.set('Session expiry synced across tabs');
       this.notifyBlocked();
     } else if (type === 'restored') {
+      this.writeLocalSignedOut(false);
       this.lastSyncNotice.set('Session restored in another tab');
       this.refreshSession(false);
     }
@@ -162,31 +190,66 @@ export class AuthSessionService {
     }
   }
 
+  private applySessionStatus(
+    status: AuthSessionStatus,
+    broadcastOnRestore: boolean,
+    clearLocalSignOut = false,
+  ): void {
+    const wasBlocked = this.isSessionBlocked();
+    const wasPendingLocalSignOut = this.readLocalSignedOut();
+    this.lastKnownMode = status.mode;
+    if (status.mode !== 'local' || clearLocalSignOut) {
+      this.writeLocalSignedOut(false);
+    }
+    const stayLocallySignedOut =
+      status.mode === 'local' &&
+      (!status.authenticated || (!clearLocalSignOut && wasPendingLocalSignOut));
+    if (stayLocallySignedOut) {
+      this.writeLocalSignedOut(true);
+      this.session.set(null);
+      this.sessionState.set('signed_out');
+      this.authErrorMessage.set('Local dashboard session signed out. Sign back in when ready.');
+    } else if (status.authenticated) {
+      this.session.set(status);
+      this.sessionState.set('active');
+      this.authErrorMessage.set(null);
+    } else {
+      this.session.set(status);
+      this.sessionState.set('expired');
+      this.authErrorMessage.set('Dashboard session is not authenticated.');
+    }
+    this.isReauthenticating.set(false);
+    const isNowActive = this.sessionState() === 'active';
+    if (isNowActive && (wasBlocked || wasPendingLocalSignOut)) {
+      if (broadcastOnRestore && wasBlocked) this.broadcastSync('restored');
+      this.notifyRestored();
+    } else if (!isNowActive && !wasBlocked) {
+      this.notifyBlocked();
+    }
+  }
+
   refreshSession(broadcastOnRestore = true): void {
     this.isReauthenticating.set(true);
     this.api.getAuthSession().subscribe({
-      next: (status) => {
-        const wasBlocked = this.isSessionBlocked();
-        this.lastKnownMode = status.mode;
-        this.session.set(status);
-        this.sessionState.set(status.authenticated ? 'active' : 'expired');
-        this.authErrorMessage.set(
-          status.authenticated ? null : 'Dashboard session is not authenticated.',
-        );
-        this.isReauthenticating.set(false);
-        if (status.authenticated && wasBlocked) {
-          if (broadcastOnRestore) this.broadcastSync('restored');
-          this.notifyRestored();
-        }
-      },
+      next: (status) => this.applySessionStatus(status, broadcastOnRestore),
       error: (err: HttpErrorResponse) => {
         this.isReauthenticating.set(false);
+        if (err?.status === 401 || err?.status === 403) {
+          this.writeLocalSignedOut(false);
+          if (this.lastKnownMode === 'local') this.lastKnownMode = null;
+        }
         if (
           err?.status === 0 &&
           (this.session()?.mode ?? this.lastKnownMode) === 'cloudflare_access'
         ) {
           this.markSessionExpired(
             'Your edge authentication session may have expired (browser blocked a cross-origin login redirect). Re-authenticate to continue.',
+          );
+          return;
+        }
+        if (err?.status === 0 && this.readLocalSignedOut() && this.lastKnownMode === null) {
+          this.markSessionExpired(
+            'Unable to verify dashboard session. Re-authenticate to continue.',
           );
           return;
         }
@@ -276,6 +339,7 @@ export class AuthSessionService {
       next: (res) => {
         this.isSigningOut.set(false);
         this.lastKnownMode = res.mode;
+        if (res.mode === 'local') this.writeLocalSignedOut(true);
         this.session.set(null);
         this.sessionState.set('signed_out');
         this.authErrorMessage.set(
@@ -312,6 +376,32 @@ export class AuthSessionService {
     const mode = this.session()?.mode ?? this.lastKnownMode;
     if (mode !== 'local' && typeof window !== 'undefined') {
       window.location.assign(this.api.resolveUrl(safeTarget));
+      return;
+    }
+    if (mode === 'local' && this.sessionState() === 'signed_out') {
+      this.isReauthenticating.set(true);
+      this.api.restoreLocalSession().subscribe({
+        next: (status) => this.applySessionStatus(status, true, true),
+        error: (err: HttpErrorResponse) => {
+          this.isReauthenticating.set(false);
+          const status = err?.status ?? 0;
+          if (status === 404) {
+            this.writeLocalSignedOut(false);
+            this.lastKnownMode = null;
+            this.refreshSession(true);
+            return;
+          }
+          if (status === 401 || status === 403 || status === 0) {
+            this.writeLocalSignedOut(false);
+            this.lastKnownMode = null;
+            if (typeof window !== 'undefined') {
+              window.location.assign(this.api.resolveUrl(safeTarget));
+              return;
+            }
+          }
+          this.handleHttpAuthError(err);
+        },
+      });
       return;
     }
     this.refreshSession(true);

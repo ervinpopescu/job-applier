@@ -148,6 +148,10 @@ export interface ApplicationDetail {
   bookmarklet: string;
   proof_screenshot_url: string;
   fail_screenshot_url: string;
+  notes?: string;
+  status?: string;
+  platform?: string;
+  submission_type?: string;
 }
 
 export interface TrackerRecord {
@@ -158,6 +162,7 @@ export interface TrackerRecord {
   job_url: string;
   platform: string;
   status: string;
+  failed?: boolean;
   submission_type: string;
   cv_path?: string;
   proof_path?: string;

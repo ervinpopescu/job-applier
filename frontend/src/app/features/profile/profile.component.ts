@@ -307,7 +307,14 @@ import { DashboardStateService } from '../../services/dashboard-state.service';
                         type="number"
                         [ngModel]="salary.minimum ?? ''"
                         (ngModelChange)="patchSalaryNumber('minimum', $event)"
-                        class="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100 focus:outline-none focus:border-emerald-500"
+                        [attr.aria-invalid]="salaryError() ? 'true' : null"
+                        [attr.aria-describedby]="salaryError() ? 'profile-salary-error' : null"
+                        class="w-full rounded-xl bg-slate-950 border px-3 py-2 text-slate-100 focus:outline-none"
+                        [ngClass]="
+                          salaryError()
+                            ? 'border-rose-600'
+                            : 'border-slate-800 focus:border-emerald-500'
+                        "
                       />
                     </div>
                     <div>
@@ -322,7 +329,14 @@ import { DashboardStateService } from '../../services/dashboard-state.service';
                         type="number"
                         [ngModel]="salary.desired ?? ''"
                         (ngModelChange)="patchSalaryNumber('desired', $event)"
-                        class="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100 focus:outline-none focus:border-emerald-500"
+                        [attr.aria-invalid]="salaryError() ? 'true' : null"
+                        [attr.aria-describedby]="salaryError() ? 'profile-salary-error' : null"
+                        class="w-full rounded-xl bg-slate-950 border px-3 py-2 text-slate-100 focus:outline-none"
+                        [ngClass]="
+                          salaryError()
+                            ? 'border-rose-600'
+                            : 'border-slate-800 focus:border-emerald-500'
+                        "
                       />
                     </div>
                     <div>
@@ -356,6 +370,14 @@ import { DashboardStateService } from '../../services/dashboard-state.service';
                       />
                     </div>
                   </div>
+                  <p
+                    *ngIf="salaryError()"
+                    id="profile-salary-error"
+                    role="alert"
+                    class="text-[11px] text-rose-400"
+                  >
+                    {{ salaryError() }}
+                  </p>
                 </div>
               </ng-container>
               <ng-template #legacySalaryField>
@@ -556,12 +578,30 @@ export class ProfileComponent implements OnInit {
     return /^https?:\/\/.+/i.test(trimmed) ? null : 'Must start with http:// or https://';
   }
 
+  salaryError = computed(() => {
+    const p = this.state.profile();
+    if (!p) return null;
+    const salary = this.salaryObject(p);
+    if (!salary) return null;
+    if (
+      typeof salary.minimum === 'number' &&
+      typeof salary.desired === 'number' &&
+      Number.isFinite(salary.minimum) &&
+      Number.isFinite(salary.desired) &&
+      salary.minimum > salary.desired
+    ) {
+      return 'Minimum salary cannot exceed desired salary.';
+    }
+    return null;
+  });
+
   canSave = computed(() => {
     const p = this.state.profile();
     if (!p) return false;
     return (
       !this.nameError() &&
       !this.emailError() &&
+      !this.salaryError() &&
       !this.urlError(p.linkedin_url) &&
       !this.urlError(p.github_url) &&
       !this.urlError(p.portfolio_url)

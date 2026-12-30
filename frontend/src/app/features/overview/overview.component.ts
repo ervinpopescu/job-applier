@@ -113,6 +113,7 @@ import { DashboardStateService, type AppFilterKey } from '../../services/dashboa
 
       <!-- Worker Runtime Controls Bar -->
       <div
+        *ngIf="!state.isAutomationBannerVisible()"
         class="rounded-2xl bg-slate-900/80 border border-slate-800/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
       >
         <div class="flex items-center gap-3 min-w-0">
@@ -390,9 +391,10 @@ import { DashboardStateService, type AppFilterKey } from '../../services/dashboa
                 <input
                   type="checkbox"
                   [checked]="isSelected(app.id)"
+                  [disabled]="!state.canBatchQueue(app)"
                   (change)="toggleSelection(app.id)"
                   [attr.aria-label]="'Select ' + app.company"
-                  class="mt-0.5 rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-0"
+                  class="mt-0.5 rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-0 disabled:opacity-40"
                 />
                 <div class="min-w-0">
                   <h3 class="text-sm font-semibold text-slate-50 truncate">
@@ -456,25 +458,31 @@ import { DashboardStateService, type AppFilterKey } from '../../services/dashboa
                 Review
               </button>
               <button
-                *ngIf="isActionRequired(app)"
+                *ngIf="state.canResolveJob(app.job_id, app.job_state || app.automation_state)"
                 type="button"
-                (click)="state.openResolveModal(app.job_id || app.id)"
+                (click)="state.openResolveModal(app.job_id!)"
                 class="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
               >
                 Resolve
               </button>
               <button
-                *ngIf="isActionRequired(app)"
+                *ngIf="
+                  isActionRequired(app) &&
+                  state.canTakeoverJob(app.job_id, app.job_state || app.automation_state)
+                "
                 type="button"
-                (click)="openLiveView(app.job_id || undefined)"
+                (click)="openLiveView(app.job_id!)"
                 class="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-xs font-semibold transition"
               >
                 Takeover
               </button>
               <button
-                *ngIf="isActionRequired(app)"
+                *ngIf="
+                  isActionRequired(app) &&
+                  state.canSkipJob(app.job_id, app.job_state || app.automation_state)
+                "
                 type="button"
-                (click)="state.skipJob(app.job_id || app.id)"
+                (click)="state.skipJob(app.job_id!)"
                 class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition"
               >
                 Skip
@@ -488,7 +496,12 @@ import { DashboardStateService, type AppFilterKey } from '../../services/dashboa
                 Cancel
               </button>
               <button
-                *ngIf="!isActionRequired(app) && !isCancellable(app) && app.status !== 'applied'"
+                *ngIf="
+                  !isActionRequired(app) &&
+                  !isCancellable(app) &&
+                  app.status !== 'applied' &&
+                  !state.isFolderOnly(app)
+                "
                 type="button"
                 (click)="state.applyForJob(app.id, 'assisted')"
                 class="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 text-xs font-semibold transition"
@@ -499,7 +512,7 @@ import { DashboardStateService, type AppFilterKey } from '../../services/dashboa
 
             <div class="flex items-center gap-1">
               <button
-                *ngIf="app.status !== 'applied'"
+                *ngIf="app.status !== 'applied' && !state.isFolderOnly(app)"
                 type="button"
                 (click)="state.markDone(app)"
                 class="p-1.5 rounded-lg text-slate-400 hover:text-emerald-300 hover:bg-slate-800 transition"
@@ -519,6 +532,7 @@ import { DashboardStateService, type AppFilterKey } from '../../services/dashboa
                 <app-icon name="activity" className="w-3.5 h-3.5"></app-icon>
               </button>
               <button
+                *ngIf="!state.isFolderOnly(app)"
                 type="button"
                 (click)="state.deleteApp(app.id)"
                 class="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition"
@@ -581,6 +595,7 @@ export class OverviewComponent {
   }
 
   toggleSelection(id: string): void {
+    if (this.state.isFolderOnlyId(id)) return;
     this.state.selectedAppIds.update((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -598,12 +613,16 @@ export class OverviewComponent {
   }
 
   isActionRequired(app: ApplicationItem): boolean {
-    const js = (app.job_state || app.automation_state || '').toLowerCase();
+    const js = (app.job_state || app.automation_state || app.status || '').toLowerCase();
     return [
       'auth_required',
       'mfa_required',
       'captcha_required',
+      'manual',
+      'manual_takeover',
+      'site_changed',
       'unknown_question',
+      'action_required',
       'ambiguous_submission',
     ].includes(js);
   }

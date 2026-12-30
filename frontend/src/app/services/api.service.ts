@@ -143,6 +143,18 @@ export class ApiService {
     );
   }
 
+  updateApplicationNotes(
+    appId: string,
+    notes: string,
+  ): Observable<{ status: string; notes: string; message: string; state_revision?: number }> {
+    return this.http.post<{
+      status: string;
+      notes: string;
+      message: string;
+      state_revision?: number;
+    }>(this.resolveUrl(`/api/applications/${encodeURIComponent(appId)}/notes`), { notes });
+  }
+
   regenerateCv(
     appId: string,
     expectedCoverLetter?: string,
@@ -298,9 +310,9 @@ export class ApiService {
   ): Observable<Record<string, unknown>> {
     return this.http.post<Record<string, unknown>>(this.resolveUrl('/api/tracker/update-status'), {
       job_url: jobUrl,
-      ...(appId ? { app_id: appId } : {}),
       status,
       notes,
+      ...(appId?.trim() ? { app_id: appId } : {}),
     });
   }
 
@@ -309,8 +321,10 @@ export class ApiService {
     folderName = '',
     expectedStatus?: string,
     expectedRevision?: number,
+    appId?: string,
   ): Observable<Record<string, unknown>> {
     return this.http.post<Record<string, unknown>>(this.resolveUrl('/api/tracker/requeue'), {
+      ...(appId?.trim() ? { app_id: appId } : {}),
       job_url: jobUrl,
       folder_name: folderName,
       ...(expectedStatus ? { expected_status: expectedStatus } : {}),
@@ -320,6 +334,7 @@ export class ApiService {
 
   batchRequeue(payload: {
     items?: {
+      app_id?: string;
       job_url: string;
       folder_name: string;
       expected_status?: string;
@@ -428,6 +443,10 @@ export class ApiService {
     return this.http.post<SessionLogoutResponse>(this.resolveUrl('/api/auth/session/logout'), {});
   }
 
+  restoreLocalSession(): Observable<AuthSessionStatus> {
+    return this.http.post<AuthSessionStatus>(this.resolveUrl('/api/auth/session/login'), {});
+  }
+
   logoutPlatform(platform = 'all'): Observable<PlatformLogoutResponse> {
     return this.http.post<PlatformLogoutResponse>(this.resolveUrl('/api/auth/logout'), {
       platform,
@@ -500,13 +519,6 @@ export class ApiService {
   clearAllNotifications(): Observable<{ status: string; cleared_count: number; message: string }> {
     return this.http.delete<{ status: string; cleared_count: number; message: string }>(
       this.resolveUrl('/api/notifications'),
-    );
-  }
-
-  dispatchNotifications(): Observable<Record<string, unknown>> {
-    return this.http.post<Record<string, unknown>>(
-      this.resolveUrl('/api/notifications/dispatch'),
-      {},
     );
   }
 

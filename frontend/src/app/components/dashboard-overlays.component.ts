@@ -60,6 +60,7 @@ import { IconComponent } from './icon.component';
                 <span class="text-slate-400 font-normal">{{ detail.title }}</span>
               </h2>
               <a
+                *ngIf="isValidHttpUrl(detail.job_url); else missingJobUrl"
                 [href]="detail.job_url"
                 target="_blank"
                 rel="noopener noreferrer"
@@ -68,6 +69,11 @@ import { IconComponent } from './icon.component';
                 <span class="truncate">{{ detail.job_url }}</span>
                 <app-icon name="external-link" className="w-3 h-3 shrink-0"></app-icon>
               </a>
+              <ng-template #missingJobUrl>
+                <span class="text-xs text-slate-400 inline-block mt-0.5" aria-disabled="true">
+                  URL not found
+                </span>
+              </ng-template>
             </div>
             <div class="flex flex-wrap items-center gap-2 shrink-0">
               <button
@@ -80,6 +86,9 @@ import { IconComponent } from './icon.component';
                 <span>Copy Bookmarklet</span>
               </button>
               <button
+                *ngIf="
+                  (detail.status || '').toLowerCase() !== 'applied' && !isFolderOnlyDetail(detail)
+                "
                 type="button"
                 (click)="state.applyForJob(detail.id, 'assisted')"
                 class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition"
@@ -113,7 +122,7 @@ import { IconComponent } from './icon.component';
                   <button
                     type="button"
                     (click)="state.regenerateCv(detail.id)"
-                    [disabled]="state.isRegeneratingCv()[detail.id]"
+                    [disabled]="state.isRegeneratingCv()[detail.id] || isFolderOnlyDetail(detail)"
                     class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition disabled:opacity-50"
                   >
                     {{ state.isRegeneratingCv()[detail.id] ? 'Generating...' : 'Regenerate CV' }}
@@ -164,7 +173,7 @@ import { IconComponent } from './icon.component';
                     <button
                       type="button"
                       (click)="state.saveCoverLetter()"
-                      [disabled]="state.isSavingCoverLetter()"
+                      [disabled]="state.isSavingCoverLetter() || isFolderOnlyDetail(detail)"
                       class="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition disabled:opacity-50"
                     >
                       {{ state.isSavingCoverLetter() ? 'Saving...' : 'Save Letter' }}
@@ -174,9 +183,40 @@ import { IconComponent } from './icon.component';
                 <textarea
                   [ngModel]="state.coverLetterDraft()"
                   (ngModelChange)="state.coverLetterDraft.set($event)"
+                  [disabled]="isFolderOnlyDetail(detail)"
                   rows="12"
                   aria-label="Cover letter text"
-                  class="flex-1 w-full bg-slate-950 p-3.5 text-xs text-slate-200 leading-relaxed focus:outline-none resize-none"
+                  class="flex-1 w-full bg-slate-950 p-3.5 text-xs text-slate-200 leading-relaxed focus:outline-none resize-none disabled:opacity-60"
+                ></textarea>
+              </div>
+
+              <!-- Application Notes -->
+              <div class="rounded-xl border border-slate-800 bg-slate-950 overflow-hidden text-xs">
+                <div
+                  class="px-3 py-2 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2"
+                >
+                  <span class="font-medium text-slate-200">Notes</span>
+                  <button
+                    type="button"
+                    (click)="state.saveNotes()"
+                    [disabled]="state.isSavingNotes() || isFolderOnlyDetail(detail)"
+                    class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition disabled:opacity-50"
+                  >
+                    {{ state.isSavingNotes() ? 'Saving...' : 'Save Notes' }}
+                  </button>
+                </div>
+                <textarea
+                  [ngModel]="state.notesDraft()"
+                  (ngModelChange)="state.notesDraft.set($event)"
+                  [disabled]="isFolderOnlyDetail(detail)"
+                  rows="3"
+                  aria-label="Application notes"
+                  [placeholder]="
+                    isFolderOnlyDetail(detail)
+                      ? 'Notes are read-only for folder-only records.'
+                      : 'Add notes about this application...'
+                  "
+                  class="w-full bg-slate-950 p-3 text-xs text-slate-200 leading-relaxed focus:outline-none resize-none disabled:opacity-60"
                 ></textarea>
               </div>
 
@@ -507,6 +547,62 @@ import { IconComponent } from './icon.component';
         </div>
       </div>
 
+      <!-- Cancel Queued Job Confirmation Modal -->
+      <div
+        *ngIf="state.cancelJobModalId() as cancelJobId"
+        class="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/85 backdrop-blur-sm"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="cancel-job-dialog-title"
+        aria-describedby="cancel-job-dialog-desc"
+        (keydown)="trapFocus($event)"
+      >
+        <div
+          #activeDialog
+          tabindex="-1"
+          class="bg-slate-900 border border-slate-800 w-full max-w-md rounded-2xl overflow-hidden shadow-2xl focus:outline-none"
+        >
+          <div class="p-4 border-b border-slate-800 flex items-center justify-between gap-2">
+            <h2 id="cancel-job-dialog-title" class="text-sm font-semibold text-slate-100">
+              Cancel Queued Job
+            </h2>
+            <button
+              type="button"
+              (click)="state.dismissCancelJobModal()"
+              [disabled]="state.isCancellingJob()"
+              aria-label="Close cancel job confirmation"
+              class="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition disabled:opacity-50"
+            >
+              <app-icon name="x" className="w-4 h-4"></app-icon>
+            </button>
+          </div>
+          <div class="p-4 space-y-4 text-xs">
+            <p id="cancel-job-dialog-desc" class="text-slate-300 leading-relaxed">
+              Cancel queued job <span class="font-mono text-slate-100">{{ cancelJobId }}</span
+              >? The worker will not execute this queued run.
+            </p>
+            <div class="flex justify-end gap-2">
+              <button
+                type="button"
+                (click)="state.dismissCancelJobModal()"
+                [disabled]="state.isCancellingJob()"
+                class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition disabled:opacity-50"
+              >
+                Keep Job
+              </button>
+              <button
+                type="button"
+                (click)="state.confirmCancelJob()"
+                [disabled]="state.isCancellingJob()"
+                class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold transition disabled:opacity-50"
+              >
+                {{ state.isCancellingJob() ? 'Cancelling...' : 'Cancel Job' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Notifications Slide-Over Drawer -->
       <div
         *ngIf="state.notificationsDrawerOpen()"
@@ -660,6 +756,7 @@ export class DashboardOverlaysComponent {
         !this.authSession.isSessionBlocked() &&
         Boolean(
           this.state.selectedApp() ||
+          this.state.cancelJobModalId() ||
           this.state.resumeModalOpen() ||
           this.state.diagModalOpen() ||
           this.state.resolveModalOpen() ||
@@ -673,6 +770,21 @@ export class DashboardOverlaysComponent {
         queueMicrotask(() => el.focus?.());
       }
     });
+  }
+
+  isValidHttpUrl(url: string | null | undefined): boolean {
+    const trimmed = (url || '').trim();
+    if (!trimmed) return false;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  isFolderOnlyDetail(detail: { submission_type?: string }): boolean {
+    return this.state.isFolderOnly(detail);
   }
 
   trapFocus(event: KeyboardEvent): void {

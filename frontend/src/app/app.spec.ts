@@ -229,6 +229,17 @@ function makeApiMock() {
         cleared_cookies: ['CF_Authorization'],
       }),
     ),
+    restoreLocalSession: vi.fn(() =>
+      of({
+        authenticated: true,
+        mode: 'local' as 'local' | 'cloudflare_access',
+        identity: 'local-operator' as string | null,
+        expires_at: null as number | null,
+        expires_in: null as number | null,
+        sign_out_url: null as string | null,
+        reauth_url: '/',
+      }),
+    ),
     logoutPlatform: vi.fn((platform: string) =>
       of({
         status: 'logged_out',
@@ -595,6 +606,7 @@ describe('Modular App Shell & Feature Views', () => {
   let streamConnectedSig = signal(true);
 
   beforeEach(() => {
+    localStorage.clear();
     api = makeApiMock();
     streamConnectedSig = signal(true);
     vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -633,6 +645,7 @@ describe('Modular App Shell & Feature Views', () => {
 
   afterEach(() => {
     TestBed.inject(DashboardStateService).destroy();
+    localStorage.clear();
     vi.restoreAllMocks();
   });
 
@@ -712,7 +725,8 @@ describe('Modular App Shell & Feature Views', () => {
     state.pruneInactive();
     state.pruneNonEmea('EMEA');
 
-    expect(confirmSpy).toHaveBeenCalledTimes(9);
+    expect(confirmSpy).toHaveBeenCalledTimes(8);
+    expect(state.cancelJobModalId()).toBe('job_1');
     expect(api.deleteApplication).not.toHaveBeenCalled();
     expect(api.clearFailed).not.toHaveBeenCalled();
     expect(api.stopAutomation).not.toHaveBeenCalled();
@@ -739,6 +753,7 @@ describe('Modular App Shell & Feature Views', () => {
 
     api.cancelJob.mockReturnValueOnce(of({ status: 'ok', message: '', cancelled: false }));
     state.cancelJob('job_1');
+    state.confirmCancelJob();
     expect(state.toast().type).toBe('error');
   });
 
@@ -1764,7 +1779,7 @@ describe('Modular App Shell & Feature Views', () => {
     ) as HTMLInputElement;
     expect(rowCheckbox.disabled).toBe(true);
 
-    comp.toggleRowSelection(failedRow.job_url);
+    comp.toggleRowSelection(failedRow);
     comp.toggleSelectAll();
     state.sendSelectedTrackerToQueue([failedRow]);
     expect(api.batchRequeue).not.toHaveBeenCalled();
@@ -1778,7 +1793,7 @@ describe('Modular App Shell & Feature Views', () => {
       'tbody input[type="checkbox"]',
     ) as HTMLInputElement;
     expect(nextCheckbox.disabled).toBe(false);
-    comp.toggleRowSelection(appliedRow.job_url);
+    comp.toggleRowSelection(appliedRow);
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('Queue Selected (1)');
   });
@@ -1966,7 +1981,7 @@ describe('Modular App Shell & Feature Views', () => {
     expect(state.isTrackerFilterTransitioning()).toBe(true);
     expect(state.canLoadMoreTracker()).toBe(false);
 
-    state.selectedTrackerUrls.set(new Set([staleRow.job_url]));
+    state.selectedTrackerKeys.set(new Set([state.trackerRowKey(staleRow)]));
     state.sendSelectedTrackerToQueue([staleRow]);
     state.sendAllTrackerToQueue([staleRow], 'All time');
     state.loadMoreTracker();

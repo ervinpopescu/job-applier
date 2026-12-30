@@ -1,13 +1,17 @@
 import { CommonModule } from '@angular/common';
 import {
   Component,
+  type ElementRef,
   HostListener,
   type OnDestroy,
   type OnInit,
+  ViewChild,
+  computed,
   inject,
   signal,
 } from '@angular/core';
-import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { type Subscription, filter } from 'rxjs';
 import { DashboardOverlaysComponent } from './components/dashboard-overlays.component';
 import { IconComponent } from './components/icon.component';
 import type { NavSection } from './models/types';
@@ -51,17 +55,56 @@ export class App implements OnInit, OnDestroy {
   readonly authSession = inject(AuthSessionService);
   private router = inject(Router);
 
+  @ViewChild('mobileMenuButton') mobileMenuButton?: ElementRef<HTMLButtonElement>;
   readonly navItems = NAV_ITEMS;
   sidebarCollapsed = signal(false);
   mobileNavOpen = signal(false);
+  isDesktopViewport = signal(App.readIsDesktopViewport());
+  sidebarHidden = computed(() => !this.isDesktopViewport() && !this.mobileNavOpen());
+  currentUrl = signal(this.router.url);
+  isOnLiveView = computed(() => this.currentUrl().split(/[?#]/)[0] === '/live-view');
+  private routerSub: Subscription | null = null;
+  private desktopMediaQuery: MediaQueryList | null = null;
+  private readonly onDesktopMediaChange = (event: MediaQueryListEvent) => {
+    this.isDesktopViewport.set(event.matches);
+    if (event.matches) this.mobileNavOpen.set(false);
+  };
+
+  private static readIsDesktopViewport(): boolean {
+    if (typeof window === 'undefined') return true;
+    if (typeof window.matchMedia === 'function') {
+      return window.matchMedia('(min-width: 1024px)').matches;
+    }
+    return window.innerWidth >= 1024;
+  }
 
   ngOnInit(): void {
+    this.isDesktopViewport.set(App.readIsDesktopViewport());
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.desktopMediaQuery = window.matchMedia('(min-width: 1024px)');
+      this.desktopMediaQuery.addEventListener?.('change', this.onDesktopMediaChange);
+    }
+    this.currentUrl.set(this.router.url);
+    this.routerSub = this.router.events
+      .pipe(filter((event): event is NavigationEnd => event instanceof NavigationEnd))
+      .subscribe((event) => this.currentUrl.set(event.urlAfterRedirects));
     this.state.init();
   }
 
   ngOnDestroy(): void {
+    this.routerSub?.unsubscribe();
+    this.routerSub = null;
+    this.desktopMediaQuery?.removeEventListener?.('change', this.onDesktopMediaChange);
+    this.desktopMediaQuery = null;
     this.state.destroy();
     this.authSession.destroy();
+  }
+
+  @HostListener('window:resize')
+  onWindowResize(): void {
+    const desktop = App.readIsDesktopViewport();
+    this.isDesktopViewport.set(desktop);
+    if (desktop) this.mobileNavOpen.set(false);
   }
 
   toggleSidebar(): void {
@@ -119,7 +162,10 @@ export class App implements OnInit, OnDestroy {
   @HostListener('document:keydown', ['$event'])
   onKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
-      if (this.mobileNavOpen()) this.mobileNavOpen.set(false);
+      if (this.mobileNavOpen()) {
+        this.mobileNavOpen.set(false);
+        this.mobileMenuButton?.nativeElement.focus();
+      } else if (this.state.cancelJobModalId()) this.state.dismissCancelJobModal();
       else if (this.state.selectedApp()) this.state.closeReviewModal();
       else if (this.state.resumeModalOpen()) this.state.resumeModalOpen.set(false);
       else if (this.state.diagModalOpen()) this.state.diagModalOpen.set(false);
