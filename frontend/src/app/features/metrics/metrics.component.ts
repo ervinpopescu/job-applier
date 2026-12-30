@@ -136,8 +136,12 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
             {{ rangeStats().failed | number }}
           </div>
           <div class="mt-1 text-[11px] text-slate-400">
-            {{ state.automationFunnel()?.current_retry_wait_jobs ?? 0 }} retry wait,
-            {{ state.automationFunnel()?.current_permanent_failures ?? 0 }} permanent
+            {{
+              (state.automationFunnel()?.current_retry_wait_jobs ?? 0) +
+                (state.automationFunnel()?.job_states?.['failed_retryable'] ?? 0)
+            }}
+            retryable,
+            {{ state.automationFunnel()?.current_permanent_failures ?? 0 }} permanent jobs
           </div>
         </div>
       </div>
@@ -294,12 +298,18 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
               class="rounded-xl bg-slate-950 border border-slate-800 px-3 py-1.5 text-xs text-slate-300 focus:outline-none"
             >
               <option value="">All Statuses</option>
+              <option value="pending">Pending</option>
+              <option value="ready">Ready</option>
+              <option value="manual">Manual</option>
+              <option value="unknown_question">Unknown Question</option>
               <option value="applied">Applied</option>
               <option value="auto_filled">Auto-filled</option>
               <option value="filled_only">Filled Only</option>
               <option value="interviewing">Interviewing</option>
               <option value="skipped">Skipped</option>
               <option value="failed">Failed</option>
+              <option value="failed_retryable">Failed (Retryable)</option>
+              <option value="failed_permanent">Failed (Permanent)</option>
             </select>
           </div>
         </div>
@@ -379,21 +389,24 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
             </thead>
             <tbody class="divide-y divide-slate-800/60">
               <tr
-                *ngFor="let rec of visibleRecords(); trackBy: trackByUrl"
+                *ngFor="let rec of visibleRecords(); trackBy: trackByRecord"
                 class="hover:bg-slate-800/35 transition"
               >
                 <td class="py-3 px-4 text-center">
                   <input
                     type="checkbox"
-                    [checked]="isSelected(rec.job_url)"
+                    [checked]="isSelected(rec)"
                     [disabled]="state.isTrackerFilterTransitioning()"
-                    (change)="toggleRowSelection(rec.job_url)"
+                    (change)="toggleRowSelection(rec)"
                     [attr.aria-label]="'Select ' + (rec.company || 'record')"
                     class="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-0 disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </td>
-                <td class="py-3 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
-                  {{ rec.timestamp || '-' }}
+                <td
+                  class="py-3 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap"
+                  [title]="rec.timestamp || ''"
+                >
+                  {{ formatTimestamp(rec.timestamp) }}
                 </td>
                 <td class="py-3 px-4 font-semibold text-slate-100">
                   {{ rec.company || '-' }}
@@ -424,6 +437,9 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
                     class="rounded-lg bg-slate-950 border border-slate-800 px-2 py-1 text-[11px] text-slate-200 focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <option value="pending">Pending</option>
+                    <option value="ready">Ready</option>
+                    <option value="manual">Manual</option>
+                    <option value="unknown_question">Unknown Question</option>
                     <option value="applied">Applied</option>
                     <option value="auto_filled">Auto-filled</option>
                     <option value="filled_only">Filled Only</option>
@@ -432,6 +448,11 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
                     <option value="rejected">Rejected</option>
                     <option value="skipped">Skipped</option>
                     <option value="failed">Failed</option>
+                    <option value="failed_retryable">Failed (Retryable)</option>
+                    <option value="failed_permanent">Failed (Permanent)</option>
+                    <option *ngIf="!isKnownStatus(rec.status)" [value]="rec.status">
+                      {{ formatStatusLabel(rec.status) }}
+                    </option>
                   </select>
                 </td>
                 <td class="py-3 px-4 text-[11px] text-slate-400">
@@ -448,8 +469,9 @@ export type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
                   </button>
                   <button
                     type="button"
+                    [disabled]="state.isLoadingTracker() || state.isTrackerStatusUpdating(rec)"
                     (click)="state.requeueApp(rec)"
-                    class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] transition"
+                    class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] transition disabled:opacity-50"
                   >
                     Requeue
                   </button>
@@ -554,25 +576,25 @@ export class MetricsComponent implements OnInit {
 
   selectedVisibleRecords = computed(() => {
     if (this.state.isTrackerFilterTransitioning()) return [];
-    const selected = this.state.selectedTrackerUrls();
-    return this.visibleRecords().filter((r) => selected.has(r.job_url));
+    const selected = this.state.selectedTrackerKeys();
+    return this.visibleRecords().filter((r) => selected.has(this.state.trackerRowKey(r)));
   });
 
   setTimeRange(range: TimeRangeKey): void {
     if (this.timeRange() === range) return;
     this.timeRange.set(range);
-    const visibleUrls = new Set(this.visibleRecords().map((r) => r.job_url));
-    this.state.selectedTrackerUrls.update((prev) => {
+    const visibleKeys = new Set(this.visibleRecords().map((r) => this.state.trackerRowKey(r)));
+    this.state.selectedTrackerKeys.update((prev) => {
       const next = new Set<string>();
-      for (const url of prev) {
-        if (visibleUrls.has(url)) next.add(url);
+      for (const key of prev) {
+        if (visibleKeys.has(key)) next.add(key);
       }
       return next;
     });
   }
 
   isFolderOnly(rec: TrackerRecord): boolean {
-    return rec.submission_type === 'folder_applied' || (!rec.id && !rec.job_url);
+    return this.state.isFolderOnly(rec) || !rec.id?.trim();
   }
 
   onStatusChange(rec: TrackerRecord, nextStatus: string, selectEl?: HTMLSelectElement): void {
@@ -621,7 +643,7 @@ export class MetricsComponent implements OnInit {
     const applied = records.filter((r) =>
       ['applied', 'interviewing', 'offered'].includes((r.status || '').toLowerCase()),
     ).length;
-    const failed = records.filter((r) => (r.status || '').toLowerCase() === 'failed').length;
+    const failed = records.filter((r) => r.failed).length;
     return {
       total,
       applied,
@@ -721,16 +743,17 @@ export class MetricsComponent implements OnInit {
     }
   }
 
-  isSelected(url: string): boolean {
-    return this.state.selectedTrackerUrls().has(url);
+  isSelected(row: TrackerRecord): boolean {
+    return this.state.selectedTrackerKeys().has(this.state.trackerRowKey(row));
   }
 
-  toggleRowSelection(url: string): void {
+  toggleRowSelection(row: TrackerRecord): void {
     if (this.state.isTrackerFilterTransitioning()) return;
-    this.state.selectedTrackerUrls.update((prev) => {
+    this.state.selectedTrackerKeys.update((prev) => {
       const next = new Set(prev);
-      if (next.has(url)) next.delete(url);
-      else next.add(url);
+      const key = this.state.trackerRowKey(row);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   }
@@ -738,20 +761,64 @@ export class MetricsComponent implements OnInit {
   isAllSelected(): boolean {
     if (this.state.isTrackerFilterTransitioning()) return false;
     const rows = this.visibleRecords();
-    return rows.length > 0 && rows.every((r) => this.state.selectedTrackerUrls().has(r.job_url));
+    return rows.length > 0 && rows.every((r) => this.isSelected(r));
   }
 
   toggleSelectAll(): void {
     if (this.state.isTrackerFilterTransitioning()) return;
     const rows = this.visibleRecords();
     if (this.isAllSelected()) {
-      this.state.selectedTrackerUrls.set(new Set());
+      this.state.selectedTrackerKeys.set(new Set());
     } else {
-      this.state.selectedTrackerUrls.set(new Set(rows.map((r) => r.job_url)));
+      this.state.selectedTrackerKeys.set(new Set(rows.map((r) => this.state.trackerRowKey(r))));
     }
   }
 
-  trackByUrl(_index: number, rec: TrackerRecord): string {
-    return rec.id || rec.job_url || String(_index);
+  private static readonly KNOWN_STATUSES = new Set([
+    'pending',
+    'ready',
+    'manual',
+    'unknown_question',
+    'applied',
+    'auto_filled',
+    'filled_only',
+    'interviewing',
+    'offered',
+    'rejected',
+    'skipped',
+    'failed',
+    'failed_retryable',
+    'failed_permanent',
+  ]);
+
+  private static readonly TIMESTAMP_FORMATTER = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+
+  isKnownStatus(status: string | undefined): boolean {
+    return MetricsComponent.KNOWN_STATUSES.has(status || '');
   }
+
+  formatStatusLabel(status: string | undefined): string {
+    const raw = (status || '').trim();
+    if (!raw) return 'Unknown';
+    return raw.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
+
+  formatTimestamp(raw: string | undefined): string {
+    const text = (raw || '').trim();
+    if (!text) return '-';
+    const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(text) ? text.replace(' ', 'T') : text;
+    const parsed = new Date(normalized);
+    if (Number.isNaN(parsed.getTime())) return text;
+    return MetricsComponent.TIMESTAMP_FORMATTER.format(parsed);
+  }
+
+  readonly trackByRecord = (_index: number, rec: TrackerRecord): string =>
+    this.state.trackerRowKey(rec);
 }

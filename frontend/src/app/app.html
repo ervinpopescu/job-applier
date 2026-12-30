@@ -16,7 +16,10 @@
 
   <!-- Collapsible Sidebar -->
   <aside
+    id="primary-sidebar"
     aria-label="Primary navigation"
+    [attr.aria-hidden]="sidebarHidden() ? 'true' : null"
+    [attr.inert]="sidebarHidden() ? '' : null"
     class="sidebar fixed inset-y-0 left-0 z-40 lg:sticky lg:top-0 lg:h-[100dvh] bg-slate-950 border-r border-slate-800/90 flex flex-col transition-all duration-200"
     [ngClass]="[
       sidebarCollapsed() ? 'lg:w-[72px]' : 'lg:w-60',
@@ -71,6 +74,7 @@
         *ngFor="let item of navItems"
         [routerLink]="item.route"
         routerLinkActive="bg-slate-900 text-slate-50 border-slate-700/80"
+        ariaCurrentWhenActive="page"
         (click)="closeMobileNav()"
         [title]="item.label + ' (Alt+' + item.shortcut + ')'"
         class="group flex items-center gap-3 px-2.5 py-2 rounded-xl text-xs font-medium text-slate-400 hover:text-slate-100 hover:bg-slate-900/60 border border-transparent transition min-h-[40px]"
@@ -152,9 +156,12 @@
     >
       <div class="flex items-center gap-2.5 min-w-0">
         <button
+          #mobileMenuButton
           type="button"
           (click)="mobileNavOpen.set(true)"
           aria-label="Open navigation menu"
+          aria-controls="primary-sidebar"
+          [attr.aria-expanded]="mobileNavOpen()"
           class="lg:hidden p-2 -ml-1.5 rounded-xl text-slate-300 hover:text-white hover:bg-slate-900 transition"
         >
           <app-icon name="menu" className="w-5 h-5"></app-icon>
@@ -205,6 +212,7 @@
           type="button"
           (click)="signOut()"
           [disabled]="authSession.isSigningOut()"
+          [attr.aria-label]="authSession.isSigningOut() ? 'Signing out' : 'Sign out'"
           class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white text-xs font-medium inline-flex items-center gap-1.5 transition"
           title="Sign out of dashboard session"
         >
@@ -302,14 +310,9 @@
 
       <!-- Global Paused / Emergency Stop / Action Required Banner -->
       <div
-        *ngIf="
-          !authSession.isSessionBlocked() &&
-          (state.notifService.isPaused() ||
-            state.notifService.isStopped() ||
-            state.automationStatus()?.is_waiting_for_code)
-        "
+        *ngIf="state.isAutomationBannerVisible()"
         role="alert"
-        class="rounded-2xl border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+        class="mb-5 rounded-2xl border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
         [ngClass]="
           state.notifService.isStopped()
             ? 'bg-rose-950/45 border-rose-600/60 text-rose-100'
@@ -367,31 +370,43 @@
           >
             Resume
           </button>
+          <ng-container *ngIf="state.bannerJobTarget() as target">
+            <button
+              *ngIf="state.canResolveJob(target.id, target.state)"
+              type="button"
+              (click)="state.openResolveModal(target.id)"
+              class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
+            >
+              Resolve
+            </button>
+            <button
+              *ngIf="state.canSkipJob(target.id, target.state)"
+              type="button"
+              (click)="state.skipJob(target.id)"
+              class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition"
+            >
+              Skip
+            </button>
+          </ng-container>
           <button
-            *ngIf="state.automationStatus()?.job_id || state.automationStatus()?.app_id"
             type="button"
-            (click)="
-              state.openResolveModal(
-                state.automationStatus()?.job_id || state.automationStatus()?.app_id || ''
-              )
-            "
-            class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
+            (click)="state.clearAutomationState()"
+            [disabled]="state.isClearingAutomation()"
+            class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium disabled:opacity-50 transition"
           >
-            Resolve
+            Reset State
           </button>
           <button
-            *ngIf="state.automationStatus()?.job_id || state.automationStatus()?.app_id"
+            *ngIf="!state.notifService.isStopped()"
             type="button"
-            (click)="
-              state.skipJob(
-                state.automationStatus()?.job_id || state.automationStatus()?.app_id || ''
-              )
-            "
-            class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition"
+            (click)="state.stopAutomation()"
+            [disabled]="state.isStoppingAutomation()"
+            class="px-3 py-1.5 rounded-lg bg-rose-950/70 hover:bg-rose-900/80 border border-rose-800/70 text-rose-200 text-xs font-medium disabled:opacity-50 transition"
           >
-            Skip
+            Emergency Stop
           </button>
           <a
+            *ngIf="!isOnLiveView()"
             routerLink="/live-view"
             class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition"
           >
@@ -401,7 +416,9 @@
       </div>
 
       <!-- Feature View Outlet -->
-      <router-outlet *ngIf="!authSession.isSessionBlocked()"></router-outlet>
+      <div *ngIf="!authSession.isSessionBlocked()" class="min-w-0">
+        <router-outlet></router-outlet>
+      </div>
     </main>
   </div>
 </div>

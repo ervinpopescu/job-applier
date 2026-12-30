@@ -86,7 +86,7 @@ export class DashboardStateService {
   trackerSortAsc = signal(false);
   isLoadingTracker = signal(false);
   isLoadingMoreTracker = signal(false);
-  selectedTrackerUrls = signal<Set<string>>(new Set());
+  selectedTrackerKeys = signal<Set<string>>(new Set());
 
   pipelineStatus = signal<PipelineStatus | null>(null);
   automationStatus = signal<AutomationStatus | null>(null);
@@ -131,6 +131,11 @@ export class DashboardStateService {
   selectedApp = signal<ApplicationDetail | null>(null);
   coverLetterDraft = signal('');
   isSavingCoverLetter = signal(false);
+  notesDraft = signal('');
+  isSavingNotes = signal(false);
+
+  cancelJobModalId = signal<string | null>(null);
+  isCancellingJob = signal(false);
 
   diagModalOpen = signal(false);
   diagData = signal<Record<string, unknown> | null>(null);
@@ -210,7 +215,6 @@ export class DashboardStateService {
       !this.isTrackerFilterTransitioning(),
   );
   selectedAppCount = computed(() => this.selectedAppIds().size);
-  selectedTrackerCount = computed(() => this.selectedTrackerUrls().size);
 
   degradedResourceNames = computed(() => {
     const labels: Record<ResourceKey, string> = {
@@ -232,6 +236,16 @@ export class DashboardStateService {
     () => !this.authSession.isSessionBlocked() && this.degradedResourceNames().length > 0,
   );
 
+  isAutomationBannerVisible = computed(
+    () =>
+      !this.authSession.isSessionBlocked() &&
+      Boolean(
+        this.notifService.isPaused() ||
+        this.notifService.isStopped() ||
+        this.automationStatus()?.is_waiting_for_code,
+      ),
+  );
+
   primaryDegradedMessage = computed(() => {
     const states = this.resourceStates();
     for (const key of Object.keys(states) as ResourceKey[]) {
@@ -240,16 +254,6 @@ export class DashboardStateService {
       }
     }
     return 'Some dashboard data could not be refreshed.';
-  });
-
-  lastAnySuccess = computed(() => {
-    const states = this.resourceStates();
-    let latest: Date | null = null;
-    for (const key of Object.keys(states) as ResourceKey[]) {
-      const ts = states[key].lastSuccess;
-      if (ts && (!latest || ts.getTime() > latest.getTime())) latest = ts;
-    }
-    return latest ? latest.toLocaleTimeString() : null;
   });
 
   isProfileDirty = computed(() => {
@@ -387,6 +391,13 @@ export class DashboardStateService {
       document.addEventListener('visibilitychange', this.visibilityListener);
     }
 
+    if (this.authSession.hasPendingLocalSignOut()) {
+      this.authSession.refreshSession(false);
+      return;
+    }
+    if (this.authSession.isSessionBlocked()) {
+      return;
+    }
     this.authSession.refreshSession(false);
     this.notifService.connectEventStream((msg, type) => {
       if (this.notifService.sessionExpired()) {
@@ -439,7 +450,7 @@ export class DashboardStateService {
     this.trackerVersion.set(null);
     this.trackerLoadedFilter.set(this.trackerFilter());
     this.isLoadingTracker.set(false);
-    this.selectedTrackerUrls.set(new Set());
+    this.selectedTrackerKeys.set(new Set());
     this.pipelineStatus.set(null);
     this.automationStatus.set(null);
     this.profile.set(null);
@@ -450,6 +461,8 @@ export class DashboardStateService {
     this.authActionNotice.set(null);
     this.selectedApp.set(null);
     this.coverLetterDraft.set('');
+    this.notesDraft.set('');
+    this.cancelJobModalId.set(null);
     this.diagData.set(null);
     this.diagModalOpen.set(false);
     this.resolveModalOpen.set(false);
@@ -812,11 +825,11 @@ export class DashboardStateService {
         } else {
           this.trackerRecords.set(records);
           this.trackerLoadedFilter.set(status);
-          const loadedUrls = new Set(res.records.map((r) => r.job_url));
-          this.selectedTrackerUrls.update((prev) => {
+          const loadedKeys = new Set(records.map((row) => this.trackerRowKey(row)));
+          this.selectedTrackerKeys.update((prev) => {
             const next = new Set<string>();
-            for (const url of prev) {
-              if (loadedUrls.has(url)) next.add(url);
+            for (const key of prev) {
+              if (loadedKeys.has(key)) next.add(key);
             }
             return next;
           });
@@ -848,7 +861,7 @@ export class DashboardStateService {
   setTrackerFilter(status: string): void {
     if (this.trackerFilter() === status) return;
     this.trackerFilter.set(status);
-    this.selectedTrackerUrls.set(new Set());
+    this.selectedTrackerKeys.set(new Set());
     this.loadTracker();
   }
 
@@ -1155,11 +1168,69 @@ export class DashboardStateService {
 
   // --- Applications & Automation Actions ---
 
+  private static readonly RESOLVABLE_JOB_STATES = new Set([
+    'auth_required',
+    'mfa_required',
+    'captcha_required',
+    'unknown_question',
+    'site_changed',
+    'ambiguous_submission',
+  ]);
+  private static readonly TAKEOVER_JOB_STATES = new Set([
+    ...DashboardStateService.RESOLVABLE_JOB_STATES,
+    'manual',
+    'manual_takeover',
+    'action_required',
+    'claimed',
+    'navigating',
+    'filling',
+    'validating',
+  ]);
+  private static readonly SKIPPABLE_JOB_STATES = new Set([
+    ...DashboardStateService.TAKEOVER_JOB_STATES,
+    'ready',
+    'retry_wait',
+  ]);
+
+  bannerJobTarget = computed<{ id: string; state: string } | null>(() => {
+    const active = this.automationStatus()?.active_job;
+    if (!active || typeof active !== 'object') return null;
+    const id = typeof active['id'] === 'string' ? active['id'].trim() : '';
+    const jobState = typeof active['state'] === 'string' ? active['state'].trim() : '';
+    if (!id || !jobState || active['is_cancelled']) return null;
+    return { id, state: jobState };
+  });
+
+  canResolveJob(jobId?: string | null, state?: string | null): boolean {
+    return !!jobId && DashboardStateService.RESOLVABLE_JOB_STATES.has((state || '').toLowerCase());
+  }
+
+  canTakeoverJob(jobId?: string | null, state?: string | null): boolean {
+    return !!jobId && DashboardStateService.TAKEOVER_JOB_STATES.has((state || '').toLowerCase());
+  }
+
+  canSkipJob(jobId?: string | null, state?: string | null): boolean {
+    return !!jobId && DashboardStateService.SKIPPABLE_JOB_STATES.has((state || '').toLowerCase());
+  }
+
+  isFolderOnlyId(id: string): boolean {
+    return id.startsWith('folder:pending:') || id.startsWith('folder:applied:');
+  }
+
+  isFolderOnly(item: { id?: string; submission_type?: string } | null | undefined): boolean {
+    return (
+      item?.submission_type === 'folder_applied' ||
+      item?.submission_type === 'folder_only' ||
+      (!!item?.id && this.isFolderOnlyId(item.id))
+    );
+  }
+
   applyForJob(appId: string, mode: 'assisted' | 'autonomous' = 'assisted'): void {
     this.api.applyForJob(appId, mode).subscribe({
       next: (res) => {
         this.showToast(String(res['message'] || 'Application queued for automation.'), 'success');
         this.loadApplications();
+        this.fetchStats().subscribe();
         this.refreshAutomationStatus();
       },
       error: (err) =>
@@ -1167,8 +1238,24 @@ export class DashboardStateService {
     });
   }
 
+  canBatchQueue(app: ApplicationItem): boolean {
+    return !this.isFolderOnly(app) && app.status?.toLowerCase() !== 'applied';
+  }
+
   batchApply(count = 5, mode: 'assisted' | 'autonomous' = 'assisted'): void {
-    const selected = Array.from(this.selectedAppIds());
+    const rawSelected = this.selectedAppIds();
+    const excludedIds = new Set(
+      this.applications()
+        .filter((a) => !this.canBatchQueue(a))
+        .map((a) => a.id),
+    );
+    const selected = Array.from(rawSelected).filter(
+      (id) => !this.isFolderOnlyId(id) && !excludedIds.has(id),
+    );
+    if (rawSelected.size > 0 && selected.length === 0) {
+      this.selectedAppIds.set(new Set());
+      return;
+    }
     this.api.batchApply(count, mode, selected.length > 0 ? selected : undefined).subscribe({
       next: (res) => {
         this.showToast(String(res['message'] || 'Batch apply started.'), 'success');
@@ -1182,11 +1269,12 @@ export class DashboardStateService {
   }
 
   markDone(app: ApplicationItem): void {
+    const current = this.applications().find((a) => a.id === app.id) ?? app;
     this.api
-      .markDone(app.id, {
-        expected_status: app.status,
-        expected_job_state: app.job_state ?? undefined,
-        expected_revision: app.state_revision,
+      .markDone(current.id, {
+        expected_status: current.status,
+        expected_job_state: current.job_state ?? undefined,
+        expected_revision: current.state_revision,
       })
       .subscribe({
         next: (res) => {
@@ -1218,14 +1306,21 @@ export class DashboardStateService {
     });
   }
 
-  requeueApp(item: {
-    job_url: string;
-    folder_name?: string;
-    status?: string;
-    state_revision?: number;
-  }): void {
+  requeueApp(
+    item: Pick<TrackerRecord, 'job_url' | 'id' | 'folder_name' | 'state_revision'> & {
+      status?: string;
+      submission_type?: string;
+    },
+  ): void {
+    if (this.isLoadingTracker() || this.isTrackerStatusUpdating(item)) return;
     this.api
-      .requeue(item.job_url, item.folder_name || '', item.status, item.state_revision)
+      .requeue(
+        item.job_url,
+        item.folder_name || '',
+        item.status,
+        item.state_revision,
+        this.trackerAppId(item),
+      )
       .subscribe({
         next: (res) => {
           const count = Number(res['count'] ?? res['requeued_count'] ?? 0);
@@ -1278,7 +1373,9 @@ export class DashboardStateService {
   }
 
   selectAllApplications(): void {
-    const ids = this.applications().map((a) => a.id);
+    const ids = this.applications()
+      .filter((a) => this.canBatchQueue(a))
+      .map((a) => a.id);
     this.selectedAppIds.set(new Set(ids));
   }
 
@@ -1288,6 +1385,30 @@ export class DashboardStateService {
 
   private opaqueAppId(appId?: string): string | undefined {
     return appId && appId.trim().length > 0 ? appId : undefined;
+  }
+
+  private trackerAppId(row: { id?: string; submission_type?: string }): string | undefined {
+    return this.isFolderOnly(row) ? undefined : this.opaqueAppId(row.id);
+  }
+
+  trackerRowKey(row: TrackerRecord): string {
+    const id = this.trackerAppId(row);
+    if (id !== undefined) return `id:${id}`;
+    return row.folder_name ? `folder:${row.folder_name}` : `url:${row.job_url}`;
+  }
+
+  isTrackerStatusUpdating(row: { id?: string; job_url: string }): boolean {
+    return this.trackerStatusInFlight.has(this.trackerStatusKey(row.id, row.job_url));
+  }
+
+  private trackerRequeueTarget(row: TrackerRecord) {
+    return {
+      app_id: this.trackerAppId(row),
+      job_url: row.job_url,
+      folder_name: row.folder_name || '',
+      expected_status: row.status,
+      expected_revision: row.state_revision,
+    };
   }
 
   private trackerStatusKey(appId?: string, jobUrl = ''): string {
@@ -1420,34 +1541,29 @@ export class DashboardStateService {
 
   sendSelectedTrackerToQueue(rows?: TrackerRecord[]): void {
     if (this.isTrackerFilterTransitioning() || this.isLoadingTracker()) {
-      this.selectedTrackerUrls.set(new Set());
+      this.selectedTrackerKeys.set(new Set());
       this.showToast('Wait for the filtered tracker rows to finish loading.', 'info');
       return;
     }
-    const selected = this.selectedTrackerUrls();
+    const selected = this.selectedTrackerKeys();
     const activeFilter = this.trackerFilter().trim().toLowerCase();
     const source = rows ?? this.trackerRecords();
     const items = source
       .filter(
         (r) =>
-          selected.has(r.job_url) &&
+          selected.has(this.trackerRowKey(r)) &&
           (!activeFilter || (r.status || '').toLowerCase() === activeFilter),
       )
-      .map((r) => ({
-        job_url: r.job_url,
-        folder_name: r.folder_name || '',
-        expected_status: r.status,
-        expected_revision: r.state_revision,
-      }));
+      .map((r) => this.trackerRequeueTarget(r));
     if (items.length === 0) {
-      this.selectedTrackerUrls.set(new Set());
+      this.selectedTrackerKeys.set(new Set());
       this.showToast('No visible selected applications to queue.', 'warning');
       return;
     }
     this.api.batchRequeue({ items }).subscribe({
       next: (res) => {
         const count = Number(res['count'] ?? res['requeued_count'] ?? 0);
-        this.selectedTrackerUrls.set(new Set());
+        this.selectedTrackerKeys.set(new Set());
         this.showToast(
           String(
             res['message'] || (count > 0 ? `Queued ${count} applications.` : 'Nothing was queued.'),
@@ -1488,12 +1604,7 @@ export class DashboardStateService {
 
     const payload = sendExactRows
       ? {
-          items: rows.map((r) => ({
-            job_url: r.job_url,
-            folder_name: r.folder_name || '',
-            expected_status: r.status,
-            expected_revision: r.state_revision,
-          })),
+          items: rows.map((r) => this.trackerRequeueTarget(r)),
         }
       : {
           requeue_all: true,
@@ -1708,20 +1819,35 @@ export class DashboardStateService {
   }
 
   cancelJob(jobId: string): void {
-    if (typeof confirm === 'function' && !confirm(`Cancel queued job ${jobId}?`)) return;
-    this.api.cancelJob(jobId).subscribe({
-      next: (res) => {
-        const ok = (res as { cancelled?: boolean })?.cancelled;
-        if (ok === false) {
-          this.showToast(res.message || `Job ${jobId} could not be cancelled.`, 'error');
-          return;
-        }
-        this.showToast(res.message || 'Job cancelled.', 'info');
-        this.loadApplications();
-      },
-      error: (err) =>
-        this.showToast(classifyHttpError(err).message || 'Unable to cancel job.', 'error'),
-    });
+    this.cancelJobModalId.set(jobId);
+  }
+
+  dismissCancelJobModal(): void {
+    if (this.isCancellingJob()) return;
+    this.cancelJobModalId.set(null);
+  }
+
+  confirmCancelJob(): void {
+    const jobId = this.cancelJobModalId();
+    if (!jobId || this.isCancellingJob()) return;
+    this.isCancellingJob.set(true);
+    this.api
+      .cancelJob(jobId)
+      .pipe(finalize(() => this.isCancellingJob.set(false)))
+      .subscribe({
+        next: (res) => {
+          this.cancelJobModalId.set(null);
+          const ok = (res as { cancelled?: boolean })?.cancelled;
+          if (ok === false) {
+            this.showToast(res.message || `Job ${jobId} could not be cancelled.`, 'error');
+            return;
+          }
+          this.showToast(res.message || 'Job cancelled.', 'info');
+          this.loadApplications();
+        },
+        error: (err) =>
+          this.showToast(classifyHttpError(err).message || 'Unable to cancel job.', 'error'),
+      });
   }
 
   submitVerificationCode(): void {
@@ -1752,7 +1878,10 @@ export class DashboardStateService {
         if (seq !== this.reviewModalSeq) return;
         this.selectedApp.set(detail);
         this.coverLetterDraft.set(detail.cover_letter || '');
-        this.loadAppAutomationHistory(appId, jobId);
+        this.notesDraft.set(detail.notes || '');
+        if (!this.isFolderOnly(detail)) {
+          this.loadAppAutomationHistory(appId, jobId);
+        }
       },
       error: (err) => {
         if (seq !== this.reviewModalSeq) return;
@@ -1822,6 +1951,48 @@ export class DashboardStateService {
           if (!cur || cur.id !== appId || seq !== this.coverLetterSaveSeq) return;
           this.showToast(classifyHttpError(err).message || 'Failed to save cover letter.', 'error');
         },
+      });
+  }
+
+  saveNotes(): void {
+    const detail = this.selectedApp();
+    if (!detail || this.isSavingNotes() || this.isFolderOnly(detail)) {
+      return;
+    }
+    const appId = detail.id;
+    const notes = this.notesDraft();
+    this.isSavingNotes.set(true);
+    this.api
+      .updateApplicationNotes(appId, notes)
+      .pipe(finalize(() => this.isSavingNotes.set(false)))
+      .subscribe({
+        next: (res) => {
+          const nextRevision =
+            typeof res.state_revision === 'number' ? res.state_revision : undefined;
+          const current = this.selectedApp();
+          if (current && current.id === appId) {
+            this.selectedApp.set({ ...current, notes });
+          }
+          if (nextRevision !== undefined) {
+            this.applications.update((list) =>
+              list.map((a) => (a.id === appId ? { ...a, state_revision: nextRevision } : a)),
+            );
+          }
+          this.trackerRecords.update((list) =>
+            list.map((r) =>
+              r.id === appId
+                ? {
+                    ...r,
+                    notes,
+                    ...(nextRevision !== undefined ? { state_revision: nextRevision } : {}),
+                  }
+                : r,
+            ),
+          );
+          this.showToast(res.message || 'Notes saved.', 'success');
+        },
+        error: (err) =>
+          this.showToast(classifyHttpError(err).message || 'Failed to save notes.', 'error'),
       });
   }
 
