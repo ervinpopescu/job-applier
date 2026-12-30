@@ -10,6 +10,32 @@ use thiserror::Error;
 pub const CHROMIUM_SINGLETON_LOCKS: [&str; 3] =
     ["SingletonLock", "SingletonCookie", "SingletonSocket"];
 
+/// Opens or creates a lock file without following symlinks or blocking on
+/// FIFOs. Returns `(file, created)` and fails on symlinks (including dangling).
+#[cfg(unix)]
+pub fn open_lock_file_nofollow(path: &Path) -> std::io::Result<(File, bool)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(path)
+    {
+        Ok(file) => Ok((file, true)),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(path)?;
+            Ok((file, false))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn local_hostname() -> std::io::Result<String> {
     let mut buf = [0u8; 256];
     // Safety: `buf` is writable for `buf.len()` bytes; kernel NUL-terminates or truncates.

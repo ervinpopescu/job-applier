@@ -136,11 +136,52 @@ services:
     networks:
       - internal-net
 
+  ntfy-init:
+    image: ${JOB_APPLIER_IMAGE:-ghcr.io/ervinpopescu/job-applier:latest}
+    restart: "no"
+    user: "0:0"
+    read_only: true
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        base=/var/cache/ntfy
+        att="$$base/attachments"
+        if [ -L "$$base" ] || [ ! -d "$$base" ]; then
+          echo "refusing non-directory or symlink $$base" >&2
+          exit 1
+        fi
+        if [ -L "$$att" ] || { [ -e "$$att" ] && [ ! -d "$$att" ]; }; then
+          echo "refusing non-directory or symlink $$att" >&2
+          exit 1
+        fi
+        symlinks="$$(find "$$base" -type l -print -quit)"
+        if [ -n "$$symlinks" ]; then
+          echo "refusing symlink inside $$base" >&2
+          exit 1
+        fi
+        mkdir -p "$$att"
+        chown -Rh 10001:10001 "$$base"
+        chmod 0750 "$$base" "$$att"
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    volumes:
+      - job-applier-ntfy-data:/var/cache/ntfy
+    network_mode: none
+
   ntfy:
     image: ${NTFY_IMAGE:-binwiederhier/ntfy:latest}
     restart: unless-stopped
     user: "10001:10001"
     command: serve
+    depends_on:
+      ntfy-init:
+        condition: service_completed_successfully
     security_opt:
       - "no-new-privileges:true"
     cap_drop:
