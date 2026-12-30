@@ -6,7 +6,7 @@ use rusqlite::{
     params, params_from_iter, types::Value as SqlValue, Connection, TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const FLAG_ALL: i64 = 1;
@@ -72,17 +72,283 @@ fn sql_char_mask_expr(company: &str, title: &str, job_url: &str) -> String {
     parts.join(" | ")
 }
 
+/// SQL predicate for an active, non-cancelled automation job.
+pub const ACTIVE_JOB_SQL: &str = "is_cancelled = 0 AND state IN ('ready', 'claimed', 'navigating', 'filling', 'validating', 'submit_intent', 'verifying')";
+
+/// Shared current-job ordering for dashboard rows, Mark Done, and requeue.
+/// Uses only columns watched by `trg_jobs_au` so heartbeats stay quiet.
+pub const CURRENT_JOB_ORDER_SQL: &str = "(is_cancelled = 0 AND state IN ('ready', 'claimed', 'navigating', 'filling', 'validating', 'submit_intent', 'verifying')) DESC, created_at DESC, id DESC";
+
 fn sql_flags_expr(status_lc: &str, job_state_lc: &str) -> String {
     format!(
         "((CASE WHEN {s} != 'dismissed' THEN 1 ELSE 0 END) \
-         | (CASE WHEN {s} NOT IN ('dismissed', 'skipped') AND {j} IS NOT NULL AND {j} != 'skipped' THEN 2 ELSE 0 END) \
-         | (CASE WHEN {j} IN ('auth_required', 'mfa_required', 'captcha_required', 'manual_takeover', 'site_changed', 'unknown_question', 'action_required', 'ambiguous_submission') THEN 4 ELSE 0 END) \
+         | (CASE WHEN {s} NOT IN ('dismissed', 'skipped', 'applied', 'failed_permanent', 'failed_retryable', 'failed', 'cancelled') \
+             AND (({j} IS NOT NULL AND {j} NOT IN ('skipped', 'applied', 'failed_permanent', 'failed_retryable', 'failed', 'cancelled', 'dismissed')) \
+               OR ({j} IS NULL AND {s} IN ('ready', 'queued', 'retry_wait'))) THEN 2 ELSE 0 END) \
+         | (CASE WHEN {s} != 'dismissed' AND (\
+             {j} IN ('auth_required', 'mfa_required', 'captcha_required', 'manual', 'manual_takeover', 'site_changed', 'unknown_question', 'action_required', 'ambiguous_submission') \
+             OR {s} IN ('auth_required', 'mfa_required', 'captcha_required', 'manual', 'manual_takeover', 'site_changed', 'unknown_question', 'action_required', 'ambiguous_submission')) THEN 4 ELSE 0 END) \
          | (CASE WHEN {s} IN ('pending', 'auto_filled') THEN 8 ELSE 0 END) \
          | (CASE WHEN {s} = 'applied' OR {j} = 'applied' THEN 16 ELSE 0 END) \
          | (CASE WHEN {s} IN ('skipped', 'dismissed') OR {j} = 'skipped' THEN 32 ELSE 0 END) \
-         | (CASE WHEN {s} IN ('failed', 'validation_failed') OR {j} = 'failed_permanent' THEN 64 ELSE 0 END))",
+         | (CASE WHEN {s} NOT IN ('dismissed', 'applied') AND (\
+             {s} IN ('failed', 'validation_failed', 'failed_retryable', 'failed_permanent') \
+             OR {j} IN ('failed', 'failed_permanent', 'failed_retryable')) THEN 64 ELSE 0 END))",
         s = status_lc,
         j = job_state_lc
+    )
+}
+
+fn sql_flags_and_attempt_triggers() -> String {
+    let mask_new = sql_char_mask_expr("NEW.company", "NEW.title", "NEW.job_url");
+    let flags_new_with_job = sql_flags_expr("LOWER(NEW.status)", "LOWER(j.state)");
+    let flags_das_new_status = sql_flags_expr("LOWER(NEW.status)", "latest_job_state_lc");
+    let flags_das_self = sql_flags_expr("status_lc", "latest_job_state_lc");
+    let bump_version = "UPDATE dashboard_counters
+                SET count = CASE key WHEN 'apps_version' THEN count + 1 ELSE random() END
+                WHERE bucket = 'meta';";
+    format!(
+        "DROP TRIGGER IF EXISTS trg_apps_ai;
+        DROP TRIGGER IF EXISTS trg_apps_au;
+        DROP TRIGGER IF EXISTS trg_jobs_ai;
+        DROP TRIGGER IF EXISTS trg_jobs_au;
+        DROP TRIGGER IF EXISTS trg_jobs_ad;
+        DROP TRIGGER IF EXISTS trg_attempts_ad;
+        DROP TRIGGER IF EXISTS trg_events_ai;
+        DROP TRIGGER IF EXISTS trg_events_ad;
+
+        CREATE TRIGGER IF NOT EXISTS trg_apps_ai
+        AFTER INSERT ON applications
+        BEGIN
+            -- INSERT OR REPLACE deletes conflicting rows without firing DELETE triggers.
+            -- Removing displaced read rows fires trg_das_ad to clear their counters and FTS postings.
+            DELETE FROM dashboard_app_state
+                WHERE app_id = NEW.id OR app_rowid = NEW.rowid;
+            INSERT INTO dashboard_counters(bucket, key, count) VALUES ('app_status', NEW.status, 1)
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+            INSERT INTO dashboard_counters(bucket, key, count) VALUES ('app_platform', NEW.platform, 1)
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+            INSERT INTO dashboard_counters(bucket, key, count)
+                SELECT 'tracker_status', NEW.status, 1 WHERE LOWER(NEW.status) != 'dismissed'
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+            INSERT INTO dashboard_counters(bucket, key, count)
+                SELECT 'tracker_platform', NEW.platform, 1 WHERE LOWER(NEW.status) != 'dismissed'
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+            UPDATE dashboard_counters
+                SET count = count + (NEW.status = 'applied' AND COALESCE(NEW.submission_type, 'manual') != 'autonomous_browser')
+                WHERE bucket = 'funnel' AND key = 'manual_applied';
+            {bump_version}
+            INSERT INTO dashboard_app_state (
+                app_rowid, app_id, status, status_lc, platform, submission_type,
+                company, title, job_url,
+                latest_job_id, latest_job_state_lc, flags, char_mask,
+                updated_at, created_at
+            )
+            SELECT
+                NEW.rowid,
+                NEW.id,
+                NEW.status,
+                LOWER(NEW.status),
+                NEW.platform,
+                COALESCE(NEW.submission_type, 'manual'),
+                NEW.company,
+                NEW.title,
+                NEW.job_url,
+                j.id,
+                LOWER(j.state),
+                {flags_new_with_job},
+                {mask_new},
+                NEW.updated_at,
+                NEW.created_at
+            FROM (SELECT 1) _one
+            LEFT JOIN automation_jobs j
+                ON j.id = (
+                    SELECT j2.id FROM automation_jobs j2
+                    WHERE j2.app_id = NEW.id
+                    ORDER BY {CURRENT_JOB_ORDER_SQL}
+                    LIMIT 1
+                );
+            INSERT INTO apps_fts(rowid, company, title, job_url)
+                VALUES (NEW.rowid, NEW.company, NEW.title, NEW.job_url);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_apps_au
+        AFTER UPDATE ON applications
+        BEGIN
+            UPDATE dashboard_counters SET count = count - 1
+                WHERE bucket = 'app_status' AND key = OLD.status AND OLD.status != NEW.status;
+            INSERT INTO dashboard_counters(bucket, key, count)
+                SELECT 'app_status', NEW.status, 1 WHERE OLD.status != NEW.status
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+
+            UPDATE dashboard_counters SET count = count - 1
+                WHERE bucket = 'app_platform' AND key = OLD.platform AND OLD.platform != NEW.platform;
+            INSERT INTO dashboard_counters(bucket, key, count)
+                SELECT 'app_platform', NEW.platform, 1 WHERE OLD.platform != NEW.platform
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+
+            UPDATE dashboard_counters SET count = count - 1
+                WHERE bucket = 'tracker_status' AND key = OLD.status
+                  AND LOWER(OLD.status) != 'dismissed'
+                  AND (OLD.status != NEW.status OR LOWER(NEW.status) = 'dismissed');
+            INSERT INTO dashboard_counters(bucket, key, count)
+                SELECT 'tracker_status', NEW.status, 1
+                WHERE LOWER(NEW.status) != 'dismissed'
+                  AND (OLD.status != NEW.status OR LOWER(OLD.status) = 'dismissed')
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+
+            UPDATE dashboard_counters SET count = count - 1
+                WHERE bucket = 'tracker_platform' AND key = OLD.platform
+                  AND LOWER(OLD.status) != 'dismissed'
+                  AND (OLD.platform != NEW.platform OR LOWER(NEW.status) = 'dismissed');
+            INSERT INTO dashboard_counters(bucket, key, count)
+                SELECT 'tracker_platform', NEW.platform, 1
+                WHERE LOWER(NEW.status) != 'dismissed'
+                  AND (OLD.platform != NEW.platform OR LOWER(OLD.status) = 'dismissed')
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+
+            UPDATE dashboard_counters
+                SET count = count
+                    + (NEW.status = 'applied' AND COALESCE(NEW.submission_type, 'manual') != 'autonomous_browser')
+                    - (OLD.status = 'applied' AND COALESCE(OLD.submission_type, 'manual') != 'autonomous_browser')
+                WHERE bucket = 'funnel' AND key = 'manual_applied';
+
+            {bump_version}
+
+            UPDATE dashboard_app_state
+                SET app_id = NEW.id,
+                    status = NEW.status,
+                    status_lc = LOWER(NEW.status),
+                    platform = NEW.platform,
+                    submission_type = COALESCE(NEW.submission_type, 'manual'),
+                    company = NEW.company,
+                    title = NEW.title,
+                    url_rules = CASE WHEN job_url = NEW.job_url THEN url_rules ELSE 0 END,
+                    job_url = NEW.job_url,
+                    flags = {flags_das_new_status},
+                    updated_at = NEW.updated_at,
+                    created_at = NEW.created_at,
+                    state_revision = state_revision + 1
+                WHERE app_rowid = NEW.rowid;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_jobs_ai
+        AFTER INSERT ON automation_jobs
+        BEGIN
+            INSERT INTO dashboard_counters(bucket, key, count) VALUES ('job_state', NEW.state, 1)
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+            UPDATE dashboard_counters
+                SET count = count + (NEW.is_cancelled = 0 AND NEW.state = 'ready')
+                WHERE bucket = 'job_ready_runnable' AND key = 'count';
+            INSERT OR IGNORE INTO dashboard_attempted_jobs(job_id)
+                SELECT NEW.id WHERE COALESCE(NEW.attempt_count, 0) > 0;
+            {bump_version}
+            UPDATE dashboard_app_state
+                SET latest_job_id = (
+                        SELECT id FROM automation_jobs
+                        WHERE app_id = NEW.app_id
+                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+                    ),
+                    latest_job_state_lc = (
+                        SELECT LOWER(state) FROM automation_jobs
+                        WHERE app_id = NEW.app_id
+                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+                    )
+                WHERE app_id = NEW.app_id;
+            UPDATE dashboard_app_state
+                SET flags = {flags_das_self},
+                    state_revision = state_revision + 1
+                WHERE app_id = NEW.app_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_jobs_au
+        AFTER UPDATE OF id, app_id, state, is_cancelled, created_at, lease_owner, checkpoint, attempt_count, error_message ON automation_jobs
+        WHEN OLD.id IS NOT NEW.id
+          OR OLD.app_id IS NOT NEW.app_id
+          OR OLD.state IS NOT NEW.state
+          OR OLD.is_cancelled IS NOT NEW.is_cancelled
+          OR OLD.created_at IS NOT NEW.created_at
+          OR OLD.lease_owner IS NOT NEW.lease_owner
+          OR OLD.checkpoint IS NOT NEW.checkpoint
+          OR OLD.attempt_count IS NOT NEW.attempt_count
+          OR OLD.error_message IS NOT NEW.error_message
+        BEGIN
+            UPDATE dashboard_counters SET count = count - 1
+                WHERE bucket = 'job_state' AND key = OLD.state AND OLD.state != NEW.state;
+            INSERT INTO dashboard_counters(bucket, key, count)
+                SELECT 'job_state', NEW.state, 1 WHERE OLD.state != NEW.state
+                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
+            UPDATE dashboard_counters
+                SET count = count
+                    + (NEW.is_cancelled = 0 AND NEW.state = 'ready')
+                    - (OLD.is_cancelled = 0 AND OLD.state = 'ready')
+                WHERE bucket = 'job_ready_runnable' AND key = 'count';
+            INSERT OR IGNORE INTO dashboard_attempted_jobs(job_id)
+                SELECT NEW.id WHERE COALESCE(NEW.attempt_count, 0) > 0;
+            DELETE FROM dashboard_attempted_jobs
+                WHERE job_id = NEW.id
+                  AND COALESCE(NEW.attempt_count, 0) <= 0
+                  AND NOT EXISTS (SELECT 1 FROM application_attempts WHERE job_id = NEW.id);
+            {bump_version}
+            UPDATE dashboard_app_state
+                SET latest_job_id = (
+                        SELECT id FROM automation_jobs
+                        WHERE app_id = NEW.app_id
+                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+                    ),
+                    latest_job_state_lc = (
+                        SELECT LOWER(state) FROM automation_jobs
+                        WHERE app_id = NEW.app_id
+                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+                    )
+                WHERE app_id = NEW.app_id;
+            UPDATE dashboard_app_state
+                SET flags = {flags_das_self},
+                    state_revision = state_revision + 1
+                WHERE app_id = NEW.app_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_jobs_ad
+        AFTER DELETE ON automation_jobs
+        BEGIN
+            UPDATE dashboard_counters SET count = count - 1
+                WHERE bucket = 'job_state' AND key = OLD.state;
+            UPDATE dashboard_counters
+                SET count = count - (OLD.is_cancelled = 0 AND OLD.state = 'ready')
+                WHERE bucket = 'job_ready_runnable' AND key = 'count';
+            DELETE FROM dashboard_attempted_jobs WHERE job_id = OLD.id;
+            {bump_version}
+            UPDATE dashboard_app_state
+                SET latest_job_id = (
+                        SELECT id FROM automation_jobs
+                        WHERE app_id = OLD.app_id
+                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+                    ),
+                    latest_job_state_lc = (
+                        SELECT LOWER(state) FROM automation_jobs
+                        WHERE app_id = OLD.app_id
+                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+                    )
+                WHERE app_id = OLD.app_id;
+            UPDATE dashboard_app_state
+                SET flags = {flags_das_self},
+                    state_revision = state_revision + 1
+                WHERE app_id = OLD.app_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_attempts_ad
+        AFTER DELETE ON application_attempts
+        BEGIN
+            UPDATE dashboard_counters SET count = count - 1
+                WHERE bucket = 'attempt_outcome' AND key = COALESCE(OLD.outcome, 'unknown');
+            UPDATE dashboard_counters
+                SET count = count - (OLD.outcome IS 'applied' AND OLD.confirmation_evidence IS NOT NULL AND OLD.confirmation_evidence != '')
+                WHERE bucket = 'funnel' AND key = 'verified_autonomous';
+            DELETE FROM dashboard_attempted_jobs
+                WHERE job_id = OLD.job_id
+                  AND NOT EXISTS (SELECT 1 FROM application_attempts WHERE job_id = OLD.job_id)
+                  AND NOT EXISTS (SELECT 1 FROM automation_jobs WHERE id = OLD.job_id AND COALESCE(attempt_count, 0) > 0);
+        END;"
     )
 }
 
@@ -103,10 +369,8 @@ pub fn migration_10_dashboard_read_indexes_and_counters(conn: &Connection) -> Re
 
     let mask_new = sql_char_mask_expr("NEW.company", "NEW.title", "NEW.job_url");
     let mask_a = sql_char_mask_expr("a.company", "a.title", "a.job_url");
-    let flags_new_with_job = sql_flags_expr("LOWER(NEW.status)", "LOWER(j.state)");
-    let flags_das_new_status = sql_flags_expr("LOWER(NEW.status)", "latest_job_state_lc");
-    let flags_das_self = sql_flags_expr("status_lc", "latest_job_state_lc");
     let flags_backfill = sql_flags_expr("LOWER(a.status)", "LOWER(j.state)");
+    let flags_and_attempt_triggers = sql_flags_and_attempt_triggers();
 
     let bump_version = "UPDATE dashboard_counters
                 SET count = CASE key WHEN 'apps_version' THEN count + 1 ELSE random() END
@@ -264,7 +528,7 @@ pub fn migration_10_dashboard_read_indexes_and_counters(conn: &Connection) -> Re
             ON j.id = (
                 SELECT j2.id FROM automation_jobs j2
                 WHERE j2.app_id = a.id
-                ORDER BY j2.created_at DESC, j2.id DESC
+                ORDER BY {CURRENT_JOB_ORDER_SQL}
                 LIMIT 1
             );
 
@@ -325,8 +589,8 @@ pub fn migration_10_dashboard_read_indexes_and_counters(conn: &Connection) -> Re
 
         INSERT OR IGNORE INTO dashboard_attempted_jobs(job_id)
         SELECT j.id FROM automation_jobs j
-        WHERE EXISTS (SELECT 1 FROM application_attempts a WHERE a.job_id = j.id)
-           OR EXISTS (SELECT 1 FROM automation_events e WHERE e.job_id = j.id);
+        WHERE COALESCE(j.attempt_count, 0) > 0
+           OR EXISTS (SELECT 1 FROM application_attempts a WHERE a.job_id = j.id);
 
         UPDATE dashboard_counters SET count = (SELECT COUNT(*) FROM dashboard_attempted_jobs)
             WHERE bucket = 'funnel' AND key = 'jobs_with_attempt';
@@ -388,120 +652,7 @@ pub fn migration_10_dashboard_read_indexes_and_counters(conn: &Connection) -> Re
                 VALUES ('delete', OLD.app_rowid, OLD.company, OLD.title, OLD.job_url);
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_apps_ai
-        AFTER INSERT ON applications
-        BEGIN
-            -- INSERT OR REPLACE deletes conflicting rows without firing DELETE triggers.
-            -- Removing displaced read rows fires trg_das_ad to clear their counters and FTS postings.
-            DELETE FROM dashboard_app_state
-                WHERE app_id = NEW.id OR app_rowid = NEW.rowid;
-            INSERT INTO dashboard_counters(bucket, key, count) VALUES ('app_status', NEW.status, 1)
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-            INSERT INTO dashboard_counters(bucket, key, count) VALUES ('app_platform', NEW.platform, 1)
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-            INSERT INTO dashboard_counters(bucket, key, count)
-                SELECT 'tracker_status', NEW.status, 1 WHERE LOWER(NEW.status) != 'dismissed'
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-            INSERT INTO dashboard_counters(bucket, key, count)
-                SELECT 'tracker_platform', NEW.platform, 1 WHERE LOWER(NEW.status) != 'dismissed'
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-            UPDATE dashboard_counters
-                SET count = count + (NEW.status = 'applied' AND COALESCE(NEW.submission_type, 'manual') != 'autonomous_browser')
-                WHERE bucket = 'funnel' AND key = 'manual_applied';
-            {bump_version}
-            INSERT INTO dashboard_app_state (
-                app_rowid, app_id, status, status_lc, platform, submission_type,
-                company, title, job_url,
-                latest_job_id, latest_job_state_lc, flags, char_mask,
-                updated_at, created_at
-            )
-            SELECT
-                NEW.rowid,
-                NEW.id,
-                NEW.status,
-                LOWER(NEW.status),
-                NEW.platform,
-                COALESCE(NEW.submission_type, 'manual'),
-                NEW.company,
-                NEW.title,
-                NEW.job_url,
-                j.id,
-                LOWER(j.state),
-                {flags_new_with_job},
-                {mask_new},
-                NEW.updated_at,
-                NEW.created_at
-            FROM (SELECT 1) _one
-            LEFT JOIN automation_jobs j
-                ON j.id = (
-                    SELECT j2.id FROM automation_jobs j2
-                    WHERE j2.app_id = NEW.id
-                    ORDER BY j2.created_at DESC, j2.id DESC
-                    LIMIT 1
-                );
-            INSERT INTO apps_fts(rowid, company, title, job_url)
-                VALUES (NEW.rowid, NEW.company, NEW.title, NEW.job_url);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_apps_au
-        AFTER UPDATE ON applications
-        BEGIN
-            UPDATE dashboard_counters SET count = count - 1
-                WHERE bucket = 'app_status' AND key = OLD.status AND OLD.status != NEW.status;
-            INSERT INTO dashboard_counters(bucket, key, count)
-                SELECT 'app_status', NEW.status, 1 WHERE OLD.status != NEW.status
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-
-            UPDATE dashboard_counters SET count = count - 1
-                WHERE bucket = 'app_platform' AND key = OLD.platform AND OLD.platform != NEW.platform;
-            INSERT INTO dashboard_counters(bucket, key, count)
-                SELECT 'app_platform', NEW.platform, 1 WHERE OLD.platform != NEW.platform
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-
-            UPDATE dashboard_counters SET count = count - 1
-                WHERE bucket = 'tracker_status' AND key = OLD.status
-                  AND LOWER(OLD.status) != 'dismissed'
-                  AND (OLD.status != NEW.status OR LOWER(NEW.status) = 'dismissed');
-            INSERT INTO dashboard_counters(bucket, key, count)
-                SELECT 'tracker_status', NEW.status, 1
-                WHERE LOWER(NEW.status) != 'dismissed'
-                  AND (OLD.status != NEW.status OR LOWER(OLD.status) = 'dismissed')
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-
-            UPDATE dashboard_counters SET count = count - 1
-                WHERE bucket = 'tracker_platform' AND key = OLD.platform
-                  AND LOWER(OLD.status) != 'dismissed'
-                  AND (OLD.platform != NEW.platform OR LOWER(NEW.status) = 'dismissed');
-            INSERT INTO dashboard_counters(bucket, key, count)
-                SELECT 'tracker_platform', NEW.platform, 1
-                WHERE LOWER(NEW.status) != 'dismissed'
-                  AND (OLD.platform != NEW.platform OR LOWER(OLD.status) = 'dismissed')
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-
-            UPDATE dashboard_counters
-                SET count = count
-                    + (NEW.status = 'applied' AND COALESCE(NEW.submission_type, 'manual') != 'autonomous_browser')
-                    - (OLD.status = 'applied' AND COALESCE(OLD.submission_type, 'manual') != 'autonomous_browser')
-                WHERE bucket = 'funnel' AND key = 'manual_applied';
-
-            {bump_version}
-
-            UPDATE dashboard_app_state
-                SET app_id = NEW.id,
-                    status = NEW.status,
-                    status_lc = LOWER(NEW.status),
-                    platform = NEW.platform,
-                    submission_type = COALESCE(NEW.submission_type, 'manual'),
-                    company = NEW.company,
-                    title = NEW.title,
-                    url_rules = CASE WHEN job_url = NEW.job_url THEN url_rules ELSE 0 END,
-                    job_url = NEW.job_url,
-                    flags = {flags_das_new_status},
-                    updated_at = NEW.updated_at,
-                    created_at = NEW.created_at,
-                    state_revision = state_revision + 1
-                WHERE app_rowid = NEW.rowid;
-        END;
+        {flags_and_attempt_triggers}
 
         CREATE TRIGGER IF NOT EXISTS trg_apps_au_fts
         AFTER UPDATE OF company, title, job_url ON applications
@@ -530,106 +681,10 @@ pub fn migration_10_dashboard_read_indexes_and_counters(conn: &Connection) -> Re
             DELETE FROM dashboard_app_state WHERE app_rowid = OLD.rowid;
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_jobs_ai
-        AFTER INSERT ON automation_jobs
-        BEGIN
-            INSERT INTO dashboard_counters(bucket, key, count) VALUES ('job_state', NEW.state, 1)
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-            UPDATE dashboard_counters
-                SET count = count + (NEW.is_cancelled = 0 AND NEW.state = 'ready')
-                WHERE bucket = 'job_ready_runnable' AND key = 'count';
-            {bump_version}
-            UPDATE dashboard_app_state
-                SET latest_job_id = (
-                        SELECT id FROM automation_jobs
-                        WHERE app_id = NEW.app_id
-                        ORDER BY created_at DESC, id DESC LIMIT 1
-                    ),
-                    latest_job_state_lc = (
-                        SELECT LOWER(state) FROM automation_jobs
-                        WHERE app_id = NEW.app_id
-                        ORDER BY created_at DESC, id DESC LIMIT 1
-                    )
-                WHERE app_id = NEW.app_id;
-            UPDATE dashboard_app_state
-                SET flags = {flags_das_self},
-                    state_revision = state_revision + 1
-                WHERE app_id = NEW.app_id;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_jobs_au
-        AFTER UPDATE OF id, app_id, state, is_cancelled, created_at, lease_owner, checkpoint, attempt_count, error_message ON automation_jobs
-        WHEN OLD.id IS NOT NEW.id
-          OR OLD.app_id IS NOT NEW.app_id
-          OR OLD.state IS NOT NEW.state
-          OR OLD.is_cancelled IS NOT NEW.is_cancelled
-          OR OLD.created_at IS NOT NEW.created_at
-          OR OLD.lease_owner IS NOT NEW.lease_owner
-          OR OLD.checkpoint IS NOT NEW.checkpoint
-          OR OLD.attempt_count IS NOT NEW.attempt_count
-          OR OLD.error_message IS NOT NEW.error_message
-        BEGIN
-            UPDATE dashboard_counters SET count = count - 1
-                WHERE bucket = 'job_state' AND key = OLD.state AND OLD.state != NEW.state;
-            INSERT INTO dashboard_counters(bucket, key, count)
-                SELECT 'job_state', NEW.state, 1 WHERE OLD.state != NEW.state
-                ON CONFLICT(bucket, key) DO UPDATE SET count = count + 1;
-            UPDATE dashboard_counters
-                SET count = count
-                    + (NEW.is_cancelled = 0 AND NEW.state = 'ready')
-                    - (OLD.is_cancelled = 0 AND OLD.state = 'ready')
-                WHERE bucket = 'job_ready_runnable' AND key = 'count';
-            {bump_version}
-            UPDATE dashboard_app_state
-                SET latest_job_id = (
-                        SELECT id FROM automation_jobs
-                        WHERE app_id = NEW.app_id
-                        ORDER BY created_at DESC, id DESC LIMIT 1
-                    ),
-                    latest_job_state_lc = (
-                        SELECT LOWER(state) FROM automation_jobs
-                        WHERE app_id = NEW.app_id
-                        ORDER BY created_at DESC, id DESC LIMIT 1
-                    )
-                WHERE app_id = NEW.app_id;
-            UPDATE dashboard_app_state
-                SET flags = {flags_das_self},
-                    state_revision = state_revision + 1
-                WHERE app_id = NEW.app_id;
-        END;
-
         CREATE TRIGGER IF NOT EXISTS trg_jobs_bd
         BEFORE DELETE ON automation_jobs
         BEGIN
             DELETE FROM application_attempts WHERE job_id = OLD.id;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_jobs_ad
-        AFTER DELETE ON automation_jobs
-        BEGIN
-            UPDATE dashboard_counters SET count = count - 1
-                WHERE bucket = 'job_state' AND key = OLD.state;
-            UPDATE dashboard_counters
-                SET count = count - (OLD.is_cancelled = 0 AND OLD.state = 'ready')
-                WHERE bucket = 'job_ready_runnable' AND key = 'count';
-            DELETE FROM dashboard_attempted_jobs WHERE job_id = OLD.id;
-            {bump_version}
-            UPDATE dashboard_app_state
-                SET latest_job_id = (
-                        SELECT id FROM automation_jobs
-                        WHERE app_id = OLD.app_id
-                        ORDER BY created_at DESC, id DESC LIMIT 1
-                    ),
-                    latest_job_state_lc = (
-                        SELECT LOWER(state) FROM automation_jobs
-                        WHERE app_id = OLD.app_id
-                        ORDER BY created_at DESC, id DESC LIMIT 1
-                    )
-                WHERE app_id = OLD.app_id;
-            UPDATE dashboard_app_state
-                SET flags = {flags_das_self},
-                    state_revision = state_revision + 1
-                WHERE app_id = OLD.app_id;
         END;
 
         CREATE TRIGGER IF NOT EXISTS trg_attempted_ai
@@ -677,38 +732,6 @@ pub fn migration_10_dashboard_read_indexes_and_counters(conn: &Connection) -> Re
                 WHERE bucket = 'funnel' AND key = 'verified_autonomous';
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_attempts_ad
-        AFTER DELETE ON application_attempts
-        BEGIN
-            UPDATE dashboard_counters SET count = count - 1
-                WHERE bucket = 'attempt_outcome' AND key = COALESCE(OLD.outcome, 'unknown');
-            UPDATE dashboard_counters
-                SET count = count - (OLD.outcome IS 'applied' AND OLD.confirmation_evidence IS NOT NULL AND OLD.confirmation_evidence != '')
-                WHERE bucket = 'funnel' AND key = 'verified_autonomous';
-            DELETE FROM dashboard_attempted_jobs
-                WHERE job_id = OLD.job_id
-                  AND NOT EXISTS (SELECT 1 FROM application_attempts WHERE job_id = OLD.job_id)
-                  AND NOT EXISTS (SELECT 1 FROM automation_events WHERE job_id = OLD.job_id);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_events_ai
-        AFTER INSERT ON automation_events
-        WHEN NEW.job_id IS NOT NULL
-        BEGIN
-            INSERT OR IGNORE INTO dashboard_attempted_jobs(job_id)
-                SELECT id FROM automation_jobs WHERE id = NEW.job_id;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_events_ad
-        AFTER DELETE ON automation_events
-        WHEN OLD.job_id IS NOT NULL
-        BEGIN
-            DELETE FROM dashboard_attempted_jobs
-                WHERE job_id = OLD.job_id
-                  AND NOT EXISTS (SELECT 1 FROM application_attempts WHERE job_id = OLD.job_id)
-                  AND NOT EXISTS (SELECT 1 FROM automation_events WHERE job_id = OLD.job_id);
-        END;
-
         CREATE TRIGGER IF NOT EXISTS trg_notifs_ai
         AFTER INSERT ON notifications
         BEGIN
@@ -737,6 +760,52 @@ pub fn migration_10_dashboard_read_indexes_and_counters(conn: &Connection) -> Re
         END;"
     );
 
+    conn.execute_batch(&ddl)?;
+    Ok(())
+}
+
+pub fn migration_11_fix_dashboard_flags_and_attempts(conn: &Connection) -> Result<(), DbError> {
+    let triggers = sql_flags_and_attempt_triggers();
+    let flags_das_self = sql_flags_expr("status_lc", "latest_job_state_lc");
+    let ddl = format!(
+        "{triggers}
+
+        UPDATE dashboard_app_state
+        SET latest_job_id = (
+                SELECT id FROM automation_jobs
+                WHERE app_id = dashboard_app_state.app_id
+                ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+            ),
+            latest_job_state_lc = (
+                SELECT LOWER(state) FROM automation_jobs
+                WHERE app_id = dashboard_app_state.app_id
+                ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+            );
+        UPDATE dashboard_app_state SET flags = {flags_das_self};
+
+        UPDATE dashboard_counters SET count = (SELECT COALESCE(SUM((flags & 1) != 0), 0) FROM dashboard_app_state)
+            WHERE bucket = 'app_scope' AND key = 'all';
+        UPDATE dashboard_counters SET count = (SELECT COALESCE(SUM((flags & 2) != 0), 0) FROM dashboard_app_state)
+            WHERE bucket = 'app_scope' AND key = 'queued';
+        UPDATE dashboard_counters SET count = (SELECT COALESCE(SUM((flags & 4) != 0), 0) FROM dashboard_app_state)
+            WHERE bucket = 'app_scope' AND key = 'action_required';
+        UPDATE dashboard_counters SET count = (SELECT COALESCE(SUM((flags & 8) != 0), 0) FROM dashboard_app_state)
+            WHERE bucket = 'app_scope' AND key = 'pending';
+        UPDATE dashboard_counters SET count = (SELECT COALESCE(SUM((flags & 16) != 0), 0) FROM dashboard_app_state)
+            WHERE bucket = 'app_scope' AND key = 'applied';
+        UPDATE dashboard_counters SET count = (SELECT COALESCE(SUM((flags & 32) != 0), 0) FROM dashboard_app_state)
+            WHERE bucket = 'app_scope' AND key = 'skipped';
+        UPDATE dashboard_counters SET count = (SELECT COALESCE(SUM((flags & 64) != 0), 0) FROM dashboard_app_state)
+            WHERE bucket = 'app_scope' AND key = 'failed';
+
+        DELETE FROM dashboard_attempted_jobs;
+        INSERT OR IGNORE INTO dashboard_attempted_jobs(job_id)
+        SELECT j.id FROM automation_jobs j
+        WHERE COALESCE(j.attempt_count, 0) > 0
+           OR EXISTS (SELECT 1 FROM application_attempts a WHERE a.job_id = j.id);
+        UPDATE dashboard_counters SET count = (SELECT COUNT(*) FROM dashboard_attempted_jobs)
+            WHERE bucket = 'funnel' AND key = 'jobs_with_attempt';"
+    );
     conn.execute_batch(&ddl)?;
     Ok(())
 }
@@ -821,6 +890,7 @@ pub struct FunnelDbSummary {
 pub struct TrackerPageResult {
     pub apps: Vec<ApplicationRecord>,
     pub revisions: HashMap<String, i64>,
+    pub failed_ids: HashSet<String>,
     pub total_db: usize,
     pub stats: TrackerStats,
     pub apps_version: DataVersion,
@@ -837,7 +907,7 @@ pub fn read_app_revision_on_conn(conn: &Connection, app_id: &str) -> Result<Opti
 pub fn read_dashboard_stats_on_conn(conn: &Connection) -> Result<DashboardStats, DbError> {
     let mut stmt = conn.prepare(
         "SELECT bucket, key, count FROM dashboard_counters
-         WHERE bucket IN ('app_status', 'app_platform', 'tracker_status', 'tracker_platform')
+         WHERE bucket IN ('app_status', 'app_platform', 'tracker_status', 'tracker_platform', 'app_scope')
            AND count > 0;",
     )?;
     let mut total = 0usize;
@@ -867,7 +937,7 @@ pub fn read_dashboard_stats_on_conn(conn: &Connection) -> Result<DashboardStats,
                     "pending" => pending += count,
                     "applied" => applied += count,
                     "auto_filled" => auto_filled += count,
-                    "failed" => failed += count,
+                    "failed" | "failed_retryable" | "failed_permanent" => failed += count,
                     "validation_failed" => validation_failed += count,
                     "skipped" => skipped += count,
                     _ => {}
@@ -882,9 +952,12 @@ pub fn read_dashboard_stats_on_conn(conn: &Connection) -> Result<DashboardStats,
                     "applied" => tracker.applied += count,
                     "auto_filled" => tracker.auto_filled += count,
                     "skipped" => tracker.skipped += count,
-                    "failed" => tracker.failed += count,
                     _ => {}
                 }
+            }
+            "app_scope" if key == "failed" => {
+                // Distinct non-dismissed failed applications (status or latest job state).
+                tracker.failed = count;
             }
             "tracker_platform" => {
                 tracker.platforms.insert(key, count);
@@ -1631,6 +1704,7 @@ pub fn query_tracker_page_on_conn(
     };
 
     let mut revisions = HashMap::with_capacity(rowids.len());
+    let mut failed_ids = HashSet::new();
     let apps = if rowids.is_empty() {
         Vec::new()
     } else {
@@ -1640,7 +1714,7 @@ pub fn query_tracker_page_on_conn(
         let sql = format!(
             "SELECT a.rowid, a.id, a.company, a.title, a.job_url, a.platform, a.status, a.submission_type,
                     a.folder_name, a.cv_filename, a.has_cover_letter, a.proof_screenshot, a.notes,
-                    COALESCE(a.has_artifacts, 1), a.created_at, a.updated_at, das.state_revision
+                    COALESCE(a.has_artifacts, 1), a.created_at, a.updated_at, das.state_revision, das.flags
              FROM applications a
              JOIN dashboard_app_state das ON das.app_rowid = a.rowid
              WHERE a.rowid IN ({placeholders});"
@@ -1653,6 +1727,7 @@ pub fn query_tracker_page_on_conn(
             Ok((
                 rowid,
                 rev,
+                row.get::<_, i64>(17)? & FLAG_FAILED != 0,
                 ApplicationRecord {
                     id: row.get(1)?,
                     company: row.get(2)?,
@@ -1673,7 +1748,10 @@ pub fn query_tracker_page_on_conn(
             ))
         })?;
         for row in rows {
-            let (rowid, rev, rec) = row?;
+            let (rowid, rev, failed, rec) = row?;
+            if failed {
+                failed_ids.insert(rec.id.clone());
+            }
             revisions.insert(rec.id.clone(), rev);
             by_rowid.insert(rowid, rec);
         }
@@ -1686,6 +1764,7 @@ pub fn query_tracker_page_on_conn(
     Ok(TrackerPageResult {
         apps,
         revisions,
+        failed_ids,
         total_db,
         stats: dashboard_stats.tracker,
         apps_version,
@@ -1849,9 +1928,17 @@ mod tests {
 
             let funnel = read_funnel_db_summary_on_conn(&conn, false).unwrap();
             assert_eq!(funnel.manual_applied, 1);
-            assert_eq!(funnel.jobs_with_attempt, 1);
+            assert_eq!(funnel.jobs_with_attempt, 0);
             assert_eq!(funnel.runnable_jobs, 1);
             assert_eq!(funnel.job_states.get("ready"), Some(&1));
+
+            conn.execute(
+                "UPDATE automation_jobs SET attempt_count = 1 WHERE id = ?1;",
+                [&job1],
+            )
+            .unwrap();
+            let funnel = read_funnel_db_summary_on_conn(&conn, false).unwrap();
+            assert_eq!(funnel.jobs_with_attempt, 1);
 
             let (ntot, nunread, _) = read_notification_counts_on_conn(&conn).unwrap();
             assert_eq!((ntot, nunread), (1, 1));

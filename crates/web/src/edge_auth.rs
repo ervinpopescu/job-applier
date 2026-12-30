@@ -210,6 +210,8 @@ pub struct SessionIdentity {
     pub expires_at: u64,
 }
 
+pub const LOCAL_SIGNED_OUT_COOKIE: &str = "job_applier_local_signed_out";
+
 pub fn clear_access_cookie_header(secure: bool) -> axum::http::HeaderValue {
     let value = if secure {
         "CF_Authorization=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax; Secure"
@@ -217,6 +219,67 @@ pub fn clear_access_cookie_header(secure: bool) -> axum::http::HeaderValue {
         "CF_Authorization=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax"
     };
     axum::http::HeaderValue::from_static(value)
+}
+
+pub fn is_trusted_https_request(
+    config: &EdgeAuthConfig,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> bool {
+    let forwarded_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
+    forwarded_https && peer_ip.is_some_and(|ip| config.is_trusted_proxy(ip))
+}
+
+pub fn set_local_signed_out_cookie_header(secure: bool) -> axum::http::HeaderValue {
+    let value = if secure {
+        "job_applier_local_signed_out=1; Path=/; HttpOnly; SameSite=Lax; Secure"
+    } else {
+        "job_applier_local_signed_out=1; Path=/; HttpOnly; SameSite=Lax"
+    };
+    axum::http::HeaderValue::from_static(value)
+}
+
+pub fn clear_local_signed_out_cookie_header(secure: bool) -> axum::http::HeaderValue {
+    let value = if secure {
+        "job_applier_local_signed_out=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax; Secure"
+    } else {
+        "job_applier_local_signed_out=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax"
+    };
+    axum::http::HeaderValue::from_static(value)
+}
+
+pub fn has_local_signed_out_cookie(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|cookie| {
+            cookie
+                .split(';')
+                .any(|part| part.trim() == format!("{LOCAL_SIGNED_OUT_COOKIE}=1"))
+        })
+}
+
+fn is_local_protected_path(path: &str) -> bool {
+    if matches!(
+        path,
+        "/api/health"
+            | "/api/health/internal"
+            | "/api/auth/session"
+            | "/api/auth/session/logout"
+            | "/api/auth/session/login"
+            | "/api/resume/public-preview"
+    ) {
+        return false;
+    }
+    path.starts_with("/api/")
+        || path.starts_with("/files/")
+        || path == "/websockify"
+        || path == "/browser/websockify"
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -508,6 +571,17 @@ pub async fn edge_auth_middleware(
                     .into_response();
             }
         }
+    }
+
+    if !auth.config.cf_access_enabled
+        && has_local_signed_out_cookie(req.headers())
+        && is_local_protected_path(&path)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"detail": "Local dashboard session signed out"})),
+        )
+            .into_response();
     }
 
     // CSRF Origin verification follows authentication, matching the Access middleware contract.

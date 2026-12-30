@@ -1,6 +1,8 @@
 use crate::edge_auth::{
-    clear_access_cookie_header, edge_auth_middleware, extract_cf_jwt, EdgeAuthState, SessionExpiry,
-    SessionIdentity, MAX_VIEWER_WS_LIFETIME_SECS,
+    clear_access_cookie_header, clear_local_signed_out_cookie_header, edge_auth_middleware,
+    extract_cf_jwt, has_local_signed_out_cookie, is_trusted_https_request,
+    set_local_signed_out_cookie_header, EdgeAuthState, SessionExpiry, SessionIdentity,
+    MAX_VIEWER_WS_LIFETIME_SECS,
 };
 use crate::rfb::RfbClientParser;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -31,19 +33,21 @@ use job_applier_core::dashboard_index::{
     read_app_revision_on_conn, read_apps_version_on_conn, read_dashboard_stats_on_conn,
     read_funnel_db_summary_on_conn, read_job_state_counts_on_conn,
     read_notification_counts_on_conn, refresh_canonical_urls, ApplicationsPageQuery, DataVersion,
+    CURRENT_JOB_ORDER_SQL,
 };
 use job_applier_core::db::{
     canonicalize_url, delete_application, detect_platform_from_url, get_application,
-    get_application_on_conn, get_connection, get_db_path, init_db, list_applications,
-    load_candidate_profile, prune_duplicate_applications, save_candidate_profile,
-    ApplicationRecord,
+    get_application_by_folder_name_on_conn, get_application_on_conn, get_connection, get_db_path,
+    init_db, list_applications, load_candidate_profile, prune_duplicate_applications,
+    save_candidate_profile, update_application_notes, ApplicationRecord,
 };
 use job_applier_core::packages::{
     claims_by_url_on_conn, folder_marker_revision, folder_names, lock_package_moves,
-    match_url_on_conn, new_move_nonce, record_move_commit_nonce, recover_move_journal_on_conn,
-    remove_move_journal, resolve_packages_on_conn, resolve_snapshot_on_conn, row_package_name,
-    write_move_journal, DirPackageCache, FolderMarkerRevision, Package, PackageMoveJournal,
-    PackageOwnership, ResolvedRowPackages, UrlMatch, MOVE_JOURNAL_FILE,
+    match_url_on_conn, named_folders_on_conn, new_move_nonce, record_move_commit_nonce,
+    recover_move_journal_on_conn, remove_move_journal, resolve_packages_on_conn,
+    resolve_snapshot_on_conn, row_package_name, write_move_journal, DirPackageCache,
+    FolderMarkerRevision, Package, PackageMoveJournal, PackageOwnership, ResolvedRowPackages,
+    UrlMatch, MOVE_JOURNAL_FILE,
 };
 use job_applier_core::queue::{
     ack_notification, ack_notifications, app_ids_with_jobs, claim_takeover, clear_notifications,
@@ -55,8 +59,9 @@ use job_applier_core::queue::{
     worker_quiescence_acknowledged, RequeueEligibility,
 };
 use job_applier_core::sync::{
-    ensure_no_symlink_components, export_bundle, import_bundle_report, safe_artifact_file,
-    safe_artifact_folder, validate_folder_name, MAX_IMPORT_REQUEST_BYTES,
+    ensure_no_symlink_components, export_bundle, import_bundle_report,
+    is_reserved_folder_record_id, safe_artifact_file, safe_artifact_folder, validate_folder_name,
+    APPLIED_FOLDER_ID_PREFIX, MAX_IMPORT_REQUEST_BYTES, PENDING_FOLDER_ID_PREFIX,
 };
 use job_applier_core::tracker::{render_tracker_export_csv, sync_tracker_csv};
 use job_applier_core::utils::{
@@ -452,6 +457,8 @@ static BEFORE_REGEN_BASELINE_GATES: Mutex<Option<HashMap<String, CleanupGate>>> 
 #[cfg(test)]
 static BEFORE_COVER_SAVE_LOCK_GATES: Mutex<Option<HashMap<String, CleanupGate>>> = Mutex::new(None);
 #[cfg(test)]
+static BEFORE_TRACKER_COMMIT_GATES: Mutex<Option<HashMap<String, CleanupGate>>> = Mutex::new(None);
+#[cfg(test)]
 static REGEN_TEST_COVER_LETTERS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 #[cfg(test)]
 fn pause_before_journal_cleanup() {
@@ -590,6 +597,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/applications/{app_id}/update-cover-letter",
             post(api_update_cover_letter),
         )
+        .route("/api/applications/{app_id}/notes", post(api_update_notes))
         .route(
             "/api/applications/{app_id}/regenerate-cv",
             post(api_regenerate_cv),
@@ -664,6 +672,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/logout", post(api_auth_logout))
         .route("/api/auth/session", get(api_auth_session))
+        .route("/api/auth/session/login", post(api_auth_session_login))
         .route("/api/auth/session/logout", post(api_auth_session_logout))
         .route("/api/auth/sync-chrome", post(api_sync_chrome))
         .route("/api/tracker", get(api_tracker))
@@ -958,11 +967,36 @@ async fn http_log_middleware(
 ) -> Response {
     let method = request.method().to_string();
     let uri = request
-        .uri()
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|OriginalUri(value)| value)
+        .unwrap_or_else(|| request.uri())
         .path_and_query()
         .map(|value| value.as_str())
         .unwrap_or("/")
         .to_string();
+    let scheme = request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| matches!(*value, "http" | "https"))
+        .unwrap_or("http")
+        .to_string();
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+        .map(str::to_string);
+    let target = match host {
+        Some(host) => format!("{scheme}://{host}{uri}"),
+        None => uri,
+    };
     let response = next.run(request).await;
     let status = response.status();
     append_dashboard_log(
@@ -970,7 +1004,7 @@ async fn http_log_middleware(
         "INFO",
         "System",
         format!(
-            "HTTP Request: {method} http://testserver{uri} \"HTTP/1.1 {} {}\"",
+            "HTTP Request: {method} {target} \"HTTP/1.1 {} {}\"",
             status.as_u16(),
             status.canonical_reason().unwrap_or("Unknown")
         ),
@@ -1720,9 +1754,277 @@ struct AppsQuery {
     status: Option<String>,
     search: Option<String>,
     filter: Option<String>,
+    scope: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     queue_only: Option<bool>,
+}
+
+const TRACKED_ID_PREFIX: &str = "db:";
+
+fn encode_tracked_id(id: &str) -> String {
+    if is_reserved_folder_record_id(id) || id.starts_with(TRACKED_ID_PREFIX) {
+        format!("{TRACKED_ID_PREFIX}{id}")
+    } else {
+        id.to_string()
+    }
+}
+
+fn decode_tracked_id(id: &str) -> &str {
+    id.strip_prefix(TRACKED_ID_PREFIX).unwrap_or(id)
+}
+
+fn canonical_app_id(app_id: &str) -> String {
+    if parse_folder_record_id(app_id).is_some() {
+        app_id.to_string()
+    } else {
+        encode_tracked_id(decode_tracked_id(app_id))
+    }
+}
+
+fn encode_event_app_id(mut event: Value) -> Value {
+    if let Some(slot) = event.get_mut("app_id") {
+        if let Some(id) = slot.as_str() {
+            *slot = Value::String(encode_tracked_id(id));
+        }
+    }
+    event
+}
+
+fn folder_record_id(kind: &str, folder_name: &str) -> String {
+    let prefix = if kind == "applied" {
+        APPLIED_FOLDER_ID_PREFIX
+    } else {
+        PENDING_FOLDER_ID_PREFIX
+    };
+    format!("{prefix}{folder_name}")
+}
+
+fn parse_folder_record_id(app_id: &str) -> Option<(&'static str, &str)> {
+    if let Some(name) = app_id.strip_prefix(PENDING_FOLDER_ID_PREFIX) {
+        Some(("applications", name))
+    } else {
+        app_id
+            .strip_prefix(APPLIED_FOLDER_ID_PREFIX)
+            .map(|name| ("applied", name))
+    }
+}
+
+fn require_tracked_id(app_id: &str) -> Result<String, Response> {
+    if parse_folder_record_id(app_id).is_some() {
+        return Err(detail_response(
+            StatusCode::BAD_REQUEST,
+            "This action is not supported for folder-only records.",
+        ));
+    }
+    let id = decode_tracked_id(app_id);
+    // Match JavaScript trim and the OpenAPI ECMA-262 whitespace class.
+    if id.chars().all(|c| {
+        matches!(c,
+            '\u{0009}'..='\u{000d}' | ' ' | '\u{00a0}' | '\u{1680}' |
+            '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' |
+            '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        )
+    }) {
+        return Err(detail_response(
+            StatusCode::BAD_REQUEST,
+            "app_id must be a non-empty string",
+        ));
+    }
+    Ok(id.to_string())
+}
+
+fn optional_tracked_id(value: Option<&Value>) -> Result<Option<String>, Response> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(id)) => require_tracked_id(id).map(Some),
+        Some(_) => Err(detail_response(
+            StatusCode::BAD_REQUEST,
+            "app_id must be a non-empty string",
+        )),
+    }
+}
+
+fn folder_item_json(
+    kind: &str,
+    folder_name: &str,
+    folder: &Path,
+    job_url: &str,
+    read_cache: &DashboardReadCache,
+) -> Value {
+    let info = parse_app_folder_info(folder);
+    let is_applied = kind == "applied";
+    let created_at = folder
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(|time| {
+            chrono::DateTime::<chrono::Local>::from(time)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let pdf_url = if info.cv_name == "None" || info.cv_name.is_empty() {
+        String::new()
+    } else {
+        format!("/files/{kind}/{folder_name}/{}", info.cv_name)
+    };
+    let cover_letter_preview = read_cache.cached_cover_preview(&folder.join("cover_letter.txt"));
+    json!({
+        "id": folder_record_id(kind, folder_name),
+        "company": info.company,
+        "title": info.title,
+        "job_url": job_url,
+        "platform": "Generic",
+        "status": if is_applied { "applied" } else { "pending" },
+        "submission_type": if is_applied { "folder_applied" } else { "folder_only" },
+        "cv_filename": if info.cv_name == "None" { "" } else { info.cv_name.as_str() },
+        "has_cover_letter": info.has_cover_letter == "Yes",
+        "cover_letter_preview": cover_letter_preview,
+        "pdf_url": pdf_url,
+        "created_at": created_at,
+        "automation_state": Value::Null,
+        "job_state": Value::Null,
+        "job_id": Value::Null,
+        "lease_owner": Value::Null,
+        "retry_count": 0,
+        "checkpoint": Value::Null,
+        "attempt_status": Value::Null,
+        "error_message": Value::Null,
+        "folder_name": folder_name,
+        "has_artifacts": true
+    })
+}
+
+#[derive(Default)]
+struct ApplicationPackages {
+    pending: Vec<Value>,
+    applied: Vec<Value>,
+    tracked: HashMap<String, ResolvedRowPackages>,
+}
+
+fn resolve_application_packages(
+    conn: &rusqlite::Connection,
+    output_dir: &Path,
+    page: &[job_applier_core::dashboard_index::ApplicationListRow],
+    read_cache: &DashboardReadCache,
+) -> Result<ApplicationPackages, job_applier_core::db::DbError> {
+    let applied_dir = output_dir.join("applied");
+    let apps_dir = output_dir.join("applications");
+    let mut applied_names = folder_names(&applied_dir);
+    let mut pending_names = folder_names(&apps_dir);
+    if applied_names.is_empty() && pending_names.is_empty() {
+        return Ok(ApplicationPackages::default());
+    }
+    let all_names: Vec<String> = applied_names
+        .iter()
+        .chain(pending_names.iter())
+        .cloned()
+        .collect();
+    let named = named_folders_on_conn(conn, &all_names)?;
+    applied_names.sort_unstable();
+    pending_names.sort_unstable();
+    let mut batch: Vec<Package> = applied_names
+        .iter()
+        .filter_map(|name| Package::read(&applied_dir, name))
+        .collect();
+    let applied_len = batch.len();
+    batch.extend(
+        pending_names
+            .iter()
+            .filter_map(|name| Package::read(&apps_dir, name)),
+    );
+    let ownerships = resolve_packages_on_conn(conn, &batch)?;
+    let mut seen_urls = HashSet::new();
+    let names_by_id: HashMap<_, _> = page
+        .iter()
+        .map(|row| (row.app.id.as_str(), row_package_name(&row.app)))
+        .collect();
+    let mut result = ApplicationPackages::default();
+    for (idx, (pkg, ownership)) in batch.into_iter().zip(ownerships).enumerate() {
+        let is_applied = idx < applied_len;
+        if let PackageOwnership::Owned(id) = ownership {
+            if let Some(&name) = names_by_id.get(id.as_str()) {
+                let row = result.tracked.entry(id).or_default();
+                let slot = if is_applied {
+                    &mut row.applied
+                } else {
+                    &mut row.queued
+                };
+                if slot.is_none() || pkg.name == name {
+                    *slot = Some(pkg);
+                }
+            }
+            continue;
+        }
+        if named.contains(&pkg.name) {
+            continue;
+        }
+        match ownership {
+            PackageOwnership::Unowned => {
+                if !seen_urls.insert(pkg.canonical_url().to_string()) {
+                    continue;
+                }
+            }
+            PackageOwnership::MissingMarker | PackageOwnership::BrokenMarker if !is_applied => {}
+            _ => continue,
+        }
+        let kind = if is_applied {
+            "applied"
+        } else {
+            "applications"
+        };
+        let item = folder_item_json(kind, &pkg.name, &pkg.path, pkg.job_url(), read_cache);
+        if is_applied {
+            result.applied.push(item);
+        } else {
+            result.pending.push(item);
+        }
+    }
+    Ok(result)
+}
+
+fn resolve_tracked_artifact_folder(
+    conn: &rusqlite::Connection,
+    root: &Path,
+    app: &ApplicationRecord,
+    allow_unmarked_primary: bool,
+) -> Result<Option<(&'static str, String, PathBuf)>, job_applier_core::db::DbError> {
+    let snapshot = resolve_snapshot_on_conn(
+        conn,
+        std::slice::from_ref(app),
+        &root.join("applied"),
+        &root.join("applications"),
+        None,
+        |_| None,
+        None,
+    )?;
+    let Some(resolved) = snapshot.row(&app.id) else {
+        return Ok(None);
+    };
+    if let Some((kind, name, path)) = pick_owned_package(resolved, &app.status) {
+        return Ok(Some((kind, name.to_owned(), path.to_path_buf())));
+    }
+    let primary_issue = if app.status.eq_ignore_ascii_case("applied") {
+        ("applied", &resolved.named_applied_issue)
+    } else {
+        ("applications", &resolved.named_queued_issue)
+    };
+    if allow_unmarked_primary && !app.folder_name.is_empty() {
+        if let (kind, Some((name, PackageOwnership::MissingMarker))) = primary_issue {
+            let unique = get_application_by_folder_name_on_conn(conn, name)?
+                .is_some_and(|owner| owner.id == app.id);
+            if unique {
+                if let Some(path) = safe_artifact_folder(&root.join(kind), name)
+                    .ok()
+                    .filter(|p| p.is_dir())
+                {
+                    return Ok(Some((kind, name.clone(), path)));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn api_list_applications(
@@ -1732,8 +2034,15 @@ async fn api_list_applications(
     let explicit_scope = q
         .filter
         .as_deref()
+        .map(str::trim)
         .filter(|scope| !scope.is_empty())
-        .map(|scope| scope.trim().to_lowercase());
+        .or_else(|| {
+            q.scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|scope| !scope.is_empty())
+        })
+        .map(str::to_lowercase);
     let queue_only = explicit_scope.is_none() && q.queue_only.unwrap_or(true);
     let scope = explicit_scope
         .as_deref()
@@ -1785,14 +2094,26 @@ async fn api_list_applications(
             },
         )
         .map_err(|e| e.to_string())?;
+        let mut counts_struct = page.counts;
+        let ApplicationPackages { pending: unowned_pending, applied: unowned_applied, tracked: resolved_rows } =
+            if scope == "legacy_inventory" {
+                ApplicationPackages::default()
+            } else {
+                resolve_application_packages(&snapshot, &output_dir, &page.items, &read_cache)
+                    .map_err(|e| e.to_string())?
+            };
+        drop(snapshot);
+        counts_struct.pending += unowned_pending.len();
+        counts_struct.applied += unowned_applied.len();
+        counts_struct.all += unowned_pending.len() + unowned_applied.len();
         let counts = json!({
-            "all": page.counts.all,
-            "queued": page.counts.queued,
-            "action_required": page.counts.action_required,
-            "pending": page.counts.pending,
-            "applied": page.counts.applied,
-            "skipped": page.counts.skipped,
-            "failed": page.counts.failed
+            "all": counts_struct.all,
+            "queued": counts_struct.queued,
+            "action_required": counts_struct.action_required,
+            "pending": counts_struct.pending,
+            "applied": counts_struct.applied,
+            "skipped": counts_struct.skipped,
+            "failed": counts_struct.failed
         });
 
         if !has_explicit_scope && !queue_only && page.total == 0 {
@@ -1831,10 +2152,12 @@ async fn api_list_applications(
                 let filename = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let created_at = folder.metadata().and_then(|metadata| metadata.modified()).ok().map(|time| chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
                 json!({
-                    "id": filename,
+                    "id": folder_record_id("applications", &filename),
                     "company": info.company,
                     "title": info.title,
                     "job_url": info.job_url,
+                    "submission_type": "folder_only",
+                    "folder_name": filename,
                     "cv_filename": info.cv_name,
                     "has_cover_letter": info.has_cover_letter == "Yes",
                     "cover_letter_preview": if info.cover_letter_text.is_empty() { String::new() } else { format!("{}...", info.cover_letter_text.chars().take(160).collect::<String>()) },
@@ -1846,19 +2169,14 @@ async fn api_list_applications(
             return Ok((json!({"items": items, "total": total, "offset": offset, "limit": limit, "scope": scope, "counts": counts}), version));
         }
 
-        let page_apps: Vec<ApplicationRecord> =
-            page.items.iter().map(|row| row.app.clone()).collect();
-        let (_, resolved_rows) = read_cache
-            .resolve_tracker_snapshot(&output_dir, &snapshot, page.apps_version, &page_apps, false)
-            .map_err(|e| e.to_string())?;
-        let items = page
+        let mut items = page
             .items
             .into_iter()
             .map(|row| {
                 let app = row.app;
                 let (folder_name, cover_letter_preview, pdf_url, has_artifacts) =
                     if let Some((kind, owned_name, folder)) =
-                        resolved_rows.get(&app.id).and_then(pick_owned_package)
+                        resolved_rows.get(&app.id).and_then(|row| pick_owned_package(row, &app.status))
                     {
                         let preview = read_cache.cached_cover_preview(&folder.join("cover_letter.txt"));
                         let pdf = if app.cv_filename.is_empty() || app.cv_filename == "None" {
@@ -1872,7 +2190,7 @@ async fn api_list_applications(
                     };
                 let job_state = row.job_state.as_deref();
                 json!({
-                    "id": app.id, "company": app.company, "title": app.title, "job_url": app.job_url,
+                    "id": encode_tracked_id(&app.id), "company": app.company, "title": app.title, "job_url": app.job_url,
                     "platform": app.platform, "status": app.status, "submission_type": app.submission_type,
                     "cv_filename": app.cv_filename, "has_cover_letter": app.has_cover_letter,
                     "cover_letter_preview": cover_letter_preview, "pdf_url": pdf_url, "created_at": app.created_at,
@@ -1888,7 +2206,61 @@ async fn api_list_applications(
                 })
             })
             .collect::<Vec<_>>();
-        Ok((json!({"items": items, "total": page.total, "offset": offset, "limit": limit, "scope": scope, "counts": counts}), page.apps_version.to_string()))
+        let extra_candidates: Vec<Value> = match scope.as_str() {
+            "all" => unowned_pending
+                .into_iter()
+                .chain(unowned_applied)
+                .collect(),
+            "pending" => unowned_pending,
+            "applied" => unowned_applied,
+            _ => Vec::new(),
+        };
+        let extra_items: Vec<Value> = extra_candidates
+            .into_iter()
+            .filter(|item| {
+                let status_ok = status.is_empty()
+                    || item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&status));
+                if !status_ok {
+                    return false;
+                }
+                if search.is_empty() {
+                    return true;
+                }
+                ["company", "title", "job_url", "folder_name"]
+                    .iter()
+                    .any(|key| {
+                        item.get(*key)
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| v.to_lowercase().contains(&search))
+                    })
+            })
+            .collect();
+        let total = page.total + extra_items.len();
+        if items.len() < limit && !extra_items.is_empty() {
+            let extra_offset = offset.saturating_sub(page.total);
+            let remaining = limit - items.len();
+            items.extend(
+                extra_items
+                    .iter()
+                    .skip(extra_offset)
+                    .take(remaining)
+                    .cloned(),
+            );
+        }
+        let version = if extra_items.is_empty() {
+            page.apps_version.to_string()
+        } else {
+            let fp = list_fingerprint(
+                extra_items
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(Value::as_str)),
+            );
+            format!("{}:{fp}", page.apps_version)
+        };
+        Ok((json!({"items": items, "total": total, "offset": offset, "limit": limit, "scope": scope, "counts": counts}), version))
     })
     .await;
 
@@ -1967,9 +2339,13 @@ async fn api_files(State(state): State<AppState>, AxumPath(path): AxumPath<Strin
             (app_root, file_path)
         }
         "by-id" => {
-            let Some(app_id) = parts.next().map(str::to_owned) else {
+            let Some(app_id) = parts.next() else {
                 return (StatusCode::NOT_FOUND, Json(json!({"detail": "Not Found"})))
                     .into_response();
+            };
+            let app_id = match require_tracked_id(app_id) {
+                Ok(id) => id,
+                Err(resp) => return resp,
             };
             let remaining = parts.collect::<Vec<_>>().join("/");
             let db_path = state.db_path.clone();
@@ -2057,48 +2433,145 @@ async fn api_get_application(
 ) -> impl IntoResponse {
     let db_path = state.db_path.clone();
     let root = state.output_dir.clone();
-    let result = tokio::task::spawn_blocking(move || match get_application(&app_id, db_path.as_deref()) {
-        Ok(Some(app)) => {
-            let conn = get_connection(db_path.as_deref()).map_err(|e| e.to_string())?;
-            let snapshot = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            let found = resolve_owned_package_on_conn(&snapshot, &root, &app)?;
-            if let Some((kind, folder_name, folder)) = found {
-                let info = parse_app_folder_info_with_cv(&folder, &app.cv_filename);
-                let tailored = safe_artifact_file(&folder, "tailored_resume.json")
-                    .ok()
-                    .and_then(|path| fs::read_to_string(path).ok())
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .unwrap_or_else(|| json!({}));
-                let bookmarklet =
-                    job_applier_automation::autofill_script::generate_autofill_bookmarklet(
-                        &load_candidate_profile(None),
-                        &info.cover_letter_text,
-                        &info.cv_path,
-                    );
-                let file_url = |name: &str| {
-                    if name == "None" || name.is_empty() {
-                        String::new()
-                    } else {
-                        format!("/files/{kind}/{folder_name}/{name}")
-                    }
-                };
-                Ok(Some(json!({
-                    "id": app.id, "company": info.company, "title": info.title, "job_url": info.job_url,
-                    "cv_filename": info.cv_name, "cv_pdf_url": file_url(&info.cv_name),
-                    "cover_letter": info.cover_letter_text, "tailored_resume": tailored,
+    let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
+        let build_from_folder = |id: &str,
+                                 kind: &str,
+                                 folder_name: &str,
+                                 folder: &Path,
+                                 app: Option<&ApplicationRecord>| {
+            let info = match app {
+                Some(rec) => parse_app_folder_info_with_cv(folder, &rec.cv_filename),
+                None => parse_app_folder_info(folder),
+            };
+            let tailored = safe_artifact_file(folder, "tailored_resume.json")
+                .ok()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let bookmarklet =
+                job_applier_automation::autofill_script::generate_autofill_bookmarklet(
+                    &load_candidate_profile(None),
+                    &info.cover_letter_text,
+                    &info.cv_path,
+                );
+            let file_url = |name: &str| {
+                if name == "None" || name.is_empty() {
+                    String::new()
+                } else {
+                    format!("/files/{kind}/{folder_name}/{name}")
+                }
+            };
+            let proof = safe_artifact_file(folder, "submission_proof.png")
+                .is_ok_and(|path| path.is_file());
+            let fail = safe_artifact_file(folder, "submission_failed.png")
+                .is_ok_and(|path| path.is_file());
+            match app {
+                Some(rec) => json!({
+                    "id": encode_tracked_id(&rec.id),
+                    "company": rec.company,
+                    "title": rec.title,
+                    "job_url": rec.job_url,
+                    "notes": rec.notes,
+                    "status": rec.status,
+                    "platform": rec.platform,
+                    "submission_type": rec.submission_type,
+                    "cv_filename": info.cv_name,
+                    "cv_pdf_url": file_url(&info.cv_name),
+                    "cover_letter": info.cover_letter_text,
+                    "tailored_resume": tailored,
                     "bookmarklet": bookmarklet,
-                    "proof_screenshot_url": if safe_artifact_file(&folder, "submission_proof.png").is_ok_and(|path| path.is_file()) { file_url("submission_proof.png") } else { String::new() },
-                    "fail_screenshot_url": if safe_artifact_file(&folder, "submission_failed.png").is_ok_and(|path| path.is_file()) { file_url("submission_failed.png") } else { String::new() }
-                })))
+                    "proof_screenshot_url": if proof { file_url("submission_proof.png") } else { String::new() },
+                    "fail_screenshot_url": if fail { file_url("submission_failed.png") } else { String::new() }
+                }),
+                None => {
+                    let job_url = Package::read(&root.join(kind), folder_name)
+                        .map(|pkg| pkg.job_url().to_string())
+                        .unwrap_or_default();
+                    let is_applied = kind == "applied";
+                    json!({
+                        "id": id,
+                        "company": info.company,
+                        "title": info.title,
+                        "job_url": job_url,
+                        "notes": if is_applied { "Application package in applied folder" } else { "" },
+                        "status": if is_applied { "applied" } else { "pending" },
+                        "platform": "Generic",
+                        "submission_type": if is_applied { "folder_applied" } else { "folder_only" },
+                        "cv_filename": info.cv_name,
+                        "cv_pdf_url": file_url(&info.cv_name),
+                        "cover_letter": info.cover_letter_text,
+                        "tailored_resume": tailored,
+                        "bookmarklet": bookmarklet,
+                        "proof_screenshot_url": if proof { file_url("submission_proof.png") } else { String::new() },
+                        "fail_screenshot_url": if fail { file_url("submission_failed.png") } else { String::new() },
+                        "has_artifacts": true
+                    })
+                }
+            }
+        };
+
+        if let Some((kind, folder_name)) = parse_folder_record_id(&app_id) {
+            let folder = safe_artifact_folder(&root.join(kind), folder_name)
+                .ok()
+                .filter(|path| path.is_dir());
+            return Ok(folder.map(|path| {
+                build_from_folder(&app_id, kind, folder_name, &path, None)
+            }));
+        }
+
+        let explicit_tracked = app_id.starts_with(TRACKED_ID_PREFIX);
+        let lookup_id = decode_tracked_id(&app_id);
+        init_db(db_path.as_deref()).map_err(|e| e.to_string())?;
+        let conn = get_connection(db_path.as_deref()).map_err(|e| e.to_string())?;
+        let mut db_app = get_application_on_conn(&conn, lookup_id).map_err(|e| e.to_string())?;
+        if db_app.is_none() && !explicit_tracked {
+            db_app = get_application_by_folder_name_on_conn(&conn, lookup_id)
+                .map_err(|e| e.to_string())?;
+        }
+
+        if let Some(app) = db_app {
+            let found = resolve_tracked_artifact_folder(&conn, &root, &app, true)
+                .map_err(|e| e.to_string())?;
+            if let Some((kind, folder_name, folder)) = found {
+                Ok(Some(build_from_folder(&app.id, kind, &folder_name, &folder, Some(&app))))
             } else {
-                Ok(Some(json!({"id": app.id, "company": app.company, "title": app.title, "job_url": app.job_url,
-                    "cv_filename": "", "cv_pdf_url": "", "cover_letter": "", "tailored_resume": {},
-                    "bookmarklet": "", "proof_screenshot_url": "", "fail_screenshot_url": "", "has_artifacts": false
+                Ok(Some(json!({
+                    "id": encode_tracked_id(&app.id),
+                    "company": app.company,
+                    "title": app.title,
+                    "job_url": app.job_url,
+                    "notes": app.notes,
+                    "status": app.status,
+                    "platform": app.platform,
+                    "submission_type": app.submission_type,
+                    "cv_filename": "",
+                    "cv_pdf_url": "",
+                    "cover_letter": "",
+                    "tailored_resume": {},
+                    "bookmarklet": "",
+                    "proof_screenshot_url": "",
+                    "fail_screenshot_url": "",
+                    "has_artifacts": false
                 })))
             }
+        } else if explicit_tracked {
+            Ok(None)
+        } else {
+            let mut found: Vec<_> = ["applications", "applied"]
+                .into_iter()
+                .filter_map(|kind| {
+                    let folder = safe_artifact_folder(&root.join(kind), &app_id).ok()?;
+                    folder.is_dir().then_some((kind, folder))
+                })
+                .collect();
+            if found.len() == 1 {
+                let (kind, folder) = found.remove(0);
+                let id = folder_record_id(kind, &app_id);
+                Ok(Some(build_from_folder(&id, kind, &app_id, &folder, None)))
+            } else {
+                Ok(None)
+            }
         }
-        Ok(None) => Ok(None),
-        Err(e) => Err(e.to_string()),
     })
     .await;
 
@@ -2126,6 +2599,10 @@ async fn api_delete_application(
     State(state): State<AppState>,
     AxumPath(app_id): AxumPath<String>,
 ) -> impl IntoResponse {
+    let app_id = match require_tracked_id(&app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let db_path = state.db_path.clone();
     let output_dir = state.output_dir.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<bool, String> {
@@ -2182,6 +2659,10 @@ async fn api_update_cover_letter(
     AxumPath(app_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    let app_id = match require_tracked_id(&app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let text = body
         .get("cover_letter")
         .and_then(|v| v.as_str())
@@ -2259,14 +2740,20 @@ async fn api_update_cover_letter(
     Json(json!({"status": "success", "message": "Cover letter updated"})).into_response()
 }
 
-fn pick_owned_package(row: &ResolvedRowPackages) -> Option<(&'static str, &str, &Path)> {
-    if let Some(pkg) = &row.queued {
-        Some(("applications", pkg.name.as_str(), pkg.path.as_path()))
+fn pick_owned_package<'a>(
+    row: &'a ResolvedRowPackages,
+    status: &str,
+) -> Option<(&'static str, &'a str, &'a Path)> {
+    let queued = ("applications", row.queued.as_ref());
+    let applied = ("applied", row.applied.as_ref());
+    let ordered = if status.eq_ignore_ascii_case("applied") {
+        [applied, queued]
     } else {
-        row.applied
-            .as_ref()
-            .map(|pkg| ("applied", pkg.name.as_str(), pkg.path.as_path()))
-    }
+        [queued, applied]
+    };
+    ordered.into_iter().find_map(|(kind, package)| {
+        package.map(|pkg| (kind, pkg.name.as_str(), pkg.path.as_path()))
+    })
 }
 
 fn resolve_owned_package_for_id(
@@ -2313,8 +2800,27 @@ fn resolve_owned_package_on_conn(
     .map_err(|e| e.to_string())?;
     Ok(resolved
         .row(&app.id)
-        .and_then(pick_owned_package)
+        .and_then(|row| pick_owned_package(row, &app.status))
         .map(|(kind, name, path)| (kind, name.to_string(), path.to_path_buf())))
+}
+
+fn verify_package_url_owner(
+    conn: &rusqlite::Connection,
+    app: &ApplicationRecord,
+) -> Result<(), (StatusCode, String)> {
+    let internal =
+        |e: job_applier_core::db::DbError| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    match match_url_on_conn(conn, &app.job_url).map_err(internal)? {
+        UrlMatch::Unique(id) if id == app.id => Ok(()),
+        UrlMatch::Ambiguous => Err((
+            StatusCode::CONFLICT,
+            "Cannot publish package: job URL matches multiple applications".into(),
+        )),
+        UrlMatch::Unique(_) | UrlMatch::None => Err((
+            StatusCode::CONFLICT,
+            "Cannot publish package: job URL does not uniquely identify this application".into(),
+        )),
+    }
 }
 
 /// Resolves the package folder exclusively owned by `app` for writes such as
@@ -2328,26 +2834,11 @@ fn resolve_owned_or_allocate_folder_on_conn(
     use rusqlite::OptionalExtension as _;
 
     let internal = |msg: String| (StatusCode::INTERNAL_SERVER_ERROR, msg);
+    verify_package_url_owner(snapshot, app)?;
     if let Some((kind, name, path)) =
         resolve_owned_package_on_conn(snapshot, output_dir, app).map_err(internal)?
     {
         return Ok((kind, name, path, false));
-    }
-    match match_url_on_conn(snapshot, &app.job_url).map_err(|e| internal(e.to_string()))? {
-        UrlMatch::Unique(id) if id == app.id => {}
-        UrlMatch::Ambiguous => {
-            return Err((
-                StatusCode::CONFLICT,
-                "Cannot publish package: job URL matches multiple applications".into(),
-            ));
-        }
-        UrlMatch::Unique(_) | UrlMatch::None => {
-            return Err((
-                StatusCode::CONFLICT,
-                "Cannot publish package: job URL does not uniquely identify this application"
-                    .into(),
-            ));
-        }
     }
     let apps_dir = output_dir.join("applications");
     let applied_dir = output_dir.join("applied");
@@ -2390,7 +2881,12 @@ fn resolve_owned_or_allocate_folder_on_conn(
         candidates.push(format!("{stem}_{n}"));
     }
 
-    fs::create_dir_all(&apps_dir).map_err(|e| internal(e.to_string()))?;
+    let (kind, root) = if app.status.eq_ignore_ascii_case("applied") {
+        ("applied", &applied_dir)
+    } else {
+        ("applications", &apps_dir)
+    };
+    fs::create_dir_all(root).map_err(|e| internal(e.to_string()))?;
     for candidate in candidates {
         if validate_folder_name(&candidate).is_err() {
             continue;
@@ -2398,11 +2894,11 @@ fn resolve_owned_or_allocate_folder_on_conn(
         if is_claimed_by_other(&candidate)? || path_exists_any(&candidate) {
             continue;
         }
-        let Ok(folder) = safe_artifact_folder(&apps_dir, &candidate) else {
+        let Ok(folder) = safe_artifact_folder(root, &candidate) else {
             continue;
         };
         match fs::create_dir(&folder) {
-            Ok(()) => return Ok(("applications", candidate, folder, true)),
+            Ok(()) => return Ok((kind, candidate, folder, true)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(internal(err.to_string())),
         }
@@ -2660,17 +3156,56 @@ struct RegenerateCvRequest {
     expected_cover_letter: Option<String>,
 }
 
+async fn api_update_notes(
+    State(state): State<AppState>,
+    AxumPath(app_id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let app_id = match require_tracked_id(&app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let Some(notes) = body.get("notes").and_then(Value::as_str) else {
+        return detail_response(StatusCode::BAD_REQUEST, "notes must be a string");
+    };
+    let db_path = state.db_path.as_deref();
+    match update_application_notes(&app_id, notes, db_path) {
+        Ok(Some(state_revision)) => {
+            let _ = sync_tracker_csv(db_path, None);
+            Json(json!({
+                "status": "success",
+                "notes": notes,
+                "state_revision": state_revision,
+                "message": "Notes saved"
+            }))
+            .into_response()
+        }
+        Ok(None) => detail_response(StatusCode::NOT_FOUND, "Application not found"),
+        Err(error) => detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
 async fn api_regenerate_cv(
     State(state): State<AppState>,
     AxumPath(app_id): AxumPath<String>,
     body: Option<Json<RegenerateCvRequest>>,
 ) -> impl IntoResponse {
+    let app_id = match require_tracked_id(&app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let expected_cover_letter = body.and_then(|Json(req)| req.expected_cover_letter);
     let app = match get_application(&app_id, state.db_path.as_deref()) {
         Ok(Some(app)) => app,
         Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Application not found"),
         Err(error) => return detail_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
+    let ownership = get_connection(state.db_path.as_deref())
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+        .and_then(|conn| verify_package_url_owner(&conn, &app));
+    if let Err((status, detail)) = ownership {
+        return detail_response(status, detail);
+    }
     let master_path = state.project_root.join("data").join("master_resume.json");
     let example_path = state
         .project_root
@@ -2867,19 +3402,29 @@ async fn api_apply_one(
     AxumPath(app_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    let app_id = match require_tracked_id(&app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     if let Err(response) = require_assisted_mode(&body) {
         return response;
     }
     let Ok(Some(app)) = get_application(&app_id, state.db_path.as_deref()) else {
         return detail_response(StatusCode::NOT_FOUND, "Application not found");
     };
+    if app.status.eq_ignore_ascii_case("applied") {
+        return detail_response(
+            StatusCode::CONFLICT,
+            "Applied applications must be requeued from the tracker",
+        );
+    }
     match enqueue_unless_live(&app, state.db_path.as_deref()) {
         Ok(job_id) => (
             StatusCode::ACCEPTED,
             Json(json!({
                 "status": "queued",
                 "job_id": job_id,
-                "app_id": app.id,
+                "app_id": encode_tracked_id(&app.id),
                 "message": format!("Queued {} for an offline preview.", app.company)
             })),
         )
@@ -2906,11 +3451,6 @@ where
         return response;
     }
     let db_path = state.db_path.as_deref();
-    let ids: Vec<&str> = body
-        .get("app_ids")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
     let count = match body.get("count") {
         None | Some(Value::Null) => Some(5),
         Some(value) => value.as_u64(),
@@ -2921,6 +3461,25 @@ where
             format!("count must be between 1 and {MAX_BATCH_APPLY}"),
         );
     };
+    let mut ids = Vec::new();
+    match body.get("app_ids") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(raw_ids)) => {
+            for id in raw_ids {
+                match optional_tracked_id(Some(id)) {
+                    Ok(Some(app_id)) => ids.push(app_id),
+                    Ok(None) => {}
+                    Err(resp) => return resp,
+                }
+            }
+        }
+        Some(_) => {
+            return detail_response(
+                StatusCode::BAD_REQUEST,
+                "app_ids must be an array of strings",
+            );
+        }
+    }
     if ids.len() as u64 > MAX_BATCH_APPLY {
         return detail_response(
             StatusCode::BAD_REQUEST,
@@ -2968,6 +3527,13 @@ where
     let is_active = &is_active;
     let checks: Vec<(ApplicationRecord, bool, String)> = stream::iter(apps)
         .map(|app| async move {
+            if app.status.eq_ignore_ascii_case("applied") {
+                return (
+                    app,
+                    false,
+                    "Applied applications must be requeued from the tracker".into(),
+                );
+            }
             if !app.job_url.starts_with("http") {
                 return (app, false, "Invalid job URL".to_string());
             }
@@ -2989,12 +3555,14 @@ where
     let mut skipped = Vec::new();
     for (app, active, reason) in checks {
         if !active {
-            skipped.push(json!({"app_id": app.id, "reason": reason}));
+            skipped.push(json!({"app_id": encode_tracked_id(&app.id), "reason": reason}));
             continue;
         }
         match enqueue_unless_live(&app, db_path) {
             Ok(job_id) => job_ids.push(job_id),
-            Err(error) => skipped.push(json!({"app_id": app.id, "reason": error})),
+            Err(error) => {
+                skipped.push(json!({"app_id": encode_tracked_id(&app.id), "reason": error}))
+            }
         }
     }
 
@@ -3052,6 +3620,10 @@ async fn api_mark_done(
     AxumPath(app_id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Response {
+    let app_id = match require_tracked_id(&app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let payload: Value = if body.is_empty() {
         Value::Null
     } else {
@@ -3115,7 +3687,9 @@ async fn api_mark_done(
                 if let Some(exp_job_state) = &expected_job_state {
                     let current_job_state: String = tx
                         .query_row(
-                            "SELECT state FROM automation_jobs WHERE app_id = ?1 ORDER BY updated_at DESC, rowid DESC LIMIT 1;",
+                            &format!(
+                                "SELECT state FROM automation_jobs WHERE app_id = ?1 ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1;"
+                            ),
                             rusqlite::params![app.id],
                             |r| r.get(0),
                         )
@@ -3175,10 +3749,20 @@ async fn api_mark_done(
                     ));
                 }
                 let info = parse_app_folder_info_with_cv(&source.path, &app.cv_filename);
-                let job_url = if source.job_url().is_empty() {
-                    app.job_url.clone()
+                let company = if app.company.trim().is_empty() {
+                    info.company.as_str()
                 } else {
-                    source.job_url().to_string()
+                    app.company.as_str()
+                };
+                let title = if app.title.trim().is_empty() {
+                    info.title.as_str()
+                } else {
+                    app.title.as_str()
+                };
+                let job_url = if app.job_url.trim().is_empty() {
+                    source.job_url()
+                } else {
+                    app.job_url.as_str()
                 };
                 let move_nonce = new_move_nonce();
                 let journal = PackageMoveJournal {
@@ -3212,10 +3796,10 @@ async fn api_mark_done(
                 let sql_result = (|| -> Result<(), String> {
                     let changed = tx
                         .execute(
-                            "UPDATE applications SET company = ?1, title = ?2, job_url = ?3, status = 'applied', submission_type = 'web_dashboard', notes = 'Marked as done from Web Dashboard', has_cover_letter = ?4, has_artifacts = 1, folder_name = ?5, updated_at = ?6 WHERE id = ?7",
+                            "UPDATE applications SET company = ?1, title = ?2, job_url = ?3, status = 'applied', submission_type = 'web_dashboard', notes = CASE WHEN TRIM(notes) = '' THEN 'Marked as done from Web Dashboard' ELSE notes END, has_cover_letter = ?4, has_artifacts = 1, folder_name = ?5, updated_at = ?6 WHERE id = ?7",
                             rusqlite::params![
-                                info.company,
-                                info.title,
+                                company,
+                                title,
                                 job_url,
                                 info.has_cover_letter == "Yes",
                                 source.name,
@@ -3329,9 +3913,12 @@ async fn api_app_diagnostics(
     State(state): State<AppState>,
     AxumPath(app_id): AxumPath<String>,
 ) -> Response {
+    if let Some((kind, folder_name)) = parse_folder_record_id(&app_id) {
+        return folder_diagnostics_response(&state.output_dir, kind, folder_name, &app_id);
+    }
     let db_path = state.db_path.clone();
     let output_dir = state.output_dir.clone();
-    let id_for_lookup = app_id.clone();
+    let id_for_lookup = decode_tracked_id(&app_id).to_owned();
     let resolved = tokio::task::spawn_blocking(move || {
         resolve_owned_package_for_id(db_path.as_deref(), &output_dir, &id_for_lookup)
     })
@@ -3339,41 +3926,54 @@ async fn api_app_diagnostics(
     .map_err(|e| e.to_string())
     .and_then(|res| res);
     match resolved {
-        Ok(Some((_, _, folder))) => diagnostics_response(&app_id, &folder),
+        Ok(Some((_, _, folder))) => diagnostics_response(&canonical_app_id(&app_id), &folder),
         Ok(None) => detail_response(StatusCode::NOT_FOUND, "Not Found"),
         Err(detail) => detail_response(StatusCode::INTERNAL_SERVER_ERROR, detail),
     }
+}
+
+fn folder_diagnostics_response(
+    output_dir: &Path,
+    root: &str,
+    folder_name: &str,
+    id: &str,
+) -> Response {
+    if !matches!(root, "applications" | "applied") {
+        return detail_response(StatusCode::NOT_FOUND, "Not Found");
+    }
+    let Ok(folder) = safe_artifact_folder(&output_dir.join(root), folder_name) else {
+        return detail_response(StatusCode::NOT_FOUND, "Not Found");
+    };
+    if !folder.is_dir() {
+        return detail_response(StatusCode::NOT_FOUND, "Not Found");
+    }
+    diagnostics_response(id, &folder)
 }
 
 async fn api_folder_diagnostics(
     State(state): State<AppState>,
     AxumPath((root, folder_name)): AxumPath<(String, String)>,
 ) -> Response {
-    if !matches!(root.as_str(), "applications" | "applied") {
-        return detail_response(StatusCode::NOT_FOUND, "Not Found");
-    }
-    let Ok(folder) = safe_artifact_folder(&state.output_dir.join(&root), &folder_name) else {
-        return detail_response(StatusCode::NOT_FOUND, "Not Found");
-    };
-    if !folder.is_dir() {
-        return detail_response(StatusCode::NOT_FOUND, "Not Found");
-    }
-    diagnostics_response(&folder_name, &folder)
+    folder_diagnostics_response(&state.output_dir, &root, &folder_name, &folder_name)
+}
+
+fn prune_response(removed: &[String], label: &str) -> Json<Value> {
+    let pruned = removed.len();
+    let ids: Vec<String> = removed.iter().map(|id| encode_tracked_id(id)).collect();
+    Json(json!({
+        "status": "success",
+        "pruned_count": pruned,
+        "message": format!("Pruned {pruned} {label}."),
+        "removed": pruned,
+        "ids": ids
+    }))
 }
 
 async fn api_prune_dupes(State(state): State<AppState>) -> impl IntoResponse {
     match prune_duplicate_applications(state.db_path.as_deref()) {
         Ok(removed) => {
             let _ = sync_tracker_csv(state.db_path.as_deref(), None);
-            let pruned = removed.len();
-            Json(json!({
-                "status": "success",
-                "pruned_count": pruned,
-                "message": format!("Pruned {pruned} duplicate applications."),
-                "removed": pruned,
-                "ids": removed
-            }))
-            .into_response()
+            prune_response(&removed, "duplicate applications").into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3394,14 +3994,7 @@ async fn api_prune_inactive(State(state): State<AppState>) -> impl IntoResponse 
         }
     }
     let _ = sync_tracker_csv(state.db_path.as_deref(), None);
-    let pruned = removed.len();
-    Json(json!({
-        "status": "success",
-        "pruned_count": pruned,
-        "message": format!("Pruned {pruned} inactive applications."),
-        "removed": pruned,
-        "ids": removed
-    }))
+    prune_response(&removed, "inactive applications")
 }
 
 /// Location of an owned queued package: the tailored resume, else a token in its folder name.
@@ -3530,15 +4123,7 @@ async fn api_prune_by_region(
         );
     }
     let _ = sync_tracker_csv(db_path, None);
-    let pruned = removed.len();
-    Json(json!({
-        "status": "success",
-        "pruned_count": pruned,
-        "message": format!("Pruned {pruned} applications outside the region."),
-        "removed": pruned,
-        "ids": removed
-    }))
-    .into_response()
+    prune_response(&removed, "applications outside the region").into_response()
 }
 
 async fn api_cleanup(State(state): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -3632,7 +4217,7 @@ fn automation_status_job_on_conn(conn: &rusqlite::Connection, selector: &str) ->
     conn.query_row(sql, [], |row| {
         Ok(json!({
             "id": row.get::<_, String>(0)?,
-            "app_id": row.get::<_, String>(1)?,
+            "app_id": encode_tracked_id(&row.get::<_, String>(1)?),
             "adapter": row.get::<_, String>(2)?,
             "adapter_version": row.get::<_, String>(3)?,
             "state": row.get::<_, String>(4)?,
@@ -4090,6 +4675,7 @@ async fn api_automation_events(
             for event in rows {
                 let id = event.get("id").and_then(Value::as_i64).unwrap_or(0);
                 if id > cursor {
+                    let event = encode_event_app_id(event);
                     let kind = event
                         .get("event_type")
                         .and_then(Value::as_str)
@@ -4138,6 +4724,10 @@ async fn api_app_automation_status(
     let app_id_clone = app_id.clone();
     let job_id_filter = query.job_id.clone();
     let jobs = tokio::task::spawn_blocking(move || {
+        if parse_folder_record_id(&app_id_clone).is_some() {
+            return Vec::new();
+        }
+        let app_id_clone = decode_tracked_id(&app_id_clone).to_string();
         let _ = init_db(db_path.as_deref());
         get_connection(db_path.as_deref())
             .ok()
@@ -4149,7 +4739,7 @@ async fn api_app_automation_status(
                     .query_map(rusqlite::params![app_id_clone, job_id_filter], |row| {
                         Ok(json!({
                             "job_id": row.get::<_, String>(0)?,
-                            "app_id": row.get::<_, String>(1)?,
+                            "app_id": encode_tracked_id(&row.get::<_, String>(1)?),
                             "attempt_id": row.get::<_, Option<String>>(2)?,
                             "attempt_number": row.get::<_, Option<i64>>(3)?,
                             "state": row.get::<_, String>(4)?,
@@ -4172,7 +4762,7 @@ async fn api_app_automation_status(
     })
     .await
     .unwrap_or_default();
-    Json(json!({"app_id": app_id, "jobs": jobs}))
+    Json(json!({"app_id": canonical_app_id(&app_id), "jobs": jobs}))
 }
 
 async fn api_app_automation_events(
@@ -4182,12 +4772,20 @@ async fn api_app_automation_events(
     let db_path = state.db_path.clone();
     let app_id_clone = app_id.clone();
     let events = tokio::task::spawn_blocking(move || {
-        list_events(None, Some(&app_id_clone), 50, db_path.as_deref()).unwrap_or_default()
+        if parse_folder_record_id(&app_id_clone).is_some() {
+            return Vec::new();
+        }
+        let app_id_clone = decode_tracked_id(&app_id_clone).to_string();
+        list_events(None, Some(&app_id_clone), 50, db_path.as_deref())
+            .unwrap_or_default()
+            .into_iter()
+            .map(encode_event_app_id)
+            .collect()
     })
     .await
     .unwrap_or_default();
     Json(json!({
-        "app_id": app_id,
+        "app_id": canonical_app_id(&app_id),
         "events": events,
         "has_more": false,
         "next_after": 0
@@ -4627,7 +5225,7 @@ async fn api_list_notifications(
                     "id": item.id,
                     "notification_id": item.notification_id,
                     "job_id": item.job_id,
-                    "app_id": item.app_id,
+                    "app_id": item.app_id.as_deref().map(encode_tracked_id),
                     "event_id": item.event_id,
                     "category": item.category,
                     "severity": item.severity,
@@ -4953,6 +5551,7 @@ async fn api_auth_logout_impl(
 
 async fn api_auth_session(
     State(state): State<AppState>,
+    headers: HeaderMap,
     identity: Option<axum::Extension<SessionIdentity>>,
 ) -> Response {
     let now = SystemTime::now()
@@ -4977,6 +5576,16 @@ async fn api_auth_session(
             "sign_out_url": "/cdn-cgi/access/logout",
             "reauth_url": "/"
         })
+    } else if has_local_signed_out_cookie(&headers) {
+        json!({
+            "authenticated": false,
+            "mode": "local",
+            "identity": null,
+            "expires_at": null,
+            "expires_in": null,
+            "sign_out_url": null,
+            "reauth_url": "/"
+        })
     } else {
         json!({
             "authenticated": true,
@@ -4996,8 +5605,44 @@ async fn api_auth_session(
     response
 }
 
+async fn api_auth_session_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    if state.auth.config.cf_access_enabled {
+        return detail_response(StatusCode::NOT_FOUND, "Not Found");
+    }
+    let secure = is_trusted_https_request(
+        &state.auth.config,
+        &headers,
+        peer.map(|axum::Extension(c)| c.0.ip()),
+    );
+    let mut response = Json(json!({
+        "authenticated": true,
+        "mode": "local",
+        "identity": "local-operator",
+        "expires_at": null,
+        "expires_in": null,
+        "sign_out_url": null,
+        "reauth_url": "/"
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        clear_local_signed_out_cookie_header(secure),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
+    response
+}
+
 async fn api_auth_session_logout(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     identity: Option<axum::Extension<SessionIdentity>>,
 ) -> Response {
     let owner = if state.auth.config.cf_access_enabled {
@@ -5026,6 +5671,17 @@ async fn api_auth_session_logout(
     response
         .headers_mut()
         .insert(header::SET_COOKIE, clear_access_cookie_header(cf_enabled));
+    if !cf_enabled {
+        let secure = is_trusted_https_request(
+            &state.auth.config,
+            &headers,
+            peer.map(|axum::Extension(c)| c.0.ip()),
+        );
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            set_local_signed_out_cookie_header(secure),
+        );
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, no-cache"),
@@ -5169,7 +5825,7 @@ mod browser_login_route_tests {
             email: "op@example.test".into(),
             expires_at: 9_999_999_999,
         }));
-        let resp = api_auth_session_logout(State(state), identity).await;
+        let resp = api_auth_session_logout(State(state), HeaderMap::new(), None, identity).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let set_cookie = resp
             .headers()
@@ -5421,7 +6077,8 @@ async fn api_tracker(
                     "proof_path": app.proof_screenshot,
                     "notes": app.notes,
                     "folder_name": folder_name,
-                    "id": app.id,
+                    "id": encode_tracked_id(&app.id),
+                    "failed": page.failed_ids.contains(&app.id),
                     "state_revision": page.revisions.get(&app.id).copied()
                 })
             })
@@ -5469,12 +6126,9 @@ async fn api_tracker_update_status(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Response {
-    let app_id = match body.get("app_id") {
-        None => None,
-        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
-        Some(_) => {
-            return detail_response(StatusCode::BAD_REQUEST, "app_id must be a non-empty string");
-        }
+    let app_id = match optional_tracked_id(body.get("app_id")) {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let text = |key: &str| {
         body.get(key)
@@ -5491,6 +6145,10 @@ async fn api_tracker_update_status(
     let db_path = state.db_path.clone();
     let status_for_db = status.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
+        #[cfg(test)]
+        if let Some(id) = &app_id {
+            pause_on_app_gate(&BEFORE_TRACKER_COMMIT_GATES, id);
+        }
         let internal = |msg: String| (StatusCode::INTERNAL_SERVER_ERROR, msg);
         let db = db_path.as_deref();
         init_db(db).map_err(|e| internal(e.to_string()))?;
@@ -5554,7 +6212,9 @@ async fn api_tracker_update_status(
             },
             || Ok(()),
             internal,
-        )
+        )?;
+        let _ = sync_tracker_csv(db, None);
+        Ok(())
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -5562,7 +6222,6 @@ async fn api_tracker_update_status(
     if let Err((code, detail)) = outcome {
         return detail_response(code, detail);
     }
-    let _ = sync_tracker_csv(state.db_path.as_deref(), None);
     Json(json!({
         "status": "success",
         "updated": true,
@@ -5595,14 +6254,9 @@ struct RequeueTarget {
 }
 
 impl RequeueTarget {
-    fn from_value(value: &Value) -> Option<Self> {
+    fn from_value(value: &Value) -> Result<Option<Self>, Response> {
         let target = Self {
-            app_id: value
-                .get("app_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("")
-                .to_string(),
+            app_id: optional_tracked_id(value.get("app_id"))?.unwrap_or_default(),
             job_url: value
                 .get("job_url")
                 .and_then(Value::as_str)
@@ -5625,9 +6279,9 @@ impl RequeueTarget {
             selected_package: None,
         };
         if target.app_id.is_empty() && target.job_url.is_empty() && target.folder_name.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(target)
+            Ok(Some(target))
         }
     }
 }
@@ -5679,30 +6333,28 @@ fn resolve_requeue_target_on_tx(
     };
 
     let target_canon = canonicalize_url(&target.job_url);
-    let matched_app = if !target.job_url.is_empty() {
-        let url_match = match_url_on_conn(tx, &target.job_url)
-            .map_err(|e| RequeueError::Internal(e.to_string()))?;
-        match (app_by_id, url_match) {
-            (Some(app), UrlMatch::Unique(id)) if app.id == id => Some(app),
-            (Some(app), UrlMatch::None) if canonicalize_url(&app.job_url) == target_canon => {
-                Some(app)
-            }
-            (Some(_), _) => {
-                return Err(RequeueError::Conflict(
-                    "Requested app_id and job_url belong to different jobs".into(),
-                ));
-            }
-            (None, UrlMatch::Unique(id)) => get_application_on_conn(tx, &id)
+    let matched_app = if let Some(app) = app_by_id {
+        if !target.job_url.is_empty() && canonicalize_url(&app.job_url) != target_canon {
+            return Err(RequeueError::Conflict(
+                "Requested app_id and job_url belong to different jobs".into(),
+            ));
+        }
+        Some(app)
+    } else if target.job_url.is_empty() {
+        None
+    } else {
+        match match_url_on_conn(tx, &target.job_url)
+            .map_err(|e| RequeueError::Internal(e.to_string()))?
+        {
+            UrlMatch::Unique(id) => get_application_on_conn(tx, &id)
                 .map_err(|e| RequeueError::Internal(e.to_string()))?,
-            (None, UrlMatch::Ambiguous) => {
+            UrlMatch::Ambiguous => {
                 return Err(RequeueError::Conflict(
                     "Job URL matches multiple applications (canonical URL tie)".into(),
                 ));
             }
-            (None, UrlMatch::None) => None,
+            UrlMatch::None => None,
         }
-    } else {
-        app_by_id
     };
 
     if !target.folder_name.is_empty() {
@@ -6249,15 +6901,19 @@ fn requeue_single_item(
 }
 
 async fn api_tracker_requeue(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let Some(target) = RequeueTarget::from_value(&body) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "detail": "Must provide job_url, folder_name, or app_id",
-                "error": "Must provide job_url, folder_name, or app_id"
-            })),
-        )
-            .into_response();
+    let target = match RequeueTarget::from_value(&body) {
+        Ok(Some(target)) => target,
+        Err(response) => return response,
+        Ok(None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "detail": "Must provide job_url, folder_name, or app_id",
+                    "error": "Must provide job_url, folder_name, or app_id"
+                })),
+            )
+                .into_response()
+        }
     };
     let db_path = state.db_path.clone();
     let output_dir = state.output_dir.clone();
@@ -6294,7 +6950,7 @@ async fn api_tracker_requeue(State(state): State<AppState>, Json(body): Json<Val
                 "status": "success",
                 "requeued": true,
                 "count": 1,
-                "app_id": item.app_id,
+                "app_id": encode_tracked_id(&item.app_id),
                 "job_id": item.job_id,
                 "folder_name": item.folder_name,
                 "message": format!("Successfully queued {label} for processing!")
@@ -6342,21 +6998,23 @@ async fn api_tracker_batch_requeue(
         let mut targets = Vec::new();
         if let Some(items) = body.get("items").and_then(Value::as_array) {
             for item in items {
-                if let Some(target) = RequeueTarget::from_value(item) {
-                    targets.push(target);
+                match RequeueTarget::from_value(item) {
+                    Ok(Some(target)) => targets.push(target),
+                    Ok(None) => {}
+                    Err(response) => return response,
                 }
             }
         }
         if let Some(ids) = body.get("app_ids").and_then(Value::as_array) {
-            for id in ids
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                targets.push(RequeueTarget {
-                    app_id: id.to_string(),
-                    ..Default::default()
-                });
+            for id in ids {
+                match optional_tracked_id(Some(id)) {
+                    Ok(Some(app_id)) => targets.push(RequeueTarget {
+                        app_id,
+                        ..Default::default()
+                    }),
+                    Ok(None) => {}
+                    Err(response) => return response,
+                }
             }
         }
         targets
@@ -6517,7 +7175,7 @@ async fn api_tracker_batch_requeue(
                 requeue_all,
             ) {
                 Ok(Some(item)) => enqueued.push(json!({
-                    "app_id": item.app_id,
+                    "app_id": encode_tracked_id(&item.app_id),
                     "job_id": item.job_id,
                     "job_url": item.job_url,
                     "folder_name": item.folder_name
@@ -6827,6 +7485,22 @@ async fn api_get_profile() -> impl IntoResponse {
 }
 
 async fn api_save_profile(Json(body): Json<Value>) -> impl IntoResponse {
+    if let Some(salary) = body.get("salary_expectation").and_then(Value::as_object) {
+        if let (Some(minimum), Some(desired)) = (
+            salary.get("minimum").and_then(Value::as_f64),
+            salary.get("desired").and_then(Value::as_f64),
+        ) {
+            if minimum > desired {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "detail": "Minimum salary expectation cannot exceed desired salary expectation."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     match save_candidate_profile(&body, None) {
         Ok(()) => Json(json!({"status": "saved"})).into_response(),
         Err(e) => (
@@ -9567,6 +10241,57 @@ mod region_prune_tests {
     }
 
     #[tokio::test]
+    async fn tracker_status_refreshes_csv_after_request_cancellation() {
+        let f = fixture(&[("cancelled_request", "pending")]);
+        let (entered, release) = arm_app_gate(&BEFORE_TRACKER_COMMIT_GATES, "cancelled_request");
+        let request = tokio::spawn(post_json(
+            f.router.clone(),
+            "/api/tracker/update-status",
+            json!({"app_id": "cancelled_request", "status": "failed"}),
+        ));
+        wait_gate(entered).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        let tracker = f.dir.path().join("tracker.csv");
+        let refreshed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !fs::read_to_string(&tracker).is_ok_and(|csv| csv.contains(",failed,")) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(app_status(&f, "cancelled_request"), "failed");
+        assert!(
+            refreshed.is_ok(),
+            "CSV did not reflect the committed status"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_apply_rejects_applied_apps_even_if_status_changes_during_check() {
+        let f = fixture(&[("done", "applied"), ("later", "pending")]);
+        let db = &f.db;
+        let response = batch_apply_with(
+            test_app_state(f.dir.path(), db),
+            json!({"app_ids": ["done", "later"]}),
+            |url| async move {
+                assert!(url.ends_with("/later"), "{url}");
+                get_connection(Some(db))
+                    .unwrap()
+                    .execute(
+                        "UPDATE applications SET status = 'applied' WHERE id = 'later'",
+                        [],
+                    )
+                    .unwrap();
+                (true, String::new())
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(get_queue_stats(Some(db)).unwrap()["total_jobs"], 0);
+    }
+
+    #[tokio::test]
     async fn batch_apply_checks_several_jobs_at_the_same_time() {
         let f = fixture(&[("a", "pending"), ("b", "pending"), ("c", "pending")]);
         set_runtime_pause(false, Some(&f.db)).unwrap();
@@ -10859,9 +11584,10 @@ mod region_prune_tests {
         assert_eq!(
             RequeueTarget::from_value(&json!({"app_id": "one "}))
                 .unwrap()
+                .unwrap()
                 .app_id,
             "one "
         );
-        assert!(RequeueTarget::from_value(&json!({"app_id": "   "})).is_none());
+        assert!(RequeueTarget::from_value(&json!({"app_id": "   "})).is_err());
     }
 }

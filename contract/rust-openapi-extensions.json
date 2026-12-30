@@ -98,7 +98,7 @@
             "minLength": 1,
             "pattern": "\\S",
             "title": "App Id",
-            "description": "Exact opaque application ID (not trimmed). Omit to target a unique normalized job_url match; blank or non-string values return 400."
+            "description": "Exact opaque application ID from the tracker. Surrounding whitespace is significant. Omit to target a unique normalized job_url match. Empty, ECMAScript whitespace-only, and non-string values return 400."
           }
         },
         "required": ["status"],

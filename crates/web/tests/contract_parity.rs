@@ -1047,18 +1047,39 @@ async fn python_goldens_match_rust_responses() {
                     expected_override = Some(merged);
                     continue;
                 }
+                if let Some(expected_val) = divergence["added_string_value"].as_str() {
+                    let field = path.trim_start_matches("$.");
+                    let removed = actual.as_object_mut().and_then(|obj| obj.remove(field));
+                    if removed.as_ref().and_then(Value::as_str) != Some(expected_val) {
+                        failures.push((
+                            name.to_owned(),
+                            format!(
+                                "{path}: expected added string {expected_val:?}, got {removed:?}"
+                            ),
+                        ));
+                    }
+                    continue;
+                }
                 if let Some(added_key) = divergence["added_integer_key"].as_str() {
                     let items = actual
                         .get_mut(path.trim_start_matches("$."))
                         .and_then(Value::as_array_mut);
                     for obj in items.into_iter().flatten().filter_map(Value::as_object_mut) {
-                        if obj.contains_key("id")
-                            && obj
-                                .remove(added_key)
-                                .and_then(|v| v.as_i64())
-                                .is_none_or(|n| n < 1)
+                        if !obj.contains_key("id") {
+                            continue;
+                        }
+                        if obj
+                            .remove(added_key)
+                            .and_then(|v| v.as_i64())
+                            .is_none_or(|n| n < 1)
                         {
                             failures.push((name.to_owned(), format!("{path}[*].{added_key}")));
+                        }
+                        let Some(key) = divergence["added_boolean_key"].as_str() else {
+                            continue;
+                        };
+                        if !obj.remove(key).is_some_and(|v| v.is_boolean()) {
+                            failures.push((name.to_owned(), format!("{path}[*].{key}")));
                         }
                     }
                     continue;

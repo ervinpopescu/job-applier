@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use url::Url;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 10;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 pub const SQLITE_BUSY_TIMEOUT_SECS: u64 = 300;
 
 // Lock ordering invariant: always acquire DB_MIGRATION_LOCK before any DB flock;
@@ -883,6 +883,11 @@ const MIGRATIONS: &[(i64, &str, MigrationFn)] = &[
         "dashboard_read_indexes_and_counters",
         crate::dashboard_index::migration_10_dashboard_read_indexes_and_counters,
     ),
+    (
+        11,
+        "fix_dashboard_flags_and_attempts",
+        crate::dashboard_index::migration_11_fix_dashboard_flags_and_attempts,
+    ),
 ];
 
 pub fn run_migrations(custom_path: Option<&Path>) -> Result<usize, DbError> {
@@ -1688,6 +1693,21 @@ pub fn get_application_on_conn(
     Ok(rec)
 }
 
+pub fn get_application_by_folder_name_on_conn(
+    conn: &Connection,
+    folder_name: &str,
+) -> Result<Option<ApplicationRecord>, DbError> {
+    let mut stmt = conn.prepare("SELECT * FROM applications WHERE folder_name = ?1 LIMIT 2;")?;
+    let mut rows = stmt
+        .query_map(params![folder_name], row_to_application)?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.len() == 1 {
+        Ok(rows.pop())
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn get_application(
     app_id: &str,
     custom_path: Option<&Path>,
@@ -1750,6 +1770,27 @@ pub fn update_application_status(
         ],
     )?;
     Ok(changed > 0)
+}
+
+pub fn update_application_notes(
+    app_id: &str,
+    notes: &str,
+    custom_path: Option<&Path>,
+) -> Result<Option<i64>, DbError> {
+    init_db(custom_path)?;
+    let mut conn = get_connection(custom_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = now_local_str();
+    let changed = tx.execute(
+        "UPDATE applications SET notes = ?1, updated_at = ?2 WHERE id = ?3;",
+        params![notes, now, app_id],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let revision = crate::dashboard_index::read_app_revision_on_conn(&tx, app_id)?;
+    tx.commit()?;
+    Ok(revision)
 }
 
 pub fn delete_application(app_id: &str, custom_path: Option<&Path>) -> Result<bool, DbError> {
@@ -2386,7 +2427,7 @@ mod tests {
     fn migration_skips_a_version_that_another_process_applied() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("race.db");
-        drop(schema_at(&db_path, 9));
+        drop(schema_at(&db_path, CURRENT_SCHEMA_VERSION - 1));
         migrate_behind_another_writer(&db_path, |other| {
             let (version, name, migration) = MIGRATIONS[MIGRATIONS.len() - 1];
             migration(other).unwrap();
@@ -2451,7 +2492,10 @@ mod tests {
             [],
         )
         .unwrap();
-        assert_eq!(run_migrations(Some(&db_path)).unwrap(), 1);
+        assert_eq!(
+            run_migrations(Some(&db_path)).unwrap(),
+            (CURRENT_SCHEMA_VERSION - 9) as usize
+        );
         let pending: i64 = conn
             .query_row(
                 "SELECT count FROM dashboard_counters WHERE bucket = 'app_status' AND key = 'pending'",
