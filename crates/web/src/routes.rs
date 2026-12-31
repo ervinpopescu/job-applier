@@ -1384,13 +1384,15 @@ mod wayland_viewer_health_tests {
         assert_eq!(body["status"], "recovery needed");
     }
 
-    #[test]
-    fn health_reports_busy_when_live_restore_holds_the_lock() {
-        let root = tempfile::tempdir().unwrap();
-        let db_path = root.path().join("data/job_applier.db");
-        let staging = root.path().join("data/job-applier-restore-live");
-        let operation_db = db_path.clone();
-        let operation_staging = staging.clone();
+    fn hold_live_restore_lock(
+        db_path: &Path,
+        staging: &Path,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<Result<(), job_applier_core::db::DbError>>,
+    ) {
+        let operation_db = db_path.to_path_buf();
+        let operation_staging = staging.to_path_buf();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (finish_tx, finish_rx) = std::sync::mpsc::channel();
         let operation = std::thread::spawn(move || {
@@ -1411,6 +1413,15 @@ mod wayland_viewer_health_tests {
             )
         });
         started_rx.recv().unwrap();
+        (finish_tx, operation)
+    }
+
+    #[test]
+    fn health_reports_busy_when_live_restore_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("data/job_applier.db");
+        let staging = root.path().join("data/job-applier-restore-live");
+        let (finish_tx, operation) = hold_live_restore_lock(&db_path, &staging);
 
         let (status, Json(body)) = health_response(root.path(), &db_path);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -1425,28 +1436,7 @@ mod wayland_viewer_health_tests {
         let root = tempfile::tempdir().unwrap();
         let db_path = root.path().join("data/job_applier.db");
         let staging = root.path().join("data/job-applier-restore-live");
-        let operation_db = db_path.clone();
-        let operation_staging = staging.clone();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
-        let operation = std::thread::spawn(move || {
-            job_applier_core::db::exclusive_db_operation(
-                Some(&operation_db),
-                std::time::Duration::from_secs(3),
-                || {
-                    fs::create_dir_all(&operation_staging)?;
-                    fs::write(
-                        operation_staging.join("publication-in-progress"),
-                        b"publishing",
-                    )?;
-                    started_tx.send(()).unwrap();
-                    finish_rx.recv().unwrap();
-                    fs::remove_dir_all(&operation_staging)?;
-                    Ok(())
-                },
-            )
-        });
-        started_rx.recv().unwrap();
+        let (finish_tx, operation) = hold_live_restore_lock(&db_path, &staging);
 
         let health_root = root.path().to_path_buf();
         let health_db = db_path.clone();
@@ -1642,6 +1632,44 @@ async fn proxy_ws_to_unix(
     }
 }
 
+const IN_PROGRESS_JOB_STATES: &[&str] = &[
+    "claimed",
+    "navigating",
+    "filling",
+    "validating",
+    "submit_intent",
+    "verifying",
+];
+
+const EXCEPTION_JOB_STATES: &[&str] = &[
+    "auth_required",
+    "mfa_required",
+    "captcha_required",
+    "unknown_question",
+    "site_changed",
+    "ambiguous_submission",
+];
+
+fn count_job_states(counts: &HashMap<String, i64>, states: &[&str]) -> i64 {
+    states
+        .iter()
+        .map(|state| counts.get(*state).copied().unwrap_or(0))
+        .sum()
+}
+
+fn queue_status_json(counts: &HashMap<String, i64>) -> Value {
+    let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+    json!({
+        "ready": count("ready"),
+        "claimed": count("claimed"),
+        "in_progress": count_job_states(counts, IN_PROGRESS_JOB_STATES),
+        "retry_wait": count("retry_wait"),
+        "applied": count("applied"),
+        "exceptions": count_job_states(counts, EXCEPTION_JOB_STATES),
+        "total_jobs": counts.values().sum::<i64>()
+    })
+}
+
 fn queue_summary_from_counts(counts: &HashMap<String, i64>) -> Value {
     let count = |name: &str| counts.get(name).copied().unwrap_or(0);
     let total_jobs: i64 = counts.values().sum();
@@ -1650,36 +1678,14 @@ fn queue_summary_from_counts(counts: &HashMap<String, i64>) -> Value {
         .filter(|(k, _)| k.eq_ignore_ascii_case("skipped"))
         .map(|(_, v)| *v)
         .sum::<i64>();
-    let in_progress = [
-        "claimed",
-        "navigating",
-        "filling",
-        "validating",
-        "submit_intent",
-        "verifying",
-    ]
-    .iter()
-    .map(|state| count(state))
-    .sum::<i64>();
-    let exceptions = [
-        "auth_required",
-        "mfa_required",
-        "captcha_required",
-        "unknown_question",
-        "site_changed",
-        "ambiguous_submission",
-    ]
-    .iter()
-    .map(|state| count(state))
-    .sum::<i64>();
     json!({
         "total_jobs": total_jobs,
         "active_jobs": (total_jobs - skipped).max(0),
         "ready": count("ready"),
         "claimed": count("claimed"),
-        "in_progress": in_progress,
+        "in_progress": count_job_states(counts, IN_PROGRESS_JOB_STATES),
         "retry_wait": count("retry_wait"),
-        "exceptions": exceptions
+        "exceptions": count_job_states(counts, EXCEPTION_JOB_STATES)
     })
 }
 
@@ -4265,38 +4271,7 @@ async fn api_automation_status(State(state): State<AppState>) -> impl IntoRespon
         })
         .await
         .unwrap_or_default();
-    let count = |name: &str| *counts.get(name).unwrap_or(&0);
-    let in_progress = [
-        "claimed",
-        "navigating",
-        "filling",
-        "validating",
-        "submit_intent",
-        "verifying",
-    ]
-    .iter()
-    .map(|state| count(state))
-    .sum::<i64>();
-    let exceptions = [
-        "auth_required",
-        "mfa_required",
-        "captcha_required",
-        "unknown_question",
-        "site_changed",
-        "ambiguous_submission",
-    ]
-    .iter()
-    .map(|state| count(state))
-    .sum::<i64>();
-    let queue = json!({
-        "ready": count("ready"),
-        "claimed": count("claimed"),
-        "in_progress": in_progress,
-        "retry_wait": count("retry_wait"),
-        "applied": count("applied"),
-        "exceptions": exceptions,
-        "total_jobs": counts.values().sum::<i64>()
-    });
+    let queue = queue_status_json(&counts);
     let waiting_for_code = rc
         .as_ref()
         .is_some_and(|control| control.is_waiting_for_code);
@@ -4581,38 +4556,7 @@ async fn api_automation_events(
             )
             .unwrap_or(0);
         let counts = read_job_state_counts_on_conn(&conn).unwrap_or_default();
-        let count = |name: &str| counts.get(name).copied().unwrap_or(0);
-        let exceptions = [
-            "auth_required",
-            "mfa_required",
-            "captcha_required",
-            "unknown_question",
-            "site_changed",
-            "ambiguous_submission",
-        ]
-        .iter()
-        .map(|s| count(s))
-        .sum::<i64>();
-        let in_progress = [
-            "claimed",
-            "navigating",
-            "filling",
-            "validating",
-            "submit_intent",
-            "verifying",
-        ]
-        .iter()
-        .map(|s| count(s))
-        .sum::<i64>();
-        let queue = json!({
-            "ready": count("ready"),
-            "claimed": count("claimed"),
-            "in_progress": in_progress,
-            "retry_wait": count("retry_wait"),
-            "applied": count("applied"),
-            "exceptions": exceptions,
-            "total_jobs": counts.values().sum::<i64>()
-        });
+        let queue = queue_status_json(&counts);
         let (_total, unread, max_id) = read_notification_counts_on_conn(&conn).unwrap_or_default();
         (latest, queue, (unread, max_id))
     })
@@ -5028,18 +4972,34 @@ fn takeover_expiry(db_path: Option<&Path>) -> Option<String> {
     Some(format!("{}Z", expires.replacen(' ', "T", 1)))
 }
 
+async fn takeover_owner_from_body(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Value,
+) -> Result<String, Response> {
+    let requested = body.get("owner").and_then(|v| v.as_str());
+    takeover_request_owner(state, headers, requested)
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
+async fn takeover_owner_and_lease(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Value,
+) -> Result<(String, i64), Response> {
+    let owner = takeover_owner_from_body(state, headers, body).await?;
+    let lease = takeover_lease_seconds(body)?;
+    Ok((owner, lease))
+}
+
 async fn api_takeover_claim(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let requested = body.get("owner").and_then(|v| v.as_str());
-    let owner = match takeover_request_owner(&state, &headers, requested).await {
-        Ok(owner) => owner,
-        Err(status) => return status.into_response(),
-    };
-    let lease = match takeover_lease_seconds(&body) {
-        Ok(lease) => lease,
+    let (owner, lease) = match takeover_owner_and_lease(&state, &headers, &body).await {
+        Ok(pair) => pair,
         Err(response) => return response,
     };
     let db_path = state.db_path.as_deref();
@@ -5072,13 +5032,8 @@ async fn api_takeover_renew(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let requested = body.get("owner").and_then(|v| v.as_str());
-    let owner = match takeover_request_owner(&state, &headers, requested).await {
-        Ok(owner) => owner,
-        Err(status) => return status.into_response(),
-    };
-    let lease = match takeover_lease_seconds(&body) {
-        Ok(lease) => lease,
+    let (owner, lease) = match takeover_owner_and_lease(&state, &headers, &body).await {
+        Ok(pair) => pair,
         Err(response) => return response,
     };
     let db_path = state.db_path.as_deref();
@@ -5109,10 +5064,9 @@ async fn api_takeover_release(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let requested = body.get("owner").and_then(|v| v.as_str());
-    let owner = match takeover_request_owner(&state, &headers, requested).await {
+    let owner = match takeover_owner_from_body(&state, &headers, &body).await {
         Ok(owner) => owner,
-        Err(status) => return status.into_response(),
+        Err(response) => return response,
     };
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
     if force && state.auth.config.cf_access_enabled {
@@ -5148,10 +5102,9 @@ async fn api_takeover_resume(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let requested = body.get("owner").and_then(|v| v.as_str());
-    let owner = match takeover_request_owner(&state, &headers, requested).await {
+    let owner = match takeover_owner_from_body(&state, &headers, &body).await {
         Ok(owner) => owner,
-        Err(status) => return status.into_response(),
+        Err(response) => return response,
     };
     match resume_takeover(&owner, state.db_path.as_deref()) {
         Ok(TakeoverResumeOutcome::Resumed) => Json(json!({"resumed": true})).into_response(),
@@ -6414,25 +6367,25 @@ fn resolve_requeue_target_on_tx(
             )));
         }
 
+        let resolve_owned = |owner_id: &str, selected: SelectedPackage| {
+            if !target.job_url.is_empty() {
+                Err(RequeueError::Conflict(format!(
+                    "Requested folder {} belongs to another job",
+                    target.folder_name
+                )))
+            } else {
+                Ok(get_application_on_conn(tx, owner_id)
+                    .map_err(|e| RequeueError::Internal(e.to_string()))?
+                    .map(|app| RequeueSource::Application(Box::new(app), Some(selected))))
+            }
+        };
+
         if let (Some(pkg), Some(own)) = (applied_pkg, applied_own) {
             return match own {
-                PackageOwnership::Owned(owner_id) => {
-                    if !target.job_url.is_empty() {
-                        Err(RequeueError::Conflict(format!(
-                            "Requested folder {} belongs to another job",
-                            target.folder_name
-                        )))
-                    } else {
-                        Ok(get_application_on_conn(tx, &owner_id)
-                            .map_err(|e| RequeueError::Internal(e.to_string()))?
-                            .map(|app| {
-                                RequeueSource::Application(
-                                    Box::new(app),
-                                    Some(SelectedPackage::Applied(target.folder_name.clone())),
-                                )
-                            }))
-                    }
-                }
+                PackageOwnership::Owned(owner_id) => resolve_owned(
+                    &owner_id,
+                    SelectedPackage::Applied(target.folder_name.clone()),
+                ),
                 PackageOwnership::Unowned => {
                     if !target_canon.is_empty() && pkg.canonical_url() != target_canon {
                         Err(RequeueError::Conflict(format!(
@@ -6448,23 +6401,10 @@ fn resolve_requeue_target_on_tx(
         }
         if let Some(own) = queued_own {
             return match own {
-                PackageOwnership::Owned(owner_id) => {
-                    if !target.job_url.is_empty() {
-                        Err(RequeueError::Conflict(format!(
-                            "Requested folder {} belongs to another job",
-                            target.folder_name
-                        )))
-                    } else {
-                        Ok(get_application_on_conn(tx, &owner_id)
-                            .map_err(|e| RequeueError::Internal(e.to_string()))?
-                            .map(|app| {
-                                RequeueSource::Application(
-                                    Box::new(app),
-                                    Some(SelectedPackage::Queued(target.folder_name.clone())),
-                                )
-                            }))
-                    }
-                }
+                PackageOwnership::Owned(owner_id) => resolve_owned(
+                    &owner_id,
+                    SelectedPackage::Queued(target.folder_name.clone()),
+                ),
                 PackageOwnership::Unowned => Ok(None),
                 other => Err(RequeueError::Conflict(other.reason(&target.folder_name))),
             };

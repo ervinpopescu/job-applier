@@ -101,6 +101,28 @@ fn sql_flags_and_attempt_triggers() -> String {
     let bump_version = "UPDATE dashboard_counters
                 SET count = CASE key WHEN 'apps_version' THEN count + 1 ELSE random() END
                 WHERE bucket = 'meta';";
+    let refresh_job_app = |app_id_expr: &str| {
+        format!(
+            "UPDATE dashboard_app_state
+                SET latest_job_id = (
+                        SELECT id FROM automation_jobs
+                        WHERE app_id = {app_id_expr}
+                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+                    ),
+                    latest_job_state_lc = (
+                        SELECT LOWER(state) FROM automation_jobs
+                        WHERE app_id = {app_id_expr}
+                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
+                    )
+                WHERE app_id = {app_id_expr};
+            UPDATE dashboard_app_state
+                SET flags = {flags_das_self},
+                    state_revision = state_revision + 1
+                WHERE app_id = {app_id_expr};"
+        )
+    };
+    let refresh_new_job = refresh_job_app("NEW.app_id");
+    let refresh_old_job = refresh_job_app("OLD.app_id");
     format!(
         "DROP TRIGGER IF EXISTS trg_apps_ai;
         DROP TRIGGER IF EXISTS trg_apps_au;
@@ -237,22 +259,7 @@ fn sql_flags_and_attempt_triggers() -> String {
             INSERT OR IGNORE INTO dashboard_attempted_jobs(job_id)
                 SELECT NEW.id WHERE COALESCE(NEW.attempt_count, 0) > 0;
             {bump_version}
-            UPDATE dashboard_app_state
-                SET latest_job_id = (
-                        SELECT id FROM automation_jobs
-                        WHERE app_id = NEW.app_id
-                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
-                    ),
-                    latest_job_state_lc = (
-                        SELECT LOWER(state) FROM automation_jobs
-                        WHERE app_id = NEW.app_id
-                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
-                    )
-                WHERE app_id = NEW.app_id;
-            UPDATE dashboard_app_state
-                SET flags = {flags_das_self},
-                    state_revision = state_revision + 1
-                WHERE app_id = NEW.app_id;
+            {refresh_new_job}
         END;
 
         CREATE TRIGGER IF NOT EXISTS trg_jobs_au
@@ -284,22 +291,7 @@ fn sql_flags_and_attempt_triggers() -> String {
                   AND COALESCE(NEW.attempt_count, 0) <= 0
                   AND NOT EXISTS (SELECT 1 FROM application_attempts WHERE job_id = NEW.id);
             {bump_version}
-            UPDATE dashboard_app_state
-                SET latest_job_id = (
-                        SELECT id FROM automation_jobs
-                        WHERE app_id = NEW.app_id
-                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
-                    ),
-                    latest_job_state_lc = (
-                        SELECT LOWER(state) FROM automation_jobs
-                        WHERE app_id = NEW.app_id
-                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
-                    )
-                WHERE app_id = NEW.app_id;
-            UPDATE dashboard_app_state
-                SET flags = {flags_das_self},
-                    state_revision = state_revision + 1
-                WHERE app_id = NEW.app_id;
+            {refresh_new_job}
         END;
 
         CREATE TRIGGER IF NOT EXISTS trg_jobs_ad
@@ -312,22 +304,7 @@ fn sql_flags_and_attempt_triggers() -> String {
                 WHERE bucket = 'job_ready_runnable' AND key = 'count';
             DELETE FROM dashboard_attempted_jobs WHERE job_id = OLD.id;
             {bump_version}
-            UPDATE dashboard_app_state
-                SET latest_job_id = (
-                        SELECT id FROM automation_jobs
-                        WHERE app_id = OLD.app_id
-                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
-                    ),
-                    latest_job_state_lc = (
-                        SELECT LOWER(state) FROM automation_jobs
-                        WHERE app_id = OLD.app_id
-                        ORDER BY {CURRENT_JOB_ORDER_SQL} LIMIT 1
-                    )
-                WHERE app_id = OLD.app_id;
-            UPDATE dashboard_app_state
-                SET flags = {flags_das_self},
-                    state_revision = state_revision + 1
-                WHERE app_id = OLD.app_id;
+            {refresh_old_job}
         END;
 
         CREATE TRIGGER IF NOT EXISTS trg_attempts_ad

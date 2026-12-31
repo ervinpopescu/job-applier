@@ -1539,6 +1539,30 @@ export class DashboardStateService {
     });
   }
 
+  private submitTrackerBatchRequeue(
+    payload: Parameters<ApiService['batchRequeue']>[0],
+    errorMessage: string,
+    clearSelection = false,
+  ): void {
+    this.api.batchRequeue(payload).subscribe({
+      next: (res) => {
+        const count = Number(res['count'] ?? res['requeued_count'] ?? 0);
+        if (clearSelection) {
+          this.selectedTrackerKeys.set(new Set());
+        }
+        this.showToast(
+          String(
+            res['message'] || (count > 0 ? `Queued ${count} applications.` : 'Nothing was queued.'),
+          ),
+          count > 0 ? 'success' : 'error',
+        );
+        this.loadApplications();
+        this.loadTracker();
+      },
+      error: (err) => this.showToast(classifyHttpError(err).message || errorMessage, 'error'),
+    });
+  }
+
   sendSelectedTrackerToQueue(rows?: TrackerRecord[]): void {
     if (this.isTrackerFilterTransitioning() || this.isLoadingTracker()) {
       this.selectedTrackerKeys.set(new Set());
@@ -1560,25 +1584,7 @@ export class DashboardStateService {
       this.showToast('No visible selected applications to queue.', 'warning');
       return;
     }
-    this.api.batchRequeue({ items }).subscribe({
-      next: (res) => {
-        const count = Number(res['count'] ?? res['requeued_count'] ?? 0);
-        this.selectedTrackerKeys.set(new Set());
-        this.showToast(
-          String(
-            res['message'] || (count > 0 ? `Queued ${count} applications.` : 'Nothing was queued.'),
-          ),
-          count > 0 ? 'success' : 'error',
-        );
-        this.loadApplications();
-        this.loadTracker();
-      },
-      error: (err) =>
-        this.showToast(
-          classifyHttpError(err).message || 'Failed to queue selected items.',
-          'error',
-        ),
-    });
+    this.submitTrackerBatchRequeue({ items }, 'Failed to queue selected items.', true);
   }
 
   sendAllTrackerToQueue(visibleRecords?: TrackerRecord[], timeRangeLabel = 'All time'): void {
@@ -1612,21 +1618,7 @@ export class DashboardStateService {
           exclude_dismissed: true,
         };
 
-    this.api.batchRequeue(payload).subscribe({
-      next: (res) => {
-        const count = Number(res['count'] ?? res['requeued_count'] ?? 0);
-        this.showToast(
-          String(
-            res['message'] || (count > 0 ? `Queued ${count} applications.` : 'Nothing was queued.'),
-          ),
-          count > 0 ? 'success' : 'error',
-        );
-        this.loadApplications();
-        this.loadTracker();
-      },
-      error: (err) =>
-        this.showToast(classifyHttpError(err).message || 'Failed to queue tracker items.', 'error'),
-    });
+    this.submitTrackerBatchRequeue(payload, 'Failed to queue tracker items.');
   }
 
   pruneDuplicates(): void {

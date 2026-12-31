@@ -1632,12 +1632,10 @@ fn row_to_application(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApplicationRe
     })
 }
 
-pub fn upsert_application(
+pub fn upsert_application_on_conn(
+    conn: &Connection,
     record: &ApplicationRecord,
-    custom_path: Option<&Path>,
 ) -> Result<(), DbError> {
-    init_db(custom_path)?;
-    let conn = get_connection(custom_path)?;
     conn.execute(
         "INSERT INTO applications (
             id, company, title, job_url, platform, status, submission_type,
@@ -1668,15 +1666,24 @@ pub fn upsert_application(
             record.submission_type,
             record.folder_name,
             record.cv_filename,
-            if record.has_cover_letter { 1 } else { 0 },
+            i64::from(record.has_cover_letter),
             record.proof_screenshot,
             record.notes,
-            if record.has_artifacts { 1 } else { 0 },
+            i64::from(record.has_artifacts),
             record.created_at,
             record.updated_at,
         ],
     )?;
     Ok(())
+}
+
+pub fn upsert_application(
+    record: &ApplicationRecord,
+    custom_path: Option<&Path>,
+) -> Result<(), DbError> {
+    init_db(custom_path)?;
+    let conn = get_connection(custom_path)?;
+    upsert_application_on_conn(&conn, record)
 }
 
 pub fn get_application_on_conn(
