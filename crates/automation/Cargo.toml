@@ -12,7 +12,6 @@ chromiumoxide.workspace = true
 futures-util.workspace = true
 job-applier-core.workspace = true
 job-applier-ops.workspace = true
-job-applier-resume.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 scraper.workspace = true

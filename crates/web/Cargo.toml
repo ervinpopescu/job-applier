@@ -8,7 +8,6 @@ anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
-http.workspace = true
 ipnet.workspace = true
 job-applier-automation.workspace = true
 job-applier-core.workspace = true
