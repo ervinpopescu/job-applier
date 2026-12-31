@@ -1,6 +1,6 @@
 use crate::db::{
     backup_db, canonicalize_url, get_schema_version, list_applications, run_migrations,
-    validate_supported_schema, CURRENT_SCHEMA_VERSION,
+    upsert_application_on_conn, validate_supported_schema, CURRENT_SCHEMA_VERSION,
 };
 use crate::utils::{get_project_root, now_utc_str};
 use anyhow::{bail, Context, Result};
@@ -734,37 +734,7 @@ fn commit_import_publication(publication: ImportPublication<'_>) -> Result<Impor
         }
     }
     for record in records {
-        transaction.execute(
-            "INSERT INTO applications (
-                id, company, title, job_url, platform, status, submission_type,
-                folder_name, cv_filename, has_cover_letter, proof_screenshot,
-                notes, has_artifacts, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-            ON CONFLICT(id) DO UPDATE SET
-                company = excluded.company, title = excluded.title, job_url = excluded.job_url,
-                platform = excluded.platform, status = excluded.status,
-                submission_type = excluded.submission_type, folder_name = excluded.folder_name,
-                cv_filename = excluded.cv_filename, has_cover_letter = excluded.has_cover_letter,
-                proof_screenshot = excluded.proof_screenshot, notes = excluded.notes,
-                has_artifacts = excluded.has_artifacts, updated_at = excluded.updated_at;",
-            rusqlite::params![
-                record.id,
-                record.company,
-                record.title,
-                record.job_url,
-                record.platform,
-                record.status,
-                record.submission_type,
-                record.folder_name,
-                record.cv_filename,
-                i64::from(record.has_cover_letter),
-                record.proof_screenshot,
-                record.notes,
-                i64::from(record.has_artifacts),
-                record.created_at,
-                record.updated_at,
-            ],
-        )?;
+        upsert_application_on_conn(&transaction, record)?;
     }
     for (url, app_id) in processed_records {
         transaction.execute(

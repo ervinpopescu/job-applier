@@ -429,6 +429,27 @@ pub struct LeverAdapter;
 pub struct AshbyAdapter;
 pub struct GenericAdapter;
 
+async fn fill_and_upload_report(
+    adapter_name: &str,
+    page: &Page,
+    safety: &FillSafety<'_>,
+    profile: &Value,
+    cv_path: Option<&Path>,
+    cover_letter: &str,
+    selectors: &[(&str, &str)],
+) -> Result<AdapterFillReport> {
+    let filled =
+        fill_semantic_fields(page, safety, adapter_name, profile, cover_letter, selectors).await?;
+    let uploaded_cv = upload_cv(page, cv_path, safety, adapter_name).await?;
+    Ok(AdapterFillReport {
+        adapter: adapter_name.into(),
+        filled_fields: filled,
+        uploaded_cv,
+        submitted: false,
+        confirmation_text: None,
+    })
+}
+
 #[async_trait]
 impl AtsAdapter for GreenhouseAdapter {
     fn name(&self) -> &'static str {
@@ -444,11 +465,12 @@ impl AtsAdapter for GreenhouseAdapter {
         cover_letter: &str,
         _submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        fill_and_upload_report(
+            self.name(),
             page,
             safety,
-            self.name(),
             profile,
+            cv_path,
             cover_letter,
             &[
                 ("first_name", "#first_name, input[name*='first_name']"),
@@ -462,15 +484,7 @@ impl AtsAdapter for GreenhouseAdapter {
                 ("cover_letter", "textarea[name*='cover']"),
             ],
         )
-        .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
-        Ok(AdapterFillReport {
-            adapter: self.name().into(),
-            filled_fields: filled,
-            uploaded_cv,
-            submitted: false,
-            confirmation_text: None,
-        })
+        .await
     }
 }
 
@@ -502,11 +516,12 @@ impl AtsAdapter for LeverAdapter {
                 obj.insert("full_name".into(), Value::String(full));
             }
         }
-        let filled = fill_semantic_fields(
+        fill_and_upload_report(
+            self.name(),
             page,
             safety,
-            self.name(),
             &p,
+            cv_path,
             cover_letter,
             &[
                 ("full_name", "input[name='name']"),
@@ -517,15 +532,7 @@ impl AtsAdapter for LeverAdapter {
                 ("cover_letter", "textarea[name='comments']"),
             ],
         )
-        .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
-        Ok(AdapterFillReport {
-            adapter: self.name().into(),
-            filled_fields: filled,
-            uploaded_cv,
-            submitted: false,
-            confirmation_text: None,
-        })
+        .await
     }
 }
 
@@ -542,13 +549,14 @@ impl AtsAdapter for AshbyAdapter {
         profile: &Value,
         cv_path: Option<&Path>,
         cover_letter: &str,
-        submit: bool,
+        _submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        fill_and_upload_report(
+            self.name(),
             page,
             safety,
-            self.name(),
             profile,
+            cv_path,
             cover_letter,
             &[
                 (
@@ -561,16 +569,7 @@ impl AtsAdapter for AshbyAdapter {
                 ("cover_letter", "textarea"),
             ],
         )
-        .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
-        let _ = submit;
-        Ok(AdapterFillReport {
-            adapter: self.name().into(),
-            filled_fields: filled,
-            uploaded_cv,
-            submitted: false,
-            confirmation_text: None,
-        })
+        .await
     }
 }
 
@@ -589,11 +588,12 @@ impl AtsAdapter for GenericAdapter {
         cover_letter: &str,
         _submit: bool,
     ) -> Result<AdapterFillReport> {
-        let filled = fill_semantic_fields(
+        fill_and_upload_report(
+            self.name(),
             page,
             safety,
-            self.name(),
             profile,
+            cv_path,
             cover_letter,
             &[
                 ("first_name", "input[name*='first'], input[id*='first']"),
@@ -607,15 +607,7 @@ impl AtsAdapter for GenericAdapter {
                 ),
             ],
         )
-        .await?;
-        let uploaded_cv = upload_cv(page, cv_path, safety, self.name()).await?;
-        Ok(AdapterFillReport {
-            adapter: self.name().into(),
-            filled_fields: filled,
-            uploaded_cv,
-            submitted: false,
-            confirmation_text: None,
-        })
+        .await
     }
 }
 
