@@ -518,44 +518,6 @@ pub fn enqueue_notification(
     )
 }
 
-pub fn list_notifications(
-    only_unacked: bool,
-    limit: i64,
-    custom_path: Option<&Path>,
-) -> Result<Vec<NotificationRecord>, DbError> {
-    init_db(custom_path)?;
-    let conn = get_connection(custom_path)?;
-    let sql = if only_unacked {
-        "SELECT id, notification_id, job_id, app_id, event_id, category, severity, title, message, url, details_json, acknowledged, acknowledged_at, created_at
-         FROM notifications WHERE acknowledged = 0 ORDER BY id DESC LIMIT ?1;"
-    } else {
-        "SELECT id, notification_id, job_id, app_id, event_id, category, severity, title, message, url, details_json, acknowledged, acknowledged_at, created_at
-         FROM notifications ORDER BY id DESC LIMIT ?1;"
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map(params![limit], |r| {
-            Ok(NotificationRecord {
-                id: r.get(0)?,
-                notification_id: r.get(1)?,
-                job_id: r.get(2)?,
-                app_id: r.get(3)?,
-                event_id: r.get(4)?,
-                category: r.get(5)?,
-                severity: r.get(6)?,
-                title: r.get(7)?,
-                message: r.get(8)?,
-                url: r.get(9)?,
-                details_json: r.get(10)?,
-                acknowledged: r.get::<_, i64>(11)? != 0,
-                acknowledged_at: r.get(12)?,
-                created_at: r.get(13)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
 pub fn list_notifications_after_on_conn(
     conn: &rusqlite::Connection,
     after: Option<&str>,
@@ -635,17 +597,6 @@ pub fn list_notifications_after_on_conn(
     Ok(rows)
 }
 
-pub fn list_notifications_after(
-    after: Option<&str>,
-    only_unacked: bool,
-    limit: i64,
-    custom_path: Option<&Path>,
-) -> Result<Vec<NotificationRecord>, DbError> {
-    init_db(custom_path)?;
-    let conn = get_connection(custom_path)?;
-    list_notifications_after_on_conn(&conn, after, only_unacked, limit)
-}
-
 pub fn ack_notification(
     notification_id: &str,
     custom_path: Option<&Path>,
@@ -657,10 +608,6 @@ pub fn ack_notification(
         params![now_local_str(), notification_id],
     )?;
     Ok(n > 0)
-}
-
-pub fn ack_all_notifications(custom_path: Option<&Path>) -> Result<usize, DbError> {
-    ack_notifications(None, custom_path)
 }
 
 /// Acknowledges unread notifications, only those with `id <= up_to_id` when given.
@@ -1565,42 +1512,6 @@ pub fn get_automation_funnel(custom_path: Option<&Path>) -> Result<HashMap<Strin
     init_db(custom_path)?;
     let conn = get_connection(custom_path)?;
     crate::dashboard_index::read_job_state_counts_on_conn(&conn)
-}
-
-pub fn get_queue_stats(custom_path: Option<&Path>) -> Result<Value, DbError> {
-    let counts = get_automation_funnel(custom_path)?;
-    let count = |state: &str| counts.get(state).copied().unwrap_or(0);
-    let exceptions = [
-        "auth_required",
-        "mfa_required",
-        "captcha_required",
-        "unknown_question",
-        "site_changed",
-        "ambiguous_submission",
-    ]
-    .iter()
-    .map(|state| count(state))
-    .sum::<i64>();
-    let in_progress = [
-        "claimed",
-        "navigating",
-        "filling",
-        "validating",
-        "submit_intent",
-        "verifying",
-    ]
-    .iter()
-    .map(|state| count(state))
-    .sum::<i64>();
-    Ok(serde_json::json!({
-        "ready": count("ready"),
-        "claimed": count("claimed"),
-        "in_progress": in_progress,
-        "retry_wait": count("retry_wait"),
-        "applied": count("applied"),
-        "exceptions": exceptions,
-        "total_jobs": counts.values().sum::<i64>()
-    }))
 }
 
 const EVENT_COLUMNS: &str = "id, job_id, app_id, event_type, level, step, message, details_json, created_at, attempt_id, event_key, attempt_number, worker_id, lease_generation, browser_job_id, from_state, to_state, outcome_code, redaction_version";

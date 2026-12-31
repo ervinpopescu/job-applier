@@ -159,17 +159,6 @@ async fn close_browser_and_confirm_exit(
     Ok(())
 }
 
-async fn abort_browser_watchers(
-    _browser: &mut Browser,
-    _handler_task: &tokio::task::JoinHandle<()>,
-    target_guard_task: &tokio::task::JoinHandle<()>,
-    _job: &AutomationJob,
-    _custom_db_path: Option<&Path>,
-) -> Result<()> {
-    target_guard_task.abort();
-    Ok(())
-}
-
 async fn install_unguarded_target_denylist(
     browser: &Browser,
     page: &chromiumoxide::Page,
@@ -764,7 +753,7 @@ fn build_preview_report(
     cv_path: Option<&Path>,
     snapshot: &OfflineSnapshot,
     fill: &crate::adapters::AdapterFillReport,
-) -> Result<Value> {
+) -> Value {
     let fields = snapshot
         .fields
         .iter()
@@ -800,7 +789,7 @@ fn build_preview_report(
             })
         })
         .collect::<Vec<_>>();
-    Ok(serde_json::json!({
+    serde_json::json!({
         "generated_at": now_utc_str(),
         "job_url": job_url,
         "adapter": fill.adapter,
@@ -809,7 +798,7 @@ fn build_preview_report(
         "submitted": false,
         "fields": fields,
         "unanswered_questions": unanswered_questions
-    }))
+    })
 }
 
 async fn install_request_policy(
@@ -1473,7 +1462,7 @@ async fn fill_offline_preview(
         input.cv_path,
         snapshot,
         &fill,
-    )?;
+    );
     session.check_targets().await?;
     Ok((fill, report, screenshot))
 }
@@ -1730,14 +1719,7 @@ pub async fn execute_job(
     {
         Ok(task) => AbortOnDrop(task),
         Err(error) => {
-            abort_browser_watchers(
-                &mut browser,
-                &handler_task,
-                &target_guard_task,
-                job,
-                custom_db_path,
-            )
-            .await?;
+            target_guard_task.abort();
             return reject_browser_policy(
                 job,
                 worker_id,
@@ -1749,14 +1731,7 @@ pub async fn execute_job(
     };
     if let Err(error) = install_transport_policy(&page, &app.job_url, adapter.name()).await {
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         return reject_browser_policy(job, worker_id, &error.to_string(), false, custom_db_path);
     }
     if let Err(error) = goto_with_target_denylist(
@@ -1770,14 +1745,7 @@ pub async fn execute_job(
     {
         let violation = policy_violation.lock().unwrap().clone();
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         if let Some(target) = violation {
             return reject_browser_policy(job, worker_id, &target, false, custom_db_path);
         }
@@ -1787,14 +1755,7 @@ pub async fn execute_job(
         close_unguarded_targets(&browser, &mut unguarded_targets, &policy_violation).await
     {
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         return reject_browser_policy(job, worker_id, &error.to_string(), false, custom_db_path);
     }
     let final_url = page
@@ -1803,39 +1764,18 @@ pub async fn execute_job(
         .context("browser returned no final URL after navigation")?;
     if let Err(error) = validate_browser_url(&final_url).await {
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         return reject_browser_policy(job, worker_id, &error.to_string(), false, custom_db_path);
     }
     if !destination_allowed(&app.job_url, adapter.name(), &final_url) {
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         return reject_browser_policy(job, worker_id, &final_url, false, custom_db_path);
     }
     let request_violation = { policy_violation.lock().unwrap().clone() };
     if let Some(target) = request_violation {
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         return reject_browser_policy(job, worker_id, &target, false, custom_db_path);
     }
     if !heartbeat_job(
@@ -1849,26 +1789,12 @@ pub async fn execute_job(
             if let Err(error) = wait_for_worker_resume(&page, job, worker_id, custom_db_path).await
             {
                 policy_task.abort();
-                abort_browser_watchers(
-                    &mut browser,
-                    &handler_task,
-                    &target_guard_task,
-                    job,
-                    custom_db_path,
-                )
-                .await?;
+                target_guard_task.abort();
                 return Err(error);
             }
         } else {
             policy_task.abort();
-            abort_browser_watchers(
-                &mut browser,
-                &handler_task,
-                &target_guard_task,
-                job,
-                custom_db_path,
-            )
-            .await?;
+            target_guard_task.abort();
             anyhow::bail!("automation job lease lost after navigation");
         }
     }
@@ -1876,27 +1802,13 @@ pub async fn execute_job(
         close_unguarded_targets(&browser, &mut unguarded_targets, &policy_violation).await
     {
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         return reject_browser_policy(job, worker_id, &error.to_string(), false, custom_db_path);
     }
     let target_violation = { policy_violation.lock().unwrap().clone() };
     if let Some(target) = target_violation {
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         return reject_browser_policy(job, worker_id, &target, false, custom_db_path);
     }
     let title = page.get_title().await?.unwrap_or_default();
@@ -1910,14 +1822,7 @@ pub async fn execute_job(
         custom_db_path,
     )? {
         policy_task.abort();
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         anyhow::bail!("automation job lease lost while publishing browser snapshot");
     }
 
@@ -1933,14 +1838,7 @@ pub async fn execute_job(
     )
     .unwrap_or(false)
     {
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         anyhow::bail!("automation job lease lost before form filling");
     }
 
@@ -1981,14 +1879,7 @@ pub async fn execute_job(
             Ok((report, preview)) => (report, Some(preview)),
             Err(error) => {
                 policy_task.abort();
-                abort_browser_watchers(
-                    &mut browser,
-                    &handler_task,
-                    &target_guard_task,
-                    job,
-                    custom_db_path,
-                )
-                .await?;
+                target_guard_task.abort();
                 return Err(error);
             }
         }
@@ -1999,14 +1890,7 @@ pub async fn execute_job(
             close_unguarded_targets(&browser, &mut unguarded_targets, &policy_violation).await
         {
             policy_task.abort();
-            abort_browser_watchers(
-                &mut browser,
-                &handler_task,
-                &target_guard_task,
-                job,
-                custom_db_path,
-            )
-            .await?;
+            target_guard_task.abort();
             return reject_browser_policy(
                 job,
                 worker_id,
@@ -2018,27 +1902,13 @@ pub async fn execute_job(
         let request_violation = { policy_violation.lock().unwrap().clone() };
         if let Some(target) = request_violation {
             policy_task.abort();
-            abort_browser_watchers(
-                &mut browser,
-                &handler_task,
-                &target_guard_task,
-                job,
-                custom_db_path,
-            )
-            .await?;
+            target_guard_task.abort();
             return reject_browser_policy(job, worker_id, &target, false, custom_db_path);
         }
     }
 
     if handler_task.is_finished() {
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         anyhow::bail!("live Chromium handler terminated before completion");
     }
 
@@ -2057,14 +1927,7 @@ pub async fn execute_job(
         fill_only.then_some("filled_only"),
         custom_db_path,
     )? {
-        abort_browser_watchers(
-            &mut browser,
-            &handler_task,
-            &target_guard_task,
-            job,
-            custom_db_path,
-        )
-        .await?;
+        target_guard_task.abort();
         anyhow::bail!("automation job lease lost before completion transition");
     }
     if submit {
@@ -2114,14 +1977,7 @@ pub async fn execute_job(
     )?;
 
     policy_task.abort();
-    abort_browser_watchers(
-        &mut browser,
-        &handler_task,
-        &target_guard_task,
-        job,
-        custom_db_path,
-    )
-    .await?;
+    target_guard_task.abort();
     Ok(())
     }
     .await;
@@ -3000,8 +2856,7 @@ mod tests {
             Some(std::path::Path::new("/tmp/CV.pdf")),
             &snapshot,
             &fill,
-        )
-        .unwrap();
+        );
         assert_eq!(
             report["fields"][0]["proposed_value"],
             "candidate@example.test"
@@ -3127,7 +2982,9 @@ mod tests {
         let close = &source[source
             .find("async fn close_browser_and_confirm_exit")
             .unwrap()
-            ..source.find("async fn abort_browser_watchers").unwrap()];
+            ..source
+                .find("async fn install_unguarded_target_denylist")
+                .unwrap()];
         assert!(
             close.find("browser.close().await").unwrap()
                 < close.find("browser.try_wait()").unwrap()
@@ -3149,11 +3006,7 @@ mod tests {
         use futures_util::StreamExt;
         use std::os::unix::fs::PermissionsExt;
 
-        async fn assert_proc_cmdline_has_switches(
-            browser: &mut Browser,
-            expected: &[&str],
-            label: &str,
-        ) {
+        fn assert_proc_cmdline_has_switches(browser: &mut Browser, expected: &[&str], label: &str) {
             let pid = browser
                 .get_mut_child()
                 .and_then(|child| child.as_mut_inner().id())
@@ -3207,8 +3060,7 @@ mod tests {
                 "--disable-service-worker",
             ],
             "OFFLINE",
-        )
-        .await;
+        );
         close_browser_and_confirm_exit(&mut offline_browser, &offline_handler_task)
             .await
             .unwrap();
@@ -3233,8 +3085,7 @@ mod tests {
                 "--disable-service-worker",
             ],
             "LIVE",
-        )
-        .await;
+        );
         close_browser_and_confirm_exit(&mut live_browser, &live_handler_task)
             .await
             .unwrap();

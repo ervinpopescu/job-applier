@@ -79,11 +79,6 @@ export class TakeoverVncService {
     }
   }
 
-  detachTarget(): void {
-    this.disconnectRfb();
-    this.target = undefined;
-  }
-
   activate(jobId?: string, autoConnect = true): void {
     if (jobId) this.activeTakeoverJobId.set(jobId);
     this.active.set(true);

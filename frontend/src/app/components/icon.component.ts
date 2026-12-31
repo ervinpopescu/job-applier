@@ -88,22 +88,6 @@ import { CommonModule } from '@angular/common';
         <path d="M3 21v-5h5" />
       </g>
 
-      <!-- filter-x / prune -->
-      <g *ngSwitchCase="'filter-x'">
-        <path d="M13.013 3H2l8 9.46V19l4 2v-8.54l.9-1.055" />
-        <path d="m22 3-5 5" />
-        <path d="m17 3 5 5" />
-      </g>
-
-      <!-- globe / region / remote -->
-      <g *ngSwitchCase="'globe'">
-        <circle cx="12" cy="12" r="10" />
-        <line x1="2" y1="12" x2="22" y2="12" />
-        <path
-          d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"
-        />
-      </g>
-
       <!-- copy -->
       <g *ngSwitchCase="'copy'">
         <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
@@ -164,19 +148,6 @@ import { CommonModule } from '@angular/common';
         <line x1="10" y1="14" x2="21" y2="3" />
       </g>
 
-      <!-- copy-check -->
-      <g *ngSwitchCase="'copy-check'">
-        <path d="m12 15 2 2 4-4" />
-        <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
-        <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
-      </g>
-
-      <!-- map-pin -->
-      <g *ngSwitchCase="'map-pin'">
-        <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z" />
-        <circle cx="12" cy="10" r="3" />
-      </g>
-
       <!-- mail -->
       <g *ngSwitchCase="'mail'">
         <rect width="20" height="16" x="2" y="4" rx="2" />
@@ -197,20 +168,6 @@ import { CommonModule } from '@angular/common';
         <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
       </g>
 
-      <!-- volume-2 -->
-      <g *ngSwitchCase="'volume-2'">
-        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-        <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-      </g>
-
-      <!-- volume-x -->
-      <g *ngSwitchCase="'volume-x'">
-        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-        <line x1="23" y1="9" x2="17" y2="15" />
-        <line x1="17" y1="9" x2="23" y2="15" />
-      </g>
-
       <!-- pause -->
       <g *ngSwitchCase="'pause'">
         <rect x="6" y="4" width="4" height="16" />
@@ -223,23 +180,11 @@ import { CommonModule } from '@angular/common';
       <!-- square / stop -->
       <rect *ngSwitchCase="'square'" x="3" y="3" width="18" height="18" rx="2" ry="2" />
 
-      <!-- skip-forward -->
-      <g *ngSwitchCase="'skip-forward'">
-        <polygon points="5 4 15 12 5 20 5 4" />
-        <line x1="19" y1="5" x2="19" y2="19" />
-      </g>
-
       <!-- monitor / novnc -->
       <g *ngSwitchCase="'monitor'">
         <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
         <line x1="8" y1="21" x2="16" y2="21" />
         <line x1="12" y1="17" x2="12" y2="21" />
-      </g>
-
-      <!-- check-circle -->
-      <g *ngSwitchCase="'check-circle'">
-        <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
-        <polyline points="22 4 12 14.01 9 11.01" />
       </g>
 
       <!-- type -->
@@ -288,12 +233,6 @@ import { CommonModule } from '@angular/common';
       <!-- chevron-right -->
       <polyline *ngSwitchCase="'chevron-right'" points="9 18 15 12 9 6" />
 
-      <!-- eye -->
-      <g *ngSwitchCase="'eye'">
-        <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
-        <circle cx="12" cy="12" r="3" />
-      </g>
-
       <!-- wifi -->
       <g *ngSwitchCase="'wifi'">
         <path d="M12 20h.01" />
@@ -318,25 +257,6 @@ import { CommonModule } from '@angular/common';
         <line x1="18" y1="20" x2="18" y2="10" />
         <line x1="12" y1="20" x2="12" y2="4" />
         <line x1="6" y1="20" x2="6" y2="14" />
-      </g>
-
-      <!-- clock -->
-      <g *ngSwitchCase="'clock'">
-        <circle cx="12" cy="12" r="10" />
-        <polyline points="12 6 12 12 16 14" />
-      </g>
-
-      <!-- sliders -->
-      <g *ngSwitchCase="'sliders'">
-        <line x1="4" y1="21" x2="4" y2="14" />
-        <line x1="4" y1="10" x2="4" y2="3" />
-        <line x1="12" y1="21" x2="12" y2="12" />
-        <line x1="12" y1="8" x2="12" y2="3" />
-        <line x1="20" y1="21" x2="20" y2="16" />
-        <line x1="20" y1="12" x2="20" y2="3" />
-        <line x1="1" y1="14" x2="7" y2="14" />
-        <line x1="9" y1="8" x2="15" y2="8" />
-        <line x1="17" y1="16" x2="23" y2="16" />
       </g>
 
       <!-- shield -->

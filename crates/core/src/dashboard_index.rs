@@ -9,12 +9,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub const FLAG_ALL: i64 = 1;
-pub const FLAG_QUEUED: i64 = 2;
-pub const FLAG_ACTION_REQUIRED: i64 = 4;
-pub const FLAG_PENDING: i64 = 8;
-pub const FLAG_APPLIED: i64 = 16;
-pub const FLAG_SKIPPED: i64 = 32;
 pub const FLAG_FAILED: i64 = 64;
 
 const CHAR_MASK_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789.-_/: ";

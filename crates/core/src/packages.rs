@@ -299,15 +299,6 @@ impl PackageClaim {
             job_url: row.get(3)?,
         })
     }
-
-    /// The folder that this row names: `folder_name`, or `app_id` when empty.
-    pub fn package_name(&self) -> &str {
-        if self.folder_name.is_empty() {
-            &self.app_id
-        } else {
-            &self.folder_name
-        }
-    }
 }
 
 /// Folder name referenced by an application row (`folder_name`, or `id` when empty).
@@ -362,13 +353,6 @@ impl PackageOwnership {
 
     pub fn is_owned_by(&self, app_id: &str) -> bool {
         matches!(self, Self::Owned(id) if id == app_id)
-    }
-
-    pub fn can_use_for(&self, app_id: Option<&str>) -> bool {
-        match app_id {
-            Some(id) => self.is_owned_by(id),
-            None => matches!(self, Self::Unowned),
-        }
     }
 
     pub fn reason(&self, name: &str) -> String {
@@ -816,8 +800,8 @@ where
     })
 }
 
-/// The conditions under which a row names a folder in the list `marks`, as in
-/// [`PackageClaim::package_name`]. Each one is a seek in its own index.
+/// The conditions under which a row names a folder in the list `marks`
+/// (`folder_name`, or `id` when empty). Each one is a seek in its own index.
 fn naming_conditions(conn: &Connection, marks: &str) -> Result<Vec<String>, DbError> {
     let mut conditions = vec![format!("a.folder_name IN ({marks})")];
     let ids_are_names = conn
