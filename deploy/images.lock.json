@@ -1,8 +1,8 @@
 {
   "app": {
     "repo": "ghcr.io/ervinpopescu/job-applier",
-    "tag": "sha-ed7d7870f38328989c5c68e8057e40979969b94e",
-    "digest": "sha256:28a7cbe4eab64035ee901fb4ba5e91b3a1127befff7d0250a5f2f76e942c916b"
+    "tag": "sha-6f5970263052a945cec0dcbb4f17c20ef7d829fd",
+    "digest": "sha256:ed0ef83d4a71189036fc036110eb56bdb2e944e5daa9d95daf9094725fddca9e"
   },
   "gateway": {
     "repo": "caddy",
