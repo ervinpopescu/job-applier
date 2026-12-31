@@ -293,7 +293,7 @@ export interface CandidateProfile {
   custom_ai_instructions?: string;
 }
 
-export interface PlatformInfo {
+interface PlatformInfo {
   configured: boolean;
   login_url: string;
   status: 'logged_in' | 'not_logged_in';
@@ -377,12 +377,12 @@ export interface PlatformLogoutResponse {
   platforms: Record<string, PlatformInfo>;
 }
 
-export interface PublicCvLink {
+interface PublicCvLink {
   label: string;
   url: string;
 }
 
-export interface PublicCvPreview {
+interface PublicCvPreview {
   name: string;
   location: string;
   links: PublicCvLink[];
@@ -436,13 +436,6 @@ export interface ToastNotification {
   visible: boolean;
   message: string;
   type: 'success' | 'error' | 'info' | 'warning';
-}
-
-export interface ImportReport {
-  imported_applications: number;
-  imported_applied: number;
-  merged_db_records: number;
-  manifest?: Record<string, unknown>;
 }
 
 export function classifyHttpError(err: unknown, endpoint = ''): ClassifiedError {

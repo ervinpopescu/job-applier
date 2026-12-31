@@ -1892,10 +1892,6 @@ pub struct DashboardStats {
     pub tracker: TrackerStats,
 }
 
-pub fn get_stats(custom_path: Option<&Path>) -> Result<DashboardStats, DbError> {
-    crate::dashboard_index::get_dashboard_stats_fast(custom_path)
-}
-
 pub fn load_candidate_profile(custom_path: Option<&Path>) -> Value {
     let path = custom_path.map(PathBuf::from).unwrap_or_else(|| {
         get_project_root()

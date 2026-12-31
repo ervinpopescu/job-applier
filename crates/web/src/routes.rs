@@ -7843,7 +7843,7 @@ mod region_prune_tests {
     use super::*;
     use job_applier_core::db::get_connection;
     use job_applier_core::db::{init_db, list_applications, upsert_application, ApplicationRecord};
-    use job_applier_core::queue::{enqueue_job, get_queue_stats, set_runtime_pause};
+    use job_applier_core::queue::{enqueue_job, get_automation_funnel, set_runtime_pause};
     use job_applier_core::utils::now_local_str;
     use std::ffi::OsString;
     use tempfile::tempdir;
@@ -10057,7 +10057,13 @@ mod region_prune_tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body["detail"].as_str().unwrap().contains("paused"));
-        assert_eq!(get_queue_stats(Some(&f.db)).unwrap()["total_jobs"], 0);
+        assert_eq!(
+            get_automation_funnel(Some(&f.db))
+                .unwrap()
+                .values()
+                .sum::<i64>(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -10288,7 +10294,13 @@ mod region_prune_tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(get_queue_stats(Some(db)).unwrap()["total_jobs"], 0);
+        assert_eq!(
+            get_automation_funnel(Some(db))
+                .unwrap()
+                .values()
+                .sum::<i64>(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -10333,7 +10345,13 @@ mod region_prune_tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["queued_count"], 1);
         assert_eq!(body["skipped"][0]["app_id"], "closed");
-        assert_eq!(get_queue_stats(Some(&f.db)).unwrap()["total_jobs"], 2);
+        assert_eq!(
+            get_automation_funnel(Some(&f.db))
+                .unwrap()
+                .values()
+                .sum::<i64>(),
+            2
+        );
 
         // Nothing new is left, so a second click queues nothing and says so.
         let response = batch_apply_with(state, payload, checker).await;

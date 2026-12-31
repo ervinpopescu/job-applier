@@ -539,7 +539,7 @@ mod runtime_daemon_tests {
         assert!(validate_display_backend("wayland").is_ok());
     }
 
-    async fn fake_wayland_socket() -> (PathBuf, UnixListener) {
+    fn fake_wayland_socket() -> (PathBuf, UnixListener) {
         let path = std::env::temp_dir().join(format!("wayland-rfb-{}.sock", uuid::Uuid::new_v4()));
         let listener = UnixListener::bind(&path).unwrap();
         (path, listener)
@@ -565,7 +565,7 @@ mod runtime_daemon_tests {
 
     #[tokio::test]
     async fn wayland_healthcheck_completes_the_shared_socket_rfb_handshake() {
-        let (path, listener) = fake_wayland_socket().await;
+        let (path, listener) = fake_wayland_socket();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             stream.write_all(b"RFB 003.008\n").await.unwrap();
@@ -578,7 +578,7 @@ mod runtime_daemon_tests {
 
     #[tokio::test]
     async fn wayland_healthcheck_fails_closed_for_invalid_greeting_and_security() {
-        let (path, listener) = fake_wayland_socket().await;
+        let (path, listener) = fake_wayland_socket();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             stream.write_all(b"RFB 003.007\n").await.unwrap();
@@ -587,7 +587,7 @@ mod runtime_daemon_tests {
         server.await.unwrap();
         fs::remove_file(&path).unwrap();
 
-        let (path, listener) = fake_wayland_socket().await;
+        let (path, listener) = fake_wayland_socket();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             stream.write_all(b"RFB 003.008\n").await.unwrap();
