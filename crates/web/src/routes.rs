@@ -1650,28 +1650,36 @@ const EXCEPTION_JOB_STATES: &[&str] = &[
     "ambiguous_submission",
 ];
 
-fn count_job_states(counts: &HashMap<String, i64>, states: &[&str]) -> i64 {
-    states
-        .iter()
-        .map(|state| counts.get(*state).copied().unwrap_or(0))
-        .sum()
+fn queue_job_state_totals(counts: &HashMap<String, i64>) -> (i64, i64) {
+    let count_states = |states: &[&str]| {
+        states
+            .iter()
+            .map(|state| counts.get(*state).copied().unwrap_or(0))
+            .sum()
+    };
+    (
+        count_states(IN_PROGRESS_JOB_STATES),
+        count_states(EXCEPTION_JOB_STATES),
+    )
 }
 
 fn queue_status_json(counts: &HashMap<String, i64>) -> Value {
     let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+    let (in_progress, exceptions) = queue_job_state_totals(counts);
     json!({
         "ready": count("ready"),
         "claimed": count("claimed"),
-        "in_progress": count_job_states(counts, IN_PROGRESS_JOB_STATES),
+        "in_progress": in_progress,
         "retry_wait": count("retry_wait"),
         "applied": count("applied"),
-        "exceptions": count_job_states(counts, EXCEPTION_JOB_STATES),
+        "exceptions": exceptions,
         "total_jobs": counts.values().sum::<i64>()
     })
 }
 
 fn queue_summary_from_counts(counts: &HashMap<String, i64>) -> Value {
     let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+    let (in_progress, exceptions) = queue_job_state_totals(counts);
     let total_jobs: i64 = counts.values().sum();
     let skipped = counts
         .iter()
@@ -1683,9 +1691,9 @@ fn queue_summary_from_counts(counts: &HashMap<String, i64>) -> Value {
         "active_jobs": (total_jobs - skipped).max(0),
         "ready": count("ready"),
         "claimed": count("claimed"),
-        "in_progress": count_job_states(counts, IN_PROGRESS_JOB_STATES),
+        "in_progress": in_progress,
         "retry_wait": count("retry_wait"),
-        "exceptions": count_job_states(counts, EXCEPTION_JOB_STATES)
+        "exceptions": exceptions
     })
 }
 
