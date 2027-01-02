@@ -1514,7 +1514,7 @@ pub fn canonical_url_rules() -> i64 {
     *RULES.get_or_init(|| {
         let mut params: Vec<&str> = tracking_query_params().iter().map(String::as_str).collect();
         params.sort_unstable();
-        let digest = Sha256::digest(format!("v1\n{}", params.join("\n")));
+        let digest = Sha256::digest(format!("v2\n{}", params.join("\n")));
         i64::from_be_bytes(digest[..8].try_into().expect("8 bytes")) & i64::MAX | 1
     })
 }
@@ -1552,6 +1552,9 @@ pub fn canonicalize_url(raw: &str) -> String {
         parsed.set_query(Some(&ser.finish()));
     }
     parsed.set_fragment(None);
+    // The same page with and without a final slash, also in front of a query.
+    let path = parsed.path().trim_end_matches('/').to_owned();
+    parsed.set_path(&path);
     let mut s = parsed.to_string();
     while s.ends_with('/') && s.len() > 8 {
         s.pop();
@@ -1811,10 +1814,12 @@ pub fn is_job_processed(job_url: &str, custom_path: Option<&Path>) -> Result<boo
     init_db(custom_path)?;
     let conn = get_connection(custom_path)?;
     let canonical = canonicalize_url(job_url);
+    // Older rows kept the slash in front of the query.
+    let older_form = canonical.replacen('?', "/?", 1);
     let found: bool = conn
         .query_row(
-            "SELECT 1 FROM processed_jobs WHERE job_url = ?1 OR job_url = ?2 LIMIT 1;",
-            params![job_url, canonical],
+            "SELECT 1 FROM processed_jobs WHERE job_url IN (?1, ?2, ?3) LIMIT 1;",
+            params![job_url, canonical, older_form],
             |_| Ok(true),
         )
         .optional()?
@@ -2680,8 +2685,31 @@ mod tests {
             "https://boards.greenhouse.io/acme/jobs/123/?utm_source=linkedin&gh_src=abc&keep=1";
         assert_eq!(
             canonicalize_url(url),
-            "https://boards.greenhouse.io/acme/jobs/123/?keep=1"
+            "https://boards.greenhouse.io/acme/jobs/123?keep=1"
         );
+    }
+
+    #[test]
+    fn processed_job_is_found_with_and_without_the_slash_before_the_query() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("processed.db");
+        init_db(Some(&db)).unwrap();
+        // A row that an older version stored with the slash.
+        get_connection(Some(&db))
+            .unwrap()
+            .execute(
+                "INSERT INTO processed_jobs (job_url, app_id, processed_at)
+                 VALUES ('https://jobs.example/detail/7/?jid=7', 'a', 'now');",
+                [],
+            )
+            .unwrap();
+        for url in [
+            "https://jobs.example/detail/7/?jid=7",
+            "https://jobs.example/detail/7?jid=7",
+        ] {
+            assert!(is_job_processed(url, Some(&db)).unwrap(), "{url}");
+        }
+        assert!(!is_job_processed("https://jobs.example/detail/7?jid=8", Some(&db)).unwrap());
     }
 
     #[test]

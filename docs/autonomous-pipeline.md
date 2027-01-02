@@ -374,6 +374,11 @@ It does **not** create an `automation_jobs` queue entry, run browser automation,
   just ops-unstop
   ```
 
+- **Worker failure rules**:
+  - `BROWSER_FAULT` (lost browser connection, timeout): the job goes to `retry_wait` and runs again, at most `max_retries` attempts in total. Then it is `failed_retryable`.
+  - `PACKAGE_INVALID` (package folder is missing, or its URL is not the job URL): only this job fails. It does not count for the circuit breaker.
+  - Three consecutive failures of different jobs, or a browser that cannot start, pause the worker.
+
 ### 8.7 Disk-Pressure Headroom Guard & Fail-Stop Runbook
 
 - **Headroom Monitoring Thresholds**:

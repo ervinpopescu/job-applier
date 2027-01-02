@@ -226,6 +226,15 @@ mod tests {
 
         require_matching_artifact_url(dir.path(), "https://example.test/jobs/1/").unwrap();
         assert!(require_matching_artifact_url(dir.path(), "https://example.test/jobs/2").is_err());
+        fs::write(
+            dir.path().join("APPLY_HERE.txt"),
+            "https://example.test/jobs/1/?jid=1",
+        )
+        .unwrap();
+        require_matching_artifact_url(dir.path(), "https://example.test/jobs/1?jid=1").unwrap();
+        assert!(
+            require_matching_artifact_url(dir.path(), "https://example.test/jobs/1?jid=2").is_err()
+        );
         assert_eq!(
             persisted_cv_path(dir.path(), "CV_selected.pdf")
                 .unwrap()

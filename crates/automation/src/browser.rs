@@ -4,6 +4,9 @@ use crate::adapters::{
     WorkerPaused,
 };
 use crate::auth_manager::get_default_profile_dir;
+use crate::cdp_fault::{
+    drive_handler, is_cancelled_request, is_temporary_browser_fault, BrowserConnectionLost,
+};
 use crate::network_security::{
     clear_job_egress_allowlist, configured_proxy_port, ensure_proxy_listening,
     set_job_egress_allowlist, validate_browser_url,
@@ -27,15 +30,16 @@ use chromiumoxide::cdp::browser_protocol::target::{
     TargetInfo,
 };
 use chromiumoxide::cdp::js_protocol::runtime::RunIfWaitingForDebuggerParams;
+use chromiumoxide::error::CdpError;
 use chromiumoxide::page::ScreenshotParams;
 use futures_util::StreamExt;
-use job_applier_core::db::{get_application, load_candidate_profile};
+use job_applier_core::db::{get_application, load_candidate_profile, ApplicationRecord};
 use job_applier_core::locks::ProfileOwnershipLock;
 use job_applier_core::queue::{
     claim_next_job, clear_worker_browser_snapshot, complete_worker_job, heartbeat_job,
     publish_worker_browser_snapshot, record_event, redact_error_message,
-    release_job_after_launch_failure, renew_quiesced_job, set_runtime_pause, transition_job_state,
-    worker_runtime_paused, AutomationJob,
+    release_job_after_launch_failure, renew_quiesced_job, retry_job_after_temporary_fault,
+    set_runtime_pause, transition_job_state, worker_runtime_paused, AutomationJob,
 };
 use job_applier_core::sync::{safe_artifact_file, safe_artifact_folder};
 use job_applier_core::utils::{
@@ -48,13 +52,14 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tracing::{error, info, warn};
 
 const MAX_CONSECUTIVE_WORKER_FAILURES: usize = 3;
+const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 struct BrowserLaunchError(anyhow::Error);
@@ -70,6 +75,11 @@ impl std::error::Error for BrowserLaunchError {
         self.0.source()
     }
 }
+
+/// The stored package cannot be used for this job. Other jobs are not affected.
+#[derive(Debug, thiserror::Error)]
+#[error("application package cannot be used; regenerate it from the dashboard")]
+struct PackageError(#[source] anyhow::Error);
 
 struct EgressAllowlistGuard;
 
@@ -162,7 +172,6 @@ async fn close_browser_and_confirm_exit(
 async fn install_unguarded_target_denylist(
     browser: &Browser,
     page: &chromiumoxide::Page,
-    violation: Arc<Mutex<Option<String>>>,
 ) -> Result<(
     UnboundedReceiver<Arc<EventAttachedToTarget>>,
     tokio::task::JoinHandle<()>,
@@ -188,15 +197,13 @@ async fn install_unguarded_target_denylist(
             };
             let Some(event) = event else { break };
             if &event.target_info.target_id == page.target_id() {
-                if event.waiting_for_debugger
-                    && page
-                        .execute(RunIfWaitingForDebuggerParams::default())
-                        .await
-                        .is_err()
-                {
-                    *violation.lock().unwrap() =
-                        Some("main browser target could not be resumed".into());
-                    break;
+                if event.waiting_for_debugger {
+                    if let Err(error) = page.execute(RunIfWaitingForDebuggerParams::default()).await
+                    {
+                        // The page stays paused, so the navigation fails.
+                        warn!(%error, "Main browser target could not be resumed");
+                        break;
+                    }
                 }
             } else if sender.send(event).is_err() {
                 break;
@@ -278,12 +285,13 @@ async fn goto_with_target_denylist(
     targets: &mut UnboundedReceiver<Arc<EventAttachedToTarget>>,
     violation: &Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
-    let navigation = page.goto(url);
+    // The timeout of the client does not always fire when no message arrives.
+    let navigation = tokio::time::timeout(NAVIGATION_TIMEOUT, page.goto(url));
     tokio::pin!(navigation);
     loop {
         tokio::select! {
             result = &mut navigation => {
-                result?;
+                result.map_err(|_| CdpError::Timeout)??;
                 return Ok(());
             }
             target = targets.recv(), if !targets.is_closed() => {
@@ -908,8 +916,13 @@ async fn install_request_policy(
                 .await
                 .map(|_| ())
             };
-            if result.is_err() {
-                *violation.lock().unwrap() = Some("request interception command failed".into());
+            if let Err(error) = result {
+                if is_cancelled_request(&error) {
+                    continue;
+                }
+                // Not a policy violation. Chromium keeps each unanswered request
+                // paused, and the worker stops the job when this task ends.
+                warn!(%error, %job_id, "Request interception command failed");
                 break;
             }
         }
@@ -1117,34 +1130,29 @@ async fn install_offline_target_guard(
     let page_target_id = page.target_id().clone();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<std::result::Result<(), String>>();
     let task = tokio::spawn(async move {
-        let (browser, mut handler) = match Browser::connect(browser_url).await {
+        let (browser, handler) = match Browser::connect(browser_url).await {
             Ok(browser) => browser,
             Err(error) => {
                 let _ = ready_tx.send(Err(error.to_string()));
                 return;
             }
         };
-        let handler_task = tokio::spawn(async move {
-            while let Some(event) = handler.next().await {
-                if let Err(cause) = event {
-                    error!(%cause, "offline target-control Chromium handler failed");
-                    break;
-                }
-            }
-        });
+        // Stops with this task, before the browser closes the connection.
+        let _handler_task = AbortOnDrop(tokio::spawn(drive_handler(
+            handler,
+            "offline target-control",
+        )));
         let mut page_events = match page_for_task
             .event_listener::<EventAttachedToTarget>()
             .await
         {
             Ok(events) => events,
             Err(error) => {
-                handler_task.abort();
                 let _ = ready_tx.send(Err(error.to_string()));
                 return;
             }
         };
         if ready_tx.send(Ok(())).is_err() {
-            handler_task.abort();
             return;
         }
         while let Some(event) = page_events.next().await {
@@ -1176,7 +1184,6 @@ async fn install_offline_target_guard(
                 }
             }
         }
-        handler_task.abort();
     });
     ready_rx
         .await
@@ -1202,17 +1209,10 @@ impl OfflinePreviewSession {
     async fn launch(html: String) -> Result<Self> {
         let profile = tempfile::tempdir()?;
         let config = offline_browser_config(profile.path())?;
-        let (mut browser, mut handler) = Browser::launch(config)
+        let (mut browser, handler) = Browser::launch(config)
             .await
             .context("launching isolated offline-preview Chromium")?;
-        let handler_task = tokio::spawn(async move {
-            while let Some(event) = handler.next().await {
-                if let Err(cause) = event {
-                    error!(%cause, "offline-preview Chromium handler failed");
-                    break;
-                }
-            }
-        });
+        let handler_task = tokio::spawn(drive_handler(handler, "offline-preview"));
         let page = match browser.new_page("about:blank").await {
             Ok(page) => page,
             Err(error) => {
@@ -1560,6 +1560,16 @@ fn autonomous_submission_enabled(_submit_requested: bool) -> bool {
     false
 }
 
+fn load_job_package(app: &ApplicationRecord) -> Result<(PathBuf, Option<PathBuf>)> {
+    let app_folder = safe_artifact_folder(
+        &get_project_root().join("output").join("applications"),
+        &app.folder_name,
+    )?;
+    require_matching_artifact_url(&app_folder, &app.job_url)?;
+    let cv_path = persisted_cv_path(&app_folder, &app.cv_filename)?;
+    Ok((app_folder, cv_path))
+}
+
 /// Executes a single claimed automation job using Chromium CDP (`chromiumoxide`).
 pub async fn execute_job(
     job: &AutomationJob,
@@ -1602,13 +1612,8 @@ pub async fn execute_job(
     let _egress_allowlist_guard = EgressAllowlistGuard;
 
     let profile_dir = get_default_profile_dir();
-    let app_folder = safe_artifact_folder(
-        &get_project_root().join("output").join("applications"),
-        &app.folder_name,
-    )?;
+    let (app_folder, cv_path) = load_job_package(&app).map_err(PackageError)?;
     let folder_info = parse_app_folder_info(&app_folder);
-    require_matching_artifact_url(&app_folder, &app.job_url)?;
-    let cv_path = persisted_cv_path(&app_folder, &app.cv_filename)?;
     let profile = load_candidate_profile(None);
 
     let proxy_port = configured_proxy_port();
@@ -1665,7 +1670,7 @@ pub async fn execute_job(
     )? {
         anyhow::bail!("automation job lease lost before browser launch");
     }
-    let (mut browser, mut handler) = match Browser::launch(config).await {
+    let (mut browser, handler) = match Browser::launch(config).await {
         Ok(result) => result,
         Err(error) => {
             clear_worker_browser_snapshot(&job.id, job.fencing_generation, custom_db_path)?;
@@ -1675,14 +1680,7 @@ pub async fn execute_job(
             .into());
         }
     };
-    let handler_task = tokio::spawn(async move {
-        while let Some(ev) = handler.next().await {
-            if let Err(cause) = ev {
-                error!(%cause, "live Chromium handler failed");
-                break;
-            }
-        }
-    });
+    let handler_task = tokio::spawn(drive_handler(handler, "live"));
 
     let post_launch_result: Result<()> = async {
     let page = match browser.new_page("about:blank").await {
@@ -1691,20 +1689,9 @@ pub async fn execute_job(
     };
     let policy_violation = Arc::new(Mutex::new(None));
     let (mut unguarded_targets, target_guard_task) =
-        match install_unguarded_target_denylist(&browser, &page, policy_violation.clone()).await {
-            Ok(guard) => guard,
-            Err(error) => {
-                return reject_browser_policy(
-                    job,
-                    worker_id,
-                    &error.to_string(),
-                    false,
-                    custom_db_path,
-                );
-            }
-        };
+        install_unguarded_target_denylist(&browser, &page).await?;
     let target_guard_task = AbortOnDrop(target_guard_task);
-    let policy_task = match install_request_policy(
+    let policy_task = AbortOnDrop(install_request_policy(
         &page,
         &app.job_url,
         adapter.name(),
@@ -1715,25 +1702,8 @@ pub async fn execute_job(
         },
         policy_violation.clone(),
     )
-    .await
-    {
-        Ok(task) => AbortOnDrop(task),
-        Err(error) => {
-            target_guard_task.abort();
-            return reject_browser_policy(
-                job,
-                worker_id,
-                &error.to_string(),
-                false,
-                custom_db_path,
-            );
-        }
-    };
-    if let Err(error) = install_transport_policy(&page, &app.job_url, adapter.name()).await {
-        policy_task.abort();
-        target_guard_task.abort();
-        return reject_browser_policy(job, worker_id, &error.to_string(), false, custom_db_path);
-    }
+    .await?);
+    install_transport_policy(&page, &app.job_url, adapter.name()).await?;
     if let Err(error) = goto_with_target_denylist(
         &browser,
         &page,
@@ -1907,9 +1877,8 @@ pub async fn execute_job(
         }
     }
 
-    if handler_task.is_finished() {
-        target_guard_task.abort();
-        anyhow::bail!("live Chromium handler terminated before completion");
+    if handler_task.is_finished() || policy_task.is_finished() || target_guard_task.is_finished() {
+        return Err(BrowserConnectionLost("a browser guard stopped before completion").into());
     }
 
     let next_state = completed_job_state(fill_only);
@@ -2007,9 +1976,15 @@ fn record_worker_job_failure(
     custom_db_path: Option<&Path>,
 ) {
     let error_chain = redact_error_message(&format!("{err:#}"), 512);
-    let is_launch_error = err.downcast_ref::<BrowserLaunchError>().is_some();
-    let error_code = if is_launch_error {
+    let is_temporary = is_temporary_browser_fault(err);
+    let is_launch_error = !is_temporary && err.downcast_ref::<BrowserLaunchError>().is_some();
+    let is_package_error = err.downcast_ref::<PackageError>().is_some();
+    let error_code = if is_temporary {
+        "BROWSER_FAULT"
+    } else if is_launch_error {
         "BROWSER_LAUNCH_ERROR"
+    } else if is_package_error {
+        "PACKAGE_INVALID"
     } else {
         "EXECUTION_ERROR"
     };
@@ -2041,24 +2016,44 @@ fn record_worker_job_failure(
         return;
     }
 
-    let _ = transition_job_state(
-        &job.id,
-        "failed_retryable",
-        Some(worker_id),
-        Some(job.fencing_generation),
-        Some("error"),
-        Some(error_code),
-        Some(&error_chain),
-        custom_db_path,
-    );
+    let will_retry = is_temporary
+        && retry_job_after_temporary_fault(
+            job,
+            worker_id,
+            error_code,
+            &error_chain,
+            custom_db_path,
+        )
+        .unwrap_or(false);
+    if !will_retry {
+        let _ = transition_job_state(
+            &job.id,
+            "failed_retryable",
+            Some(worker_id),
+            Some(job.fencing_generation),
+            Some("error"),
+            Some(error_code),
+            Some(&error_chain),
+            custom_db_path,
+        );
+    }
 
-    *consecutive_failures += 1;
-    let details = serde_json::json!({"error_code": error_code});
+    // The circuit breaker finds a fault of the worker. A bad package is a fault of
+    // one job, and a retry repeats a fault that is already counted.
+    let is_repeat = is_temporary && job.attempt_count > 1;
+    if !is_package_error && !is_repeat {
+        *consecutive_failures += 1;
+    }
+    let details = serde_json::json!({"error_code": error_code, "will_retry": will_retry});
     let _ = record_event(
         Some(&job.id),
         Some(&job.app_id),
-        "job_failed",
-        "ERROR",
+        if will_retry {
+            "retry_scheduled"
+        } else {
+            "job_failed"
+        },
+        if will_retry { "WARN" } else { "ERROR" },
         "error",
         &error_chain,
         Some(&details),
@@ -2453,20 +2448,18 @@ mod tests {
         /// Opens a real browser with the live request policy. The proxy port is
         /// closed, so a request that passes the policy still cannot leave the host.
         async fn open(html: &str) -> Self {
-            use futures_util::StreamExt;
-
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("policy.db");
             job_applier_core::db::init_db(Some(&db)).unwrap();
             let config = live_browser_config(&dir.path().join("profile"), 9, None, None).unwrap();
-            let (browser, mut handler) = chromiumoxide::browser::Browser::launch(config)
+            let (browser, handler) = chromiumoxide::browser::Browser::launch(config)
                 .await
                 .unwrap();
-            let handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
+            let handler_task = tokio::spawn(super::drive_handler(handler, "test"));
             let page = browser.new_page("about:blank").await.unwrap();
             let violation = Arc::new(std::sync::Mutex::new(None));
             let (targets, target_guard_task) =
-                super::install_unguarded_target_denylist(&browser, &page, violation.clone())
+                super::install_unguarded_target_denylist(&browser, &page)
                     .await
                     .unwrap();
             let policy_task = super::install_request_policy(
@@ -2590,6 +2583,81 @@ mod tests {
             ]
         );
         live.close().await;
+    }
+
+    #[tokio::test]
+    async fn requests_that_the_page_cancels_do_not_stop_interception() {
+        let live = LivePolicyPage::open("<body></body>").await;
+        let script = live.run(
+            r#"(async () => {
+                for (let i = 0; i < 300; i++) {
+                    const controller = new AbortController();
+                    fetch('https://cancelled.example/' + i, {mode: 'no-cors', signal: controller.signal})
+                        .catch(() => {});
+                    setTimeout(() => controller.abort(), i % 5);
+                }
+                await new Promise(resolve => setTimeout(resolve, 500));
+                await fetch('https://later.example/a', {mode: 'no-cors'}).catch(() => {});
+            })()"#,
+        );
+        // Without interception the last request waits without end.
+        tokio::time::timeout(std::time::Duration::from_secs(20), script)
+            .await
+            .expect("the policy must still answer requests");
+        assert!(!live.policy_task.is_finished());
+        assert_eq!(*live.violation.lock().unwrap(), None);
+        assert!(live
+            .blocked_urls("request_blocked")
+            .contains(&"https://later.example/a".to_owned()));
+        live.close().await;
+    }
+
+    /// Serves `html` with a cookie for each plain HTTP request that Chromium
+    /// sends through its proxy. No request leaves the host.
+    async fn serve_as_proxy(html: &'static str) -> (u16, super::AbortOnDrop) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 8192];
+                    let _ = stream.read(&mut request).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: visit=1; Path=/\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (port, super::AbortOnDrop(task))
+    }
+
+    #[tokio::test]
+    async fn live_handler_survives_a_page_that_uses_cookies() {
+        // Chromium removed `sameParty` from the cookie data, and the client still
+        // requires it, so each request with a stored cookie sends an unknown message.
+        let (port, _server) = serve_as_proxy("<title>Job</title>").await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = live_browser_config(&dir.path().join("profile"), port, None, None).unwrap();
+        let (mut browser, handler) = chromiumoxide::browser::Browser::launch(config)
+            .await
+            .unwrap();
+        let handler_task = tokio::spawn(super::drive_handler(handler, "test"));
+        let page = browser.new_page("about:blank").await.unwrap();
+        for visit in 1..=3 {
+            page.goto("http://jobs.example/")
+                .await
+                .unwrap_or_else(|error| panic!("visit {visit}: {error}"));
+        }
+        assert_eq!(page.get_title().await.unwrap().as_deref(), Some("Job"));
+        assert!(!handler_task.is_finished());
+        close_browser_and_confirm_exit(&mut browser, &handler_task)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3705,7 +3773,7 @@ mod tests {
         let proxy_check = execute.find("ensure_proxy_listening(").unwrap();
         let launched = execute.find("Browser::launch(config)").unwrap();
         assert!(proxy_check < launched);
-        assert!(execute.contains("error!(%cause, \"live Chromium handler failed\")"));
+        assert!(execute.contains("drive_handler(handler, \"live\")"));
         assert!(execute.contains("if handler_task.is_finished()"));
     }
 
@@ -3907,6 +3975,145 @@ mod tests {
             .unwrap()
             .expect("good job_2 claimed");
         assert_ne!(job2.id, job1.id);
+    }
+
+    /// Queues `count` jobs in a new database.
+    fn queue_with_jobs(dir: &std::path::Path, count: usize) -> std::path::PathBuf {
+        use job_applier_core::db::{init_db, upsert_application, ApplicationRecord};
+        use job_applier_core::queue::{enqueue_job, set_runtime_pause};
+
+        let db = dir.join("queue.db");
+        init_db(Some(&db)).unwrap();
+        set_runtime_pause(false, Some(&db)).unwrap();
+        for idx in 1..=count {
+            let app_id = format!("app_{idx}");
+            let app = ApplicationRecord {
+                id: app_id.clone(),
+                company: "Acme".into(),
+                title: "Engineer".into(),
+                job_url: format!("https://boards.greenhouse.io/acme/jobs/{idx}"),
+                platform: "Greenhouse".into(),
+                status: "pending".into(),
+                submission_type: "autonomous_browser".into(),
+                folder_name: format!("Acme_{idx}"),
+                cv_filename: "cv.pdf".into(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: true,
+                created_at: job_applier_core::utils::now_local_str(),
+                updated_at: job_applier_core::utils::now_local_str(),
+            };
+            upsert_application(&app, Some(&db)).unwrap();
+            enqueue_job(&app_id, "greenhouse", 0, Some(&db)).unwrap();
+        }
+        db
+    }
+
+    fn lost_connection() -> anyhow::Error {
+        anyhow::Error::from(chromiumoxide::error::CdpError::NoResponse).context("navigating")
+    }
+
+    #[test]
+    fn temporary_browser_fault_returns_to_the_queue_until_the_limit() {
+        use job_applier_core::db::get_connection;
+        use job_applier_core::queue::{claim_next_job, worker_runtime_paused};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = queue_with_jobs(dir.path(), 2);
+        let mut consecutive = 0;
+        let mut first_job = None;
+        let state = |id: &str| -> String {
+            get_connection(Some(&db))
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM automation_jobs WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        for attempt in 1..=3 {
+            let job = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+            let first = first_job.get_or_insert_with(|| job.id.clone());
+            assert_eq!((&job.id, job.attempt_count), (&*first, attempt));
+            super::record_worker_job_failure(
+                &job,
+                "w",
+                &lost_connection(),
+                &mut consecutive,
+                Some(&db),
+            );
+            let expected = if attempt < 3 {
+                "retry_wait"
+            } else {
+                "failed_retryable"
+            };
+            assert_eq!(state(&job.id), expected);
+            assert!(!worker_runtime_paused(Some(&db)).unwrap());
+            // The wait has passed.
+            get_connection(Some(&db))
+                .unwrap()
+                .execute(
+                    "UPDATE automation_jobs SET next_retry_at = '2000-01-01 00:00:00'
+                     WHERE state = 'retry_wait'",
+                    [],
+                )
+                .unwrap();
+        }
+        let next = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+        assert_ne!(Some(next.id), first_job);
+    }
+
+    #[test]
+    fn launch_timeout_is_temporary_but_other_launch_errors_pause_the_worker() {
+        use chromiumoxide::error::{BrowserStderr, CdpError};
+
+        let launch_error = |cause: anyhow::Error| {
+            super::BrowserLaunchError(cause.context("launching Chromium via CDP")).into()
+        };
+        let timeout = CdpError::LaunchTimeout(BrowserStderr::new(Vec::new()));
+        assert!(super::is_temporary_browser_fault(&launch_error(
+            timeout.into()
+        )));
+        assert!(!super::is_temporary_browser_fault(&launch_error(
+            anyhow::anyhow!("profile in use")
+        )));
+    }
+
+    #[test]
+    fn waiting_retry_lets_the_next_job_run() {
+        use job_applier_core::queue::claim_next_job;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = queue_with_jobs(dir.path(), 2);
+        let job = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+        super::record_worker_job_failure(&job, "w", &lost_connection(), &mut 0, Some(&db));
+        let next = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+        assert_ne!(next.id, job.id);
+        assert!(claim_next_job("w", 180, Some(&db)).unwrap().is_none());
+    }
+
+    #[test]
+    fn bad_packages_do_not_pause_the_worker_but_browser_faults_do() {
+        use job_applier_core::queue::{claim_next_job, worker_runtime_paused};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = queue_with_jobs(dir.path(), 8);
+        let mut consecutive = 0;
+        let mut fail = |error: anyhow::Error| {
+            let job = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+            super::record_worker_job_failure(&job, "w", &error, &mut consecutive, Some(&db));
+            worker_runtime_paused(Some(&db)).unwrap()
+        };
+        for _ in 0..4 {
+            assert!(!fail(
+                super::PackageError(anyhow::anyhow!("URL mismatch")).into()
+            ));
+        }
+        assert!(!fail(lost_connection()));
+        assert!(!fail(lost_connection()));
+        assert!(fail(lost_connection()));
     }
 
     #[cfg(target_os = "linux")]
