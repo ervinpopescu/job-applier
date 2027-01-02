@@ -4,7 +4,9 @@ use crate::adapters::{
     WorkerPaused,
 };
 use crate::auth_manager::get_default_profile_dir;
-use crate::cdp_fault::{drive_handler, is_cancelled_request, BrowserConnectionLost};
+use crate::cdp_fault::{
+    drive_handler, is_cancelled_request, is_temporary_browser_fault, BrowserConnectionLost,
+};
 use crate::network_security::{
     clear_job_egress_allowlist, configured_proxy_port, ensure_proxy_listening,
     set_job_egress_allowlist, validate_browser_url,
@@ -31,13 +33,13 @@ use chromiumoxide::cdp::js_protocol::runtime::RunIfWaitingForDebuggerParams;
 use chromiumoxide::error::CdpError;
 use chromiumoxide::page::ScreenshotParams;
 use futures_util::StreamExt;
-use job_applier_core::db::{get_application, load_candidate_profile};
+use job_applier_core::db::{get_application, load_candidate_profile, ApplicationRecord};
 use job_applier_core::locks::ProfileOwnershipLock;
 use job_applier_core::queue::{
     claim_next_job, clear_worker_browser_snapshot, complete_worker_job, heartbeat_job,
     publish_worker_browser_snapshot, record_event, redact_error_message,
-    release_job_after_launch_failure, renew_quiesced_job, set_runtime_pause, transition_job_state,
-    worker_runtime_paused, AutomationJob,
+    release_job_after_launch_failure, renew_quiesced_job, retry_job_after_temporary_fault,
+    set_runtime_pause, transition_job_state, worker_runtime_paused, AutomationJob,
 };
 use job_applier_core::sync::{safe_artifact_file, safe_artifact_folder};
 use job_applier_core::utils::{
@@ -50,7 +52,7 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -73,6 +75,11 @@ impl std::error::Error for BrowserLaunchError {
         self.0.source()
     }
 }
+
+/// The stored package cannot be used for this job. Other jobs are not affected.
+#[derive(Debug, thiserror::Error)]
+#[error("application package cannot be used; regenerate it from the dashboard")]
+struct PackageError(#[source] anyhow::Error);
 
 struct EgressAllowlistGuard;
 
@@ -1553,6 +1560,16 @@ fn autonomous_submission_enabled(_submit_requested: bool) -> bool {
     false
 }
 
+fn load_job_package(app: &ApplicationRecord) -> Result<(PathBuf, Option<PathBuf>)> {
+    let app_folder = safe_artifact_folder(
+        &get_project_root().join("output").join("applications"),
+        &app.folder_name,
+    )?;
+    require_matching_artifact_url(&app_folder, &app.job_url)?;
+    let cv_path = persisted_cv_path(&app_folder, &app.cv_filename)?;
+    Ok((app_folder, cv_path))
+}
+
 /// Executes a single claimed automation job using Chromium CDP (`chromiumoxide`).
 pub async fn execute_job(
     job: &AutomationJob,
@@ -1595,13 +1612,8 @@ pub async fn execute_job(
     let _egress_allowlist_guard = EgressAllowlistGuard;
 
     let profile_dir = get_default_profile_dir();
-    let app_folder = safe_artifact_folder(
-        &get_project_root().join("output").join("applications"),
-        &app.folder_name,
-    )?;
+    let (app_folder, cv_path) = load_job_package(&app).map_err(PackageError)?;
     let folder_info = parse_app_folder_info(&app_folder);
-    require_matching_artifact_url(&app_folder, &app.job_url)?;
-    let cv_path = persisted_cv_path(&app_folder, &app.cv_filename)?;
     let profile = load_candidate_profile(None);
 
     let proxy_port = configured_proxy_port();
@@ -1964,9 +1976,15 @@ fn record_worker_job_failure(
     custom_db_path: Option<&Path>,
 ) {
     let error_chain = redact_error_message(&format!("{err:#}"), 512);
-    let is_launch_error = err.downcast_ref::<BrowserLaunchError>().is_some();
-    let error_code = if is_launch_error {
+    let is_temporary = is_temporary_browser_fault(err);
+    let is_launch_error = !is_temporary && err.downcast_ref::<BrowserLaunchError>().is_some();
+    let is_package_error = err.downcast_ref::<PackageError>().is_some();
+    let error_code = if is_temporary {
+        "BROWSER_FAULT"
+    } else if is_launch_error {
         "BROWSER_LAUNCH_ERROR"
+    } else if is_package_error {
+        "PACKAGE_INVALID"
     } else {
         "EXECUTION_ERROR"
     };
@@ -1998,24 +2016,44 @@ fn record_worker_job_failure(
         return;
     }
 
-    let _ = transition_job_state(
-        &job.id,
-        "failed_retryable",
-        Some(worker_id),
-        Some(job.fencing_generation),
-        Some("error"),
-        Some(error_code),
-        Some(&error_chain),
-        custom_db_path,
-    );
+    let will_retry = is_temporary
+        && retry_job_after_temporary_fault(
+            job,
+            worker_id,
+            error_code,
+            &error_chain,
+            custom_db_path,
+        )
+        .unwrap_or(false);
+    if !will_retry {
+        let _ = transition_job_state(
+            &job.id,
+            "failed_retryable",
+            Some(worker_id),
+            Some(job.fencing_generation),
+            Some("error"),
+            Some(error_code),
+            Some(&error_chain),
+            custom_db_path,
+        );
+    }
 
-    *consecutive_failures += 1;
-    let details = serde_json::json!({"error_code": error_code});
+    // The circuit breaker finds a fault of the worker. A bad package is a fault of
+    // one job, and a retry repeats a fault that is already counted.
+    let is_repeat = is_temporary && job.attempt_count > 1;
+    if !is_package_error && !is_repeat {
+        *consecutive_failures += 1;
+    }
+    let details = serde_json::json!({"error_code": error_code, "will_retry": will_retry});
     let _ = record_event(
         Some(&job.id),
         Some(&job.app_id),
-        "job_failed",
-        "ERROR",
+        if will_retry {
+            "retry_scheduled"
+        } else {
+            "job_failed"
+        },
+        if will_retry { "WARN" } else { "ERROR" },
         "error",
         &error_chain,
         Some(&details),
@@ -3937,6 +3975,145 @@ mod tests {
             .unwrap()
             .expect("good job_2 claimed");
         assert_ne!(job2.id, job1.id);
+    }
+
+    /// Queues `count` jobs in a new database.
+    fn queue_with_jobs(dir: &std::path::Path, count: usize) -> std::path::PathBuf {
+        use job_applier_core::db::{init_db, upsert_application, ApplicationRecord};
+        use job_applier_core::queue::{enqueue_job, set_runtime_pause};
+
+        let db = dir.join("queue.db");
+        init_db(Some(&db)).unwrap();
+        set_runtime_pause(false, Some(&db)).unwrap();
+        for idx in 1..=count {
+            let app_id = format!("app_{idx}");
+            let app = ApplicationRecord {
+                id: app_id.clone(),
+                company: "Acme".into(),
+                title: "Engineer".into(),
+                job_url: format!("https://boards.greenhouse.io/acme/jobs/{idx}"),
+                platform: "Greenhouse".into(),
+                status: "pending".into(),
+                submission_type: "autonomous_browser".into(),
+                folder_name: format!("Acme_{idx}"),
+                cv_filename: "cv.pdf".into(),
+                has_cover_letter: false,
+                proof_screenshot: String::new(),
+                notes: String::new(),
+                has_artifacts: true,
+                created_at: job_applier_core::utils::now_local_str(),
+                updated_at: job_applier_core::utils::now_local_str(),
+            };
+            upsert_application(&app, Some(&db)).unwrap();
+            enqueue_job(&app_id, "greenhouse", 0, Some(&db)).unwrap();
+        }
+        db
+    }
+
+    fn lost_connection() -> anyhow::Error {
+        anyhow::Error::from(chromiumoxide::error::CdpError::NoResponse).context("navigating")
+    }
+
+    #[test]
+    fn temporary_browser_fault_returns_to_the_queue_until_the_limit() {
+        use job_applier_core::db::get_connection;
+        use job_applier_core::queue::{claim_next_job, worker_runtime_paused};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = queue_with_jobs(dir.path(), 2);
+        let mut consecutive = 0;
+        let mut first_job = None;
+        let state = |id: &str| -> String {
+            get_connection(Some(&db))
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM automation_jobs WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        for attempt in 1..=3 {
+            let job = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+            let first = first_job.get_or_insert_with(|| job.id.clone());
+            assert_eq!((&job.id, job.attempt_count), (&*first, attempt));
+            super::record_worker_job_failure(
+                &job,
+                "w",
+                &lost_connection(),
+                &mut consecutive,
+                Some(&db),
+            );
+            let expected = if attempt < 3 {
+                "retry_wait"
+            } else {
+                "failed_retryable"
+            };
+            assert_eq!(state(&job.id), expected);
+            assert!(!worker_runtime_paused(Some(&db)).unwrap());
+            // The wait has passed.
+            get_connection(Some(&db))
+                .unwrap()
+                .execute(
+                    "UPDATE automation_jobs SET next_retry_at = '2000-01-01 00:00:00'
+                     WHERE state = 'retry_wait'",
+                    [],
+                )
+                .unwrap();
+        }
+        let next = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+        assert_ne!(Some(next.id), first_job);
+    }
+
+    #[test]
+    fn launch_timeout_is_temporary_but_other_launch_errors_pause_the_worker() {
+        use chromiumoxide::error::{BrowserStderr, CdpError};
+
+        let launch_error = |cause: anyhow::Error| {
+            super::BrowserLaunchError(cause.context("launching Chromium via CDP")).into()
+        };
+        let timeout = CdpError::LaunchTimeout(BrowserStderr::new(Vec::new()));
+        assert!(super::is_temporary_browser_fault(&launch_error(
+            timeout.into()
+        )));
+        assert!(!super::is_temporary_browser_fault(&launch_error(
+            anyhow::anyhow!("profile in use")
+        )));
+    }
+
+    #[test]
+    fn waiting_retry_lets_the_next_job_run() {
+        use job_applier_core::queue::claim_next_job;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = queue_with_jobs(dir.path(), 2);
+        let job = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+        super::record_worker_job_failure(&job, "w", &lost_connection(), &mut 0, Some(&db));
+        let next = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+        assert_ne!(next.id, job.id);
+        assert!(claim_next_job("w", 180, Some(&db)).unwrap().is_none());
+    }
+
+    #[test]
+    fn bad_packages_do_not_pause_the_worker_but_browser_faults_do() {
+        use job_applier_core::queue::{claim_next_job, worker_runtime_paused};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = queue_with_jobs(dir.path(), 8);
+        let mut consecutive = 0;
+        let mut fail = |error: anyhow::Error| {
+            let job = claim_next_job("w", 180, Some(&db)).unwrap().unwrap();
+            super::record_worker_job_failure(&job, "w", &error, &mut consecutive, Some(&db));
+            worker_runtime_paused(Some(&db)).unwrap()
+        };
+        for _ in 0..4 {
+            assert!(!fail(
+                super::PackageError(anyhow::anyhow!("URL mismatch")).into()
+            ));
+        }
+        assert!(!fail(lost_connection()));
+        assert!(!fail(lost_connection()));
+        assert!(fail(lost_connection()));
     }
 
     #[cfg(target_os = "linux")]

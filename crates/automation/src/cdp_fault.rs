@@ -1,4 +1,5 @@
-//! Keeps a CDP connection alive when Chromium and the client do not agree.
+//! Keeps a CDP connection alive, and tells a temporary browser fault from a
+//! fault of the job.
 
 use chromiumoxide::error::CdpError;
 use chromiumoxide::handler::Handler;
@@ -50,6 +51,24 @@ pub(crate) async fn drive_handler(mut handler: Handler, session: &'static str) {
 fn message_method(raw: &str) -> Option<String> {
     let message: serde_json::Value = serde_json::from_str(raw).ok()?;
     Some(message.get("method")?.as_str()?.to_owned())
+}
+
+/// True when the browser or its connection failed, so a new browser can succeed.
+pub(crate) fn is_temporary_browser_fault(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<BrowserConnectionLost>()
+            || matches!(
+                cause.downcast_ref::<CdpError>(),
+                Some(
+                    CdpError::Ws(_)
+                        | CdpError::NoResponse
+                        | CdpError::UnexpectedWsMessage(_)
+                        | CdpError::ChannelSendError(_)
+                        | CdpError::LaunchTimeout(_)
+                        | CdpError::Timeout
+                )
+            )
+    })
 }
 
 /// The page cancelled the paused request before the policy answered it, so the

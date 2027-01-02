@@ -2,7 +2,7 @@
 
 use crate::db::{get_connection, init_db, ApplicationRecord, DbError};
 use crate::utils::{now_local_str, now_utc_str};
-use chrono::{Duration, Utc};
+use chrono::{Duration, Local, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1220,18 +1220,71 @@ pub fn release_job_after_launch_failure(
     error_message: &str,
     custom_path: Option<&Path>,
 ) -> Result<bool, DbError> {
+    return_job_to_queue(
+        job_id,
+        worker_id,
+        expected_generation,
+        error_code,
+        error_message,
+        None,
+        custom_path,
+    )
+}
+
+/// Puts a job in `retry_wait` after a temporary fault. The attempt stays consumed.
+/// Returns false when the job has no retries left or the lease is lost.
+pub fn retry_job_after_temporary_fault(
+    job: &AutomationJob,
+    worker_id: &str,
+    error_code: &str,
+    error_message: &str,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
+    if job.attempt_count >= job.max_retries {
+        return Ok(false);
+    }
+    // `claim_next_job` compares `next_retry_at` with local time.
+    let next_retry_at = (Local::now() + Duration::minutes(job.attempt_count.max(1)))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    return_job_to_queue(
+        &job.id,
+        worker_id,
+        job.fencing_generation,
+        error_code,
+        error_message,
+        Some(&next_retry_at),
+        custom_path,
+    )
+}
+
+/// Without `next_retry_at` the job is `ready` and gets its attempt back.
+fn return_job_to_queue(
+    job_id: &str,
+    worker_id: &str,
+    expected_generation: i64,
+    error_code: &str,
+    error_message: &str,
+    next_retry_at: Option<&str>,
+    custom_path: Option<&Path>,
+) -> Result<bool, DbError> {
     init_db(custom_path)?;
     let mut conn = get_connection(custom_path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = now_utc_str();
     let redacted_error = redact_error_message(error_message, 512);
+    let (state, refund) = match next_retry_at {
+        Some(_) => ("retry_wait", 0),
+        None => ("ready", 1),
+    };
     let updated = tx.execute(
         "UPDATE automation_jobs
-         SET state = 'ready',
+         SET state = ?7,
              lease_owner = NULL,
              lease_expires_at = NULL,
              fencing_generation = fencing_generation + 1,
-             attempt_count = MAX(0, attempt_count - 1),
+             attempt_count = MAX(0, attempt_count - ?8),
+             next_retry_at = ?9,
              checkpoint = 'error',
              error_code = ?1,
              error_message = ?2,
@@ -1248,15 +1301,18 @@ pub fn release_job_after_launch_failure(
             now,
             job_id,
             worker_id,
-            expected_generation
+            expected_generation,
+            state,
+            refund,
+            next_retry_at
         ],
     )?;
     if updated > 0 {
         tx.execute(
             "UPDATE automation_job_status
-             SET state = 'ready', step = 'error', updated_at = ?1
-             WHERE job_id = ?2;",
-            params![now, job_id],
+             SET state = ?1, step = 'error', updated_at = ?2
+             WHERE job_id = ?3;",
+            params![state, now, job_id],
         )?;
     }
     tx.commit()?;
