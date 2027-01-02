@@ -3,6 +3,7 @@ pub mod assistant;
 pub mod auth_manager;
 pub mod autofill_script;
 pub mod browser;
+mod cdp_fault;
 pub mod control_socket;
 pub mod network_security;
 pub mod ntfy;
